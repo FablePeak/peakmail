@@ -83,7 +83,7 @@ actions!(
 );
 
 pub fn bind_keys(cx: &mut App) {
-    use gpui::KeyBinding as K;
+    use crate::keys::KeyBinding as K;
     let ctx = Some("TextArea");
 
     cx.bind_keys([
@@ -100,6 +100,25 @@ pub fn bind_keys(cx: &mut App) {
         K::new("cmd-a", SelectAll, ctx),
         K::new("home", LineStart, ctx),
         K::new("end", LineEnd, ctx),
+        K::new("shift-home", SelectToLineStart, ctx),
+        K::new("shift-end", SelectToLineEnd, ctx),
+        K::new("cmd-z", Undo, ctx),
+        K::new("cmd-shift-z", Redo, ctx),
+        // `enter` inserts a newline here rather than confirming anything, which
+        // is why the composer cannot reuse the window's `Confirm` binding.
+        K::new("enter", Newline, ctx),
+        K::new("cmd-v", Paste, ctx),
+        K::new("cmd-x", Cut, ctx),
+        K::new("cmd-c", Copy, ctx),
+        // Text that is only there to be read: copying out of it is all there
+        // is to do. Everything else — the arrows, `j`, `k`, `backspace` —
+        // falls through to the window, which is where the reader wants it.
+        K::new("cmd-c", Copy, Some("ReadOnlyText")),
+        K::new("cmd-a", SelectAll, Some("ReadOnlyText")),
+    ]);
+
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([
         K::new("cmd-left", LineStart, ctx),
         K::new("cmd-right", LineEnd, ctx),
         K::new("ctrl-a", LineStart, ctx),
@@ -109,8 +128,6 @@ pub fn bind_keys(cx: &mut App) {
         // The rest of what a Mac text view does with the arrows: by word with
         // option, by paragraph with option up and down, and shift on any of
         // them extending the selection rather than moving the caret.
-        K::new("shift-home", SelectToLineStart, ctx),
-        K::new("shift-end", SelectToLineEnd, ctx),
         K::new("cmd-shift-left", SelectToLineStart, ctx),
         K::new("cmd-shift-right", SelectToLineEnd, ctx),
         K::new("cmd-shift-up", SelectToDocumentStart, ctx),
@@ -135,20 +152,28 @@ pub fn bind_keys(cx: &mut App) {
         K::new("ctrl-h", Backspace, ctx),
         K::new("ctrl-d", Delete, ctx),
         K::new("ctrl-k", DeleteToLineEnd, ctx),
-        K::new("cmd-z", Undo, ctx),
-        K::new("cmd-shift-z", Redo, ctx),
-        // `enter` inserts a newline here rather than confirming anything, which
-        // is why the composer cannot reuse the window's `Confirm` binding.
-        K::new("enter", Newline, ctx),
-        K::new("cmd-v", Paste, ctx),
-        K::new("cmd-x", Cut, ctx),
-        K::new("cmd-c", Copy, ctx),
         K::new("ctrl-cmd-space", ShowCharacterPalette, ctx),
-        // Text that is only there to be read: copying out of it is all there
-        // is to do. Everything else — the arrows, `j`, `k`, `backspace` —
-        // falls through to the window, which is where the reader wants it.
-        K::new("cmd-c", Copy, Some("ReadOnlyText")),
-        K::new("cmd-a", SelectAll, Some("ReadOnlyText")),
+    ]);
+
+    // What GTK, Qt and Windows agree on. Not a translation of the Mac's: here
+    // ctrl is the key for a word, and home and end are the ones for a line.
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([
+        K::new("ctrl-left", WordLeft, ctx),
+        K::new("ctrl-right", WordRight, ctx),
+        K::new("ctrl-shift-left", SelectWordLeft, ctx),
+        K::new("ctrl-shift-right", SelectWordRight, ctx),
+        K::new("ctrl-up", ParagraphUp, ctx),
+        K::new("ctrl-down", ParagraphDown, ctx),
+        K::new("ctrl-shift-up", SelectParagraphUp, ctx),
+        K::new("ctrl-shift-down", SelectParagraphDown, ctx),
+        K::new("ctrl-home", DocumentStart, ctx),
+        K::new("ctrl-end", DocumentEnd, ctx),
+        K::new("ctrl-shift-home", SelectToDocumentStart, ctx),
+        K::new("ctrl-shift-end", SelectToDocumentEnd, ctx),
+        K::new("ctrl-backspace", DeleteWordLeft, ctx),
+        K::new("ctrl-delete", DeleteWordRight, ctx),
+        K::new("ctrl-y", Redo, ctx),
     ]);
 }
 

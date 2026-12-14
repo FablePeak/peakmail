@@ -36,6 +36,12 @@ const BOARD_PROFILE_WIDTH: f32 = 420.;
 /// The date and account at the right of a line of history.
 const DATE_COLUMN: f32 = 118.;
 
+/// How to pick several people at once.
+#[cfg(target_os = "macos")]
+const PICKING: &str = "\u{2318}-click adds or takes out one; \u{21e7}-click or \u{21e7}\u{2191}\u{2193} picks a run of them. Escape lets go. Undo puts them all back.";
+#[cfg(not(target_os = "macos"))]
+const PICKING: &str = "Ctrl-click adds or takes out one; Shift-click or Shift with the arrows picks a run of them. Escape lets go. Undo puts them all back.";
+
 impl ClientsWindow {
     pub(crate) fn render_profile(&mut self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let pane = div()
@@ -422,7 +428,7 @@ impl ClientsWindow {
                 div()
                     .text_size(theme.small_text_size)
                     .text_color(theme.text_faint)
-                    .child("\u{2318}-click adds or takes out one; \u{21e7}-click or \u{21e7}\u{2191}\u{2193} picks a run of them. Escape lets go. Undo puts them all back."),
+                    .child(PICKING),
             )
             .into_any_element()
     }
@@ -1061,7 +1067,7 @@ impl ClientsWindow {
                                 })))
                             })
                             .child(
-                                chip("note-save", if editing { "Save note  \u{2318}\u{21a9}" } else { "Add note  \u{2318}\u{21a9}" }, true, theme)
+                                chip("note-save", format!("{} note  {}", if editing { "Save" } else { "Add" }, crate::keys::label("cmd-enter")), true, theme)
                                     .on_click(cx.listener(|this, _, _, cx| this.save_note(cx))),
                             ),
                     ),
@@ -1115,7 +1121,7 @@ impl ClientsWindow {
                             })))
                             .child(link(("note-delete", id as usize), "Delete", theme).on_click(cx.listener(move |this, _, _, cx| {
                                 let deleted = deleted.clone();
-                                this.run("Note deleted \u{2014} \u{2318}Z to bring it back", cx, move |book, _| {
+                                this.run(format!("Note deleted \u{2014} {} to bring it back", crate::keys::label("cmd-z")), cx, move |book, _| {
                                     book.delete_note(deleted.id)?;
                                     Ok(Some(Undo::Note(deleted)))
                                 })

@@ -19,6 +19,7 @@ use spool_core::{
     html::{Block, Span},
 };
 
+#[cfg(target_os = "macos")]
 use spool_core::sanitize;
 
 use crate::{

@@ -924,11 +924,11 @@ identity does not.
 
 ## Caveats
 
-- **macOS is what has been tested,** and now the only place the web-view
-  reader exists: it is a `WKWebView` and AppKit talk. gpui itself supports
-  Linux (X11/Wayland) and Windows, and everything else in the app is portable —
-  those platforms fall back to the block renderer until each grows a reader of
-  its own.
+- **macOS is the only platform with a release.** Linux is being worked on and
+  Windows is next, but neither is ready to use. HTML mail there is drawn by the
+  block renderer and cannot be composed, because both of those are a
+  `WKWebView`; there are no notifications; and passwords go in a file only you
+  can read, not a keyring.
 - **Changes made elsewhere do not arrive.** Archiving, moving and flagging are
   written back to the server now, through a queue that survives being offline;
   the other direction is not. Sync only asks for UIDs above the highest one it

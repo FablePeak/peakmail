@@ -961,11 +961,11 @@ impl Composer {
         self.workspace
             .update(cx, |workspace, cx| {
                 workspace.restored_draft = Some((id, draft));
+                let key = crate::keys::native("cmd-shift-d");
                 workspace.status = match subject.as_str() {
-                    "" => "Draft saved \u{2014} cmd-shift-d to keep writing".into(),
+                    "" => format!("Draft saved \u{2014} {key} to keep writing"),
                     subject => format!(
-                        "Draft saved: \u{201c}{}\u{201d} \u{2014} cmd-shift-d to keep writing",
-                        subject
+                        "Draft saved: \u{201c}{subject}\u{201d} \u{2014} {key} to keep writing"
                     ),
                 };
                 cx.notify();

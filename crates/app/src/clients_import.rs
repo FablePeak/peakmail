@@ -777,8 +777,8 @@ impl ClientsWindow {
             )));
         }
         let token_hint = match form.has_token {
-            true => "A token is saved in your keychain. Leave this empty to keep it.",
-            false => "Kept in your keychain, never in the book.",
+            true => format!("A token is saved in {}. Leave this empty to keep it.", spool_net::secrets::KEPT_IN),
+            false => format!("Kept in {}, never in the book.", spool_net::secrets::KEPT_IN),
         };
 
         column

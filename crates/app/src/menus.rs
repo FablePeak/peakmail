@@ -192,13 +192,18 @@ fn view_menu() -> Menu {
     }
 }
 
+#[cfg(target_os = "macos")]
+const PREVIEW_ATTACHMENT: &str = "Quick Look Attachment";
+#[cfg(not(target_os = "macos"))]
+const PREVIEW_ATTACHMENT: &str = "Save First Attachment";
+
 fn message_menu() -> Menu {
     Menu {
         name: "Message".into(),
         items: vec![
             MenuItem::action("Open", OpenSelected),
             MenuItem::separator(),
-            MenuItem::action("Quick Look Attachment", PreviewAttachment),
+            MenuItem::action(PREVIEW_ATTACHMENT, PreviewAttachment),
             MenuItem::action("Save Attachments to Downloads", SaveAttachments),
             MenuItem::separator(),
             MenuItem::action("Mark as Read", MarkRead),
@@ -244,14 +249,20 @@ fn window_menu(clients: bool) -> Menu {
 /// so these have to exist for ⌘W and ⌘M to appear next to their items rather
 /// than the items looking unbound.
 pub fn bind_keys(cx: &mut App) {
-    use gpui::KeyBinding as K;
+    use crate::keys::KeyBinding as K;
 
     cx.bind_keys([
         K::new("cmd-w", CloseWindow, None),
+        K::new("ctrl-cmd-f", ToggleFullScreen, None),
+    ]);
+
+    // Only a Mac has these. Elsewhere minimizing is the window manager's key
+    // to give out, and there is no such thing as hiding an application.
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([
         K::new("cmd-m", Minimize, None),
         K::new("cmd-h", Hide, None),
         K::new("cmd-alt-h", HideOthers, None),
-        K::new("ctrl-cmd-f", ToggleFullScreen, None),
     ]);
 }
 

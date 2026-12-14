@@ -104,6 +104,15 @@ pub const fn keychain_available() -> bool {
     cfg!(target_os = "macos")
 }
 
+/// Where secrets go, to finish a sentence that starts "kept in".
+///
+/// A plain file is a worse place than a keychain, and somebody typing a
+/// password should be told which of the two is getting it.
+pub const KEPT_IN: &str = match keychain_available() {
+    true => "your keychain",
+    false => "a file only you can read",
+};
+
 /// The shell command that reads this secret back, for display and for the
 /// `password_command` a hand-edited config would use.
 pub fn read_command(slot: Slot, account: &str) -> String {
@@ -382,6 +391,8 @@ mod tests {
         assert_eq!(names.len(), slots.len(), "one slot would overwrite another");
     }
 
+    // Elsewhere it names the file instead, which holds every account.
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_read_command_names_the_account() {
         let command = read_command(Slot::Password, "me@example.com");

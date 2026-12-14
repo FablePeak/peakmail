@@ -36,6 +36,7 @@ mod folder_tree;
 mod folder_ui;
 mod icons;
 mod images;
+mod keys;
 mod message_list;
 mod menus;
 mod message_view;
@@ -112,13 +113,27 @@ fn parse_args() -> Result<Args> {
             "--clients" => args.clients = Some(false),
             "--board" => args.clients = Some(true),
             "-h" | "--help" => {
-                println!("{}", include_str!("../help.txt"));
+                println!("{}", help());
                 std::process::exit(0);
             }
             other => anyhow::bail!("unrecognized argument: {other}"),
         }
     }
     Ok(args)
+}
+
+/// `--help`, with the keys this platform has.
+fn help() -> std::borrow::Cow<'static, str> {
+    let help = include_str!("../help.txt");
+    if cfg!(target_os = "macos") {
+        return help.into();
+    }
+    // The ones that are not just `cmd` becoming `ctrl`, first; see `keys`.
+    // Padded to what they replace, so the columns still line up.
+    help.replace("ctrl-n/p ", "alt-down/up ")
+        .replace("cmd-alt-d         ", "ctrl-shift-l      ")
+        .replace("cmd-", "ctrl-")
+        .into()
 }
 
 /// `~/.local/share/spool/mail.db`, or the platform equivalent.
@@ -260,6 +275,8 @@ fn main() -> Result<()> {
         text_area::bind_keys(cx);
         menus::bind_keys(cx);
         menus::init(settings.clients, cx);
+        #[cfg(not(target_os = "macos"))]
+        theme::find_mono_font(cx);
         cx.set_global(ActiveTheme(Theme::new(settings.theme)));
         assist::init(&settings, cx);
 
@@ -605,7 +622,7 @@ fn write_example_config() -> Result<()> {
     std::fs::write(&path, spool_net::Config::example())
         .with_context(|| format!("writing {}", path.display()))?;
 
-    println!("Wrote {}. Edit it, then run spool and press cmd-r.", path.display());
+    println!("Wrote {}. Edit it, then run spool and press {}.", path.display(), keys::native("cmd-shift-n"));
     Ok(())
 }
 

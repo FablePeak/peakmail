@@ -128,6 +128,35 @@ pub struct Theme {
     pub small_text_size: Pixels,
 }
 
+/// Monospace faces that come with a desktop, best first: GNOME's, Ubuntu's,
+/// KDE's, then the two that nearly every distribution installs.
+#[cfg(not(target_os = "macos"))]
+const MONO_FONTS: &[&str] = &[
+    "Adwaita Mono",
+    "Ubuntu Sans Mono",
+    "Ubuntu Mono",
+    "Noto Sans Mono",
+    "DejaVu Sans Mono",
+    "Liberation Mono",
+    "Consolas",
+];
+
+#[cfg(not(target_os = "macos"))]
+static MONO: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// Settles which monospace face to use, before the first theme is made.
+///
+/// Asked of the text system rather than assumed, because naming a face that is
+/// not installed gets a proportional one without a word said about it.
+#[cfg(not(target_os = "macos"))]
+pub fn find_mono_font(cx: &gpui::App) {
+    let installed = cx.text_system().all_font_names();
+    match MONO_FONTS.iter().find(|name| installed.iter().any(|have| have == *name)) {
+        Some(name) => drop(MONO.set(name)),
+        None => log::warn!("no monospace font found; plain text will not line up"),
+    }
+}
+
 /// Metrics are theme-independent for now; only the palette changes.
 struct Metrics;
 
@@ -140,7 +169,18 @@ impl Metrics {
     // one gets you whatever the text system falls back to, which is a
     // proportional face, silently. This machine had exactly that: a `mono_font`
     // of "SF Mono" that nothing was ever rendering.
-    const MONO: &'static str = "Monaco";
+    #[cfg(target_os = "macos")]
+    fn mono() -> &'static str {
+        "Monaco"
+    }
+
+    // Everywhere else there is no one answer, so it is whichever of these the
+    // machine turned out to have. See [`find_mono_font`].
+    #[cfg(not(target_os = "macos"))]
+    fn mono() -> &'static str {
+        MONO.get().copied().unwrap_or(MONO_FONTS[0])
+    }
+
     const TEXT: Pixels = px(13.);
     const SMALL: Pixels = px(11.);
 }
@@ -206,7 +246,7 @@ impl Theme {
             ],
 
             font: Metrics::FONT,
-            mono_font: Metrics::MONO,
+            mono_font: Metrics::mono(),
             text_size: Metrics::TEXT,
             small_text_size: Metrics::SMALL,
         }
@@ -266,7 +306,7 @@ impl Theme {
             ],
 
             font: Metrics::FONT,
-            mono_font: Metrics::MONO,
+            mono_font: Metrics::mono(),
             text_size: Metrics::TEXT,
             small_text_size: Metrics::SMALL,
         }

@@ -133,7 +133,7 @@ impl Workspace {
                 // extensions will eventually both contribute a "Refresh" and
                 // the row has to say which is which.
                 name: format!("{} \u{2014} {}", contributed.title, contributed.extension).into(),
-                keystroke: contributed.key.clone().unwrap_or_default().into(),
+                keystroke: crate::keys::native(contributed.key.as_deref().unwrap_or_default()).into_owned().into(),
                 action: Box::new(RunExtensionCommand { id: contributed.qualified }),
             });
         }
@@ -181,7 +181,7 @@ impl Workspace {
                 continue;
             };
 
-            if claimed.contains(key) {
+            if claimed.contains(&crate::keys::native(key)) {
                 log::info!(
                     "`{}` asked for `{key}`, which Spool binds already — it is in the palette",
                     contributed.qualified,
@@ -189,7 +189,7 @@ impl Workspace {
                 continue;
             }
 
-            bindings.push(gpui::KeyBinding::new(
+            bindings.push(crate::keys::KeyBinding::new(
                 key,
                 RunExtensionCommand { id: contributed.qualified.clone() },
                 // The mailbox window only. A keystroke that reached the

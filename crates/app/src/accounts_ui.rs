@@ -1227,8 +1227,11 @@ impl Workspace {
                 heading(
                     theme,
                     "Accounts",
-                    "Mail is synced from every account listed here. Passwords and sign-ins \
-                     are kept in your keychain, not in the config file.",
+                    format!(
+                        "Mail is synced from every account listed here. Passwords and sign-ins \
+                         are kept in {}, not in the config file.",
+                        spool_net::secrets::KEPT_IN,
+                    ),
                 )
                 .child(
                     button("accounts-add", theme, ButtonKind::Primary)
@@ -1790,10 +1793,13 @@ impl Workspace {
                     // deliberately not read back; say so, or it reads as
                     // "there is no password".
                     true => "Leave blank to keep the password already stored. Anything typed \
-                             here replaces it.",
-                    false => "Stored in your keychain, never in the config file. Most \
-                              providers want an app-specific password rather than your \
-                              login password.",
+                             here replaces it."
+                        .to_string(),
+                    false => format!(
+                        "Stored in {}, never in the config file. Most providers want an \
+                         app-specific password rather than your login password.",
+                        spool_net::secrets::KEPT_IN,
+                    ),
                 },
             ))
             .into_any_element()
@@ -2010,7 +2016,7 @@ impl Workspace {
 
 /// A section title with a sentence under it, and room for a button on the
 /// right.
-fn heading(theme: &Theme, title: &'static str, description: &'static str) -> Div {
+fn heading(theme: &Theme, title: &'static str, description: impl Into<SharedString>) -> Div {
     div()
         .flex()
         .items_start()
@@ -2033,7 +2039,7 @@ fn heading(theme: &Theme, title: &'static str, description: &'static str) -> Div
                     div()
                         .text_size(theme.small_text_size)
                         .text_color(theme.text_faint)
-                        .child(description),
+                        .child(description.into()),
                 ),
         )
 }

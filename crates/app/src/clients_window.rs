@@ -41,6 +41,7 @@ use crate::{
     chrome::Tip,
     clients::{self, BookFilter, ClientBook, Counts, Entry, Key, Section, Signal, Sort},
     clock::now_seconds,
+    keys::label as key_label,
     menus::CloseWindow,
     text_area::TextArea,
     text_input::{InputChanged, TextInput},
@@ -238,7 +239,7 @@ impl ClientsWindow {
             input.set_short_placeholder("Search");
             input
         });
-        let note_input = cx.new(|cx| TextArea::new("Write a note\u{2026}  \u{2318}\u{21a9} to save", cx));
+        let note_input = cx.new(|cx| TextArea::new(format!("Write a note\u{2026}  {} to save", key_label("cmd-enter")), cx));
         let tag_input = cx.new(|cx| TextInput::new("Add a tag", cx));
         let identity_input = cx.new(|cx| TextInput::new("Add an address, or @domain for a whole company", cx));
         let field_key = cx.new(|cx| TextInput::new("Field", cx));
@@ -1269,10 +1270,10 @@ impl ClientsWindow {
                     .bg(theme.background)
                     .border_1()
                     .border_color(theme.border)
-                    .child(segment("view-directory", "Directory", "\u{2318}1", self.view == View::Directory, theme).on_click(
+                    .child(segment("view-directory", "Directory", "cmd-1", self.view == View::Directory, theme).on_click(
                         cx.listener(|this, _, window, cx| this.set_view(View::Directory, window, cx)),
                     ))
-                    .child(segment("view-board", "Board", "\u{2318}2", self.view == View::Board, theme).on_click(
+                    .child(segment("view-board", "Board", "cmd-2", self.view == View::Board, theme).on_click(
                         cx.listener(|this, _, window, cx| this.set_view(View::Board, window, cx)),
                     )),
             )
@@ -1337,11 +1338,11 @@ impl ClientsWindow {
                     .child(format!("Indexing mail {:.0}%", b.fraction() * 100.))
             }))
             .child(
-                tool("clients-new", "+ New", "New client  \u{2318}N", theme)
+                tool("clients-new", "+ New", format!("New client  {}", key_label("cmd-n")), theme)
                     .on_click(cx.listener(|this, _, window, cx| this.open_new_client(window, cx))),
             )
             .child(
-                tool("clients-import", "Import\u{2026}", "Import contacts from a CSV, vCard or JSON file  \u{2318}\u{21e7}I", theme)
+                tool("clients-import", "Import\u{2026}", format!("Import contacts from a CSV, vCard or JSON file  {}", key_label("cmd-shift-i")), theme)
                     .on_click(cx.listener(|this, _, window, cx| this.open_import(window, cx))),
             )
             .child(
@@ -1919,7 +1920,7 @@ impl ClientsWindow {
                         .cursor_pointer()
                         .hover(|s| s.text_color(theme.text))
                         .on_click(cx.listener(|this, _, window, cx| this.undo(&UndoAction, window, cx)))
-                        .child("Undo \u{2318}Z"),
+                        .child(format!("Undo {}", key_label("cmd-z"))),
                 )
             })
     }
@@ -1993,11 +1994,12 @@ fn segment(id: &'static str, label: &'static str, keys: &'static str, on: bool, 
         .text_size(theme.small_text_size)
         .when(on, |s| s.bg(theme.selected).text_color(theme.text))
         .when(!on, |s| s.text_color(theme.text_muted).hover(|s| s.text_color(theme.text)))
-        .tooltip(move |_, cx| cx.new(|_| Tip { text: keys.into() }).into())
+        .tooltip(move |_, cx| cx.new(|_| Tip { text: key_label(keys).into() }).into())
         .child(label)
 }
 
-pub(crate) fn tool(id: &'static str, label: &'static str, tip: &'static str, theme: &Theme) -> Stateful<Div> {
+pub(crate) fn tool(id: &'static str, label: &'static str, tip: impl Into<SharedString>, theme: &Theme) -> Stateful<Div> {
+    let tip = tip.into();
     div()
         .id(id)
         .flex_shrink_0()
@@ -2010,7 +2012,7 @@ pub(crate) fn tool(id: &'static str, label: &'static str, tip: &'static str, the
         .text_size(theme.small_text_size)
         .text_color(theme.text_muted)
         .hover(|s| s.bg(theme.hover).text_color(theme.text))
-        .tooltip(move |_, cx| cx.new(|_| Tip { text: tip.into() }).into())
+        .tooltip(move |_, cx| cx.new(|_| Tip { text: tip.clone() }).into())
         .child(label)
 }
 
@@ -2287,7 +2289,7 @@ impl Workspace {
         }
         crate::menus::refresh(on, cx);
         self.status = match on {
-            true => "Clients added \u{2014} Window \u{2192} Clients, or \u{2318}\u{21e7}C on a message".into(),
+            true => format!("Clients added \u{2014} Window \u{2192} Clients, or {} on a message", key_label("cmd-shift-c")),
             false => "Clients removed; the book is kept for if you add it back".into(),
         };
         cx.notify();

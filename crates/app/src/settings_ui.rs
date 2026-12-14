@@ -375,12 +375,13 @@ impl Workspace {
                 div()
                     .text_size(theme.small_text_size)
                     .text_color(theme.text_muted)
-                    .child(
+                    .child(format!(
                         "A client book and a sales board, built from your mail: everyone you write to and \
                          everything you have said to each other, notes and tags, a board of where each sale \
                          stands, and a way to write to a group of them at once. Opens from the Window menu, \
-                         \u{2318}\u{21e7}C, or the mark beside a sender.",
-                    ),
+                         {}, or the mark beside a sender.",
+                        crate::keys::label("cmd-shift-c"),
+                    )),
             )
             .children(on.then(|| self.render_client_books(theme, cx)))
             .child(

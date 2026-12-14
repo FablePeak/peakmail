@@ -5,7 +5,9 @@
 //! palette entries and click handlers all dispatch the same action, so there is
 //! exactly one path from intent to behaviour.
 
-use gpui::{App, KeyBinding, actions};
+use gpui::{App, actions};
+
+use crate::keys::KeyBinding;
 
 actions!(
     mailbox,
@@ -183,6 +185,8 @@ actions!(
 /// it holds focus. Single-letter bindings live only in `MessageList` so that
 /// typing `f` into the search field searches for an `f` instead of flagging
 /// something.
+///
+/// Spelled for a Mac; [`crate::keys`] turns them into what other platforms press.
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
@@ -373,8 +377,11 @@ pub struct RunExtensionCommand {
 /// `KeyBinding` does not hand back the keystroke it was built from. The test
 /// below reads this file and fails if the two ever disagree, so the duplicate
 /// cannot rot.
-pub fn claimed_keystrokes() -> std::collections::BTreeSet<&'static str> {
-    CLAIMED.iter().copied().collect()
+///
+/// As this platform spells them, so a manifest asking for `ctrl-b` is refused
+/// where that is what the sidebar's `cmd-b` became.
+pub fn claimed_keystrokes() -> std::collections::BTreeSet<std::borrow::Cow<'static, str>> {
+    CLAIMED.iter().map(|keystroke| crate::keys::native(keystroke)).collect()
 }
 
 const CLAIMED: &[&str] = &[
@@ -388,10 +395,21 @@ const CLAIMED: &[&str] = &[
     "shift-up", "t", "tab", "u", "up", "v",
 ];
 
+/// What [`PreviewAttachment`] does, which is not the same everywhere: there is
+/// no Quick Look outside macOS, so there it saves the file and shows where.
+#[cfg(target_os = "macos")]
+const PREVIEW_FIRST_ATTACHMENT: &str = "Quick Look the first attachment";
+#[cfg(not(target_os = "macos"))]
+const PREVIEW_FIRST_ATTACHMENT: &str = "Save the first attachment";
+
 /// The palette's contents. Ordered by how often you would reach for them.
 pub fn commands() -> Vec<Command> {
     fn cmd(name: &'static str, keystroke: &'static str, action: impl gpui::Action) -> Command {
-        Command { name: name.into(), keystroke: keystroke.into(), action: Box::new(action) }
+        Command {
+            name: name.into(),
+            keystroke: crate::keys::native(keystroke).into_owned().into(),
+            action: Box::new(action),
+        }
     }
 
     vec![
@@ -421,7 +439,7 @@ pub fn commands() -> Vec<Command> {
         cmd("Unsubscribe from this list", "", Unsubscribe),
         cmd("Delete message", "backspace", DeleteMessage),
         cmd("Save attachments to Downloads", "cmd-shift-s", SaveAttachments),
-        cmd("Quick Look the first attachment", "cmd-y", PreviewAttachment),
+        cmd(PREVIEW_FIRST_ATTACHMENT, "cmd-y", PreviewAttachment),
         cmd("Undo the last move", "cmd-z", Undo),
         cmd("New folder\u{2026}", "cmd-shift-m", NewMailbox),
         cmd("Rename this folder\u{2026}", "", RenameMailbox),
@@ -478,7 +496,7 @@ mod tests {
         assert!(!bound.is_empty(), "the parse found nothing, so it is not checking anything");
         assert_eq!(
             bound,
-            claimed_keystrokes(),
+            CLAIMED.iter().copied().collect(),
             "CLAIMED and bind_keys disagree; an extension would be given a key the app uses, \
              or refused one it does not",
         );

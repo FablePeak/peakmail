@@ -342,6 +342,7 @@ pub fn install(mounted: &Mounted) -> Result<()> {
 }
 
 /// Exchanges two paths atomically.
+#[cfg(target_os = "macos")]
 fn swap(from: &Path, to: &Path) -> Result<()> {
     use std::os::unix::ffi::OsStrExt;
 
@@ -357,6 +358,14 @@ fn swap(from: &Path, to: &Path) -> Result<()> {
         bail!("could not put the new version in place: {error}");
     }
     Ok(())
+}
+
+/// Nothing calls this outside macOS: [`can_install`] is only true of a copy
+/// running from an `.app`, and everywhere else the check for updates opens the
+/// release's page instead. What installed Spool there is what updates it.
+#[cfg(not(target_os = "macos"))]
+fn swap(_from: &Path, _to: &Path) -> Result<()> {
+    bail!("Spool can only replace itself on macOS")
 }
 
 /// Starts the newly installed copy as a separate instance.
@@ -627,6 +636,7 @@ mod tests {
         assert_eq!(UpdateState::new(Stage::Checking).status(), Some("Checking\u{2026}"));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_team_requirement_is_one_codesign_can_read() {
         // A requirement that does not compile fails every verification, and

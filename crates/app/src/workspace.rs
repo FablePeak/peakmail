@@ -2785,10 +2785,11 @@ impl Workspace {
 
         // Sticky, because the first reload of the message list lands moments
         // after this and would otherwise clear it before it was read.
+        let key = crate::keys::native("cmd-shift-d");
         self.set_sticky_status(match draft.subject.trim() {
-            "" => "Unsent draft waiting \u{2014} cmd-shift-d to keep writing".into(),
+            "" => format!("Unsent draft waiting \u{2014} {key} to keep writing"),
             subject => format!(
-                "Unsent draft waiting: \u{201c}{}\u{201d} \u{2014} cmd-shift-d to keep writing",
+                "Unsent draft waiting: \u{201c}{}\u{201d} \u{2014} {key} to keep writing",
                 truncate(subject, 40)
             ),
         });
@@ -2821,7 +2822,10 @@ impl Workspace {
     ) {
         if self.demo {
             self.say(
-                "The demo mailbox does not send mail. The draft is kept: cmd-shift-d to reopen it.",
+                format!(
+                    "The demo mailbox does not send mail. The draft is kept: {} to reopen it.",
+                    crate::keys::native("cmd-shift-d"),
+                ),
                 cx,
             );
             if let Some(id) = draft_id {
@@ -2879,8 +2883,8 @@ impl Workspace {
                         // has already gone, so this line is the only thing
                         // standing between the sender and believing it went.
                         this.status = format!(
-                            "Not sent \u{2014} {:#}. The draft is kept: cmd-shift-d to try again.",
-                            e
+                            "Not sent \u{2014} {e:#}. The draft is kept: {} to try again.",
+                            crate::keys::native("cmd-shift-d"),
                         );
                         if let Some(id) = draft_id {
                             this.restored_draft = Some((id, draft));
@@ -3510,11 +3514,7 @@ impl Workspace {
                 this.say(said, cx);
                 // One reveal for all of them, so Finder opens once with the
                 // whole set selected rather than once per file.
-                std::process::Command::new("/usr/bin/open")
-                    .arg("-R")
-                    .args(&paths)
-                    .spawn()
-                    .ok();
+                reveal(&paths, cx);
                 cx.notify();
             })
             .ok();
@@ -3654,6 +3654,7 @@ impl Workspace {
         let _ = (window, press);
     }
 
+    #[cfg(target_os = "macos")]
     pub fn preview_attachment(
         &mut self,
         message: MessageId,
@@ -3734,6 +3735,23 @@ impl Workspace {
         });
     }
 
+    /// Saves it instead, where there is no Quick Look to show it with.
+    ///
+    /// The other way out would be `xdg-open`, and that is exactly the thing
+    /// [`Workspace::save_attachment`] is there not to do: it picks a program
+    /// by what the attachment says it is. So a click puts the file in front of
+    /// you, and opening it stays your decision.
+    #[cfg(not(target_os = "macos"))]
+    pub fn preview_attachment(
+        &mut self,
+        message: MessageId,
+        index: usize,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.save_attachment(message, index, name, cx);
+    }
+
     /// Says why an attachment did not open, on the chip and in the log.
     ///
     /// Both, because the chip has room for a few words and the reason is
@@ -3797,11 +3815,7 @@ impl Workspace {
                             cx,
                         );
                         // Reveal rather than open, for the reason above.
-                        std::process::Command::new("/usr/bin/open")
-                            .arg("-R")
-                            .arg(&path)
-                            .spawn()
-                            .ok();
+                        reveal(std::slice::from_ref(&path), cx);
                     })
                     .ok();
                 }
@@ -4364,7 +4378,7 @@ impl Workspace {
 
         if config.accounts.is_empty() {
             self.status =
-                "No accounts configured \u{2014} press cmd-, to add one".into();
+                format!("No accounts configured \u{2014} press {} to add one", crate::keys::native("cmd-,"));
             cx.notify();
             return;
         }
@@ -4679,6 +4693,23 @@ impl Workspace {
 
 }
 
+/// Shows saved files where they are, rather than opening them.
+///
+/// They are always saved into one folder. `open -R` selects every one of them
+/// in it; the other platforms can only point at a single file, and the first
+/// brings up the folder the rest are in.
+fn reveal(paths: &[std::path::PathBuf], cx: &gpui::App) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = cx;
+        std::process::Command::new("/usr/bin/open").arg("-R").args(paths).spawn().ok();
+    }
+    #[cfg(not(target_os = "macos"))]
+    if let Some(first) = paths.first() {
+        cx.reveal_path(first);
+    }
+}
+
 /// Writes bytes into the Downloads folder without overwriting anything.
 ///
 /// A second copy of `report.pdf` becomes `report (2).pdf` rather than
@@ -4687,10 +4718,8 @@ impl Workspace {
 fn write_to_downloads(name: &str, bytes: &[u8]) -> anyhow::Result<std::path::PathBuf> {
     use anyhow::Context as _;
 
-    let downloads = std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
-        .map(|home| home.join("Downloads"))
-        .context("no home directory to save into")?;
+    let downloads =
+        spool_core::paths::downloads_dir().context("no home directory to save into")?;
     std::fs::create_dir_all(&downloads)
         .with_context(|| format!("creating {}", downloads.display()))?;
 
@@ -4762,15 +4791,18 @@ const TOAST_LINGER: Duration = Duration::from_secs(5);
 /// The system previewer. An absolute path, not a name looked up on `PATH`:
 /// what this runs on a file that arrived in an email should not be decidable
 /// by the environment the app happened to launch with.
+#[cfg(target_os = "macos")]
 const QUICK_LOOK: &str = "/usr/bin/qlmanage";
 
 /// How often a running preview is checked for having been closed.
 ///
 /// Nobody is waiting on this — it only decides how long a temporary file
 /// outlives the window it was for.
+#[cfg(target_os = "macos")]
 const PREVIEW_POLL: Duration = Duration::from_millis(400);
 
 /// Removes a previewed file and the directory made for it.
+#[cfg(any(target_os = "macos", test))]
 fn clear_preview_dir(path: &std::path::Path) {
     // The directory as well as the file: one is made per preview, and they
     // would otherwise accumulate for the life of the process.
@@ -4791,6 +4823,7 @@ fn clear_preview_dir(path: &std::path::Path) {
 /// because Quick Look chooses its previewer from the extension and names the
 /// window after the file. Uniqueness comes from a directory per preview, so
 /// two attachments called `scan.pdf` cannot collide.
+#[cfg(any(target_os = "macos", test))]
 fn write_to_preview_dir(name: &str, bytes: &[u8]) -> anyhow::Result<std::path::PathBuf> {
     use anyhow::Context as _;
     use std::os::unix::fs::PermissionsExt as _;

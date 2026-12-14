@@ -55,7 +55,7 @@ actions!(
 );
 
 pub fn bind_keys(cx: &mut App) {
-    use gpui::KeyBinding as K;
+    use crate::keys::KeyBinding as K;
     let ctx = Some("TextInput");
     cx.bind_keys([
         K::new("backspace", Backspace, ctx),
@@ -65,18 +65,27 @@ pub fn bind_keys(cx: &mut App) {
         K::new("shift-left", SelectLeft, ctx),
         K::new("shift-right", SelectRight, ctx),
         K::new("cmd-a", SelectAll, ctx),
-        K::new("ctrl-a", Home, ctx),
-        K::new("ctrl-e", End, ctx),
         K::new("home", Home, ctx),
         K::new("end", End, ctx),
+        K::new("shift-home", SelectToStart, ctx),
+        K::new("shift-end", SelectToEnd, ctx),
+        K::new("cmd-z", Undo, ctx),
+        K::new("cmd-shift-z", Redo, ctx),
+        K::new("cmd-v", Paste, ctx),
+        K::new("cmd-x", Cut, ctx),
+        K::new("cmd-c", Copy, ctx),
+    ]);
+
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([
+        K::new("ctrl-a", Home, ctx),
+        K::new("ctrl-e", End, ctx),
         // What a Mac text field does with the rest of the keyboard: ⌘ for
         // the whole line, ⌥ for a word, and shift on either to select.
         K::new("cmd-left", Home, ctx),
         K::new("cmd-right", End, ctx),
         K::new("cmd-up", Home, ctx),
         K::new("cmd-down", End, ctx),
-        K::new("shift-home", SelectToStart, ctx),
-        K::new("shift-end", SelectToEnd, ctx),
         K::new("cmd-shift-left", SelectToStart, ctx),
         K::new("cmd-shift-right", SelectToEnd, ctx),
         K::new("cmd-shift-up", SelectToStart, ctx),
@@ -94,12 +103,19 @@ pub fn bind_keys(cx: &mut App) {
         K::new("ctrl-f", Right, ctx),
         K::new("ctrl-h", Backspace, ctx),
         K::new("ctrl-d", Delete, ctx),
-        K::new("cmd-z", Undo, ctx),
-        K::new("cmd-shift-z", Redo, ctx),
-        K::new("cmd-v", Paste, ctx),
-        K::new("cmd-x", Cut, ctx),
-        K::new("cmd-c", Copy, ctx),
         K::new("ctrl-cmd-space", ShowCharacterPalette, ctx),
+    ]);
+
+    // See the same list in `text_area.rs`.
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([
+        K::new("ctrl-left", WordLeft, ctx),
+        K::new("ctrl-right", WordRight, ctx),
+        K::new("ctrl-shift-left", SelectWordLeft, ctx),
+        K::new("ctrl-shift-right", SelectWordRight, ctx),
+        K::new("ctrl-backspace", DeleteWordLeft, ctx),
+        K::new("ctrl-delete", DeleteWordRight, ctx),
+        K::new("ctrl-y", Redo, ctx),
     ]);
 }
 

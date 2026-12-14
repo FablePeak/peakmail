@@ -546,11 +546,12 @@ impl Workspace {
             .children(error.map(|error| error_line(theme, error)))
             .children(ready.then(|| self.render_model_picker(Provider::Claude, theme, cx)))
             .child(
-                div().text_size(theme.small_text_size).text_color(theme.text_faint).child(
+                div().text_size(theme.small_text_size).text_color(theme.text_faint).child(format!(
                     "Make a key in the Anthropic Console, at console.anthropic.com. Requests are \
                      billed to that account. Anthropic doesn\u{2019}t let other apps use a Claude.ai \
-                     plan, so a key is the way in. It is kept in your keychain.",
-                ),
+                     plan, so a key is the way in. It is kept in {}.",
+                    spool_net::secrets::KEPT_IN,
+                )),
             )
             .into_any_element()
     }
