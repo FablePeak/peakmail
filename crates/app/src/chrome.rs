@@ -8,7 +8,7 @@ use gpui::{
 };
 
 use crate::{
-    actions::{Archive, Compose, DeleteMessage, Forward, Reply, ReplyAll, ToggleFlag, ToggleSidebar},
+    actions::{Archive, Compose, DeleteMessage, Forward, OpenSettings, Reply, ReplyAll, ToggleFlag, ToggleSidebar},
     activity::ActivityKind,
     frame, icons,
     perf::{format_count, format_duration},
@@ -252,6 +252,10 @@ impl Workspace {
                 ),
             )
             .children(self.settings.clients.then(|| clients_button(theme, cx)))
+            // The Mac has Settings in its menu bar, where everybody looks for
+            // it. Nothing else has a menu bar, and a shortcut is no help to
+            // somebody who does not know it yet.
+            .when(cfg!(not(target_os = "macos")), |bar| bar.child(settings_button(theme, cx)))
             .children(frame::controls(theme, window).map(|buttons| buttons.ml_2()))
     }
 
@@ -702,9 +706,27 @@ fn tool_button(
 /// way in, so the same shape — and an svg takes its colour from itself, not
 /// the row, which is why the hover reaches it through the group.
 fn clients_button(theme: &Theme, cx: &mut Context<Workspace>) -> Stateful<Div> {
+    window_button("toolbar-clients", icons::PERSON, "Clients", theme)
+        .on_click(cx.listener(|this, _, _, cx| this.open_clients(cx)))
+}
+
+/// Settings, beside it.
+fn settings_button(theme: &Theme, cx: &mut Context<Workspace>) -> Stateful<Div> {
+    window_button("toolbar-settings", icons::SETTINGS, "Settings (Ctrl+,)", theme).on_click(
+        cx.listener(|_, _, window, cx| window.dispatch_action(Box::new(OpenSettings), cx)),
+    )
+}
+
+/// A toolbar button that opens a window of its own.
+fn window_button(
+    id: &'static str,
+    icon: &'static str,
+    tip: &'static str,
+    theme: &Theme,
+) -> Stateful<Div> {
     frame::not_a_handle(div())
-        .id("toolbar-clients")
-        .group("toolbar-clients")
+        .id(id)
+        .group(id)
         .flex()
         .items_center()
         .justify_center()
@@ -715,14 +737,13 @@ fn clients_button(theme: &Theme, cx: &mut Context<Workspace>) -> Stateful<Div> {
         .rounded_md()
         .cursor_pointer()
         .hover(|s| s.bg(theme.hover))
-        .tooltip(|_, cx| cx.new(|_| Tip { text: "Clients".into() }).into())
-        .on_click(cx.listener(|this, _, _, cx| this.open_clients(cx)))
+        .tooltip(move |_, cx| cx.new(|_| Tip { text: tip.into() }).into())
         .child(
-            gpui::svg()
-                .path(crate::icons::PERSON)
+            svg()
+                .path(icon)
                 .size(px(15.))
                 .text_color(theme.text_muted)
-                .group_hover("toolbar-clients", |s| s.text_color(theme.text)),
+                .group_hover(id, |s| s.text_color(theme.text)),
         )
 }
 

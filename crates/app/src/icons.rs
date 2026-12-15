@@ -24,6 +24,9 @@ pub const PERSON: &str = "person";
 pub const CHEVRON_RIGHT: &str = "chevron-right";
 pub const CHEVRON_DOWN: &str = "chevron-down";
 
+/// The way into Settings, where there is no menu bar to hold it.
+pub const SETTINGS: &str = "settings";
+
 /// Move to Trash in the toolbar, where the system font has no mark of its own
 /// for it.
 pub const DELETE: &str = "delete";
@@ -58,6 +61,7 @@ const FILES: &[(&str, &[u8])] = &[
     (PERSON, include_bytes!("../icons/person.svg")),
     (CHEVRON_RIGHT, include_bytes!("../icons/chevron-right.svg")),
     (CHEVRON_DOWN, include_bytes!("../icons/chevron-down.svg")),
+    (SETTINGS, include_bytes!("../icons/settings.svg")),
     (DELETE, include_bytes!("../icons/delete.svg")),
     (WINDOW_CLOSE, include_bytes!("../icons/window-close.svg")),
     (WINDOW_MINIMIZE, include_bytes!("../icons/window-minimize.svg")),
