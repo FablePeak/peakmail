@@ -29,8 +29,12 @@ pub enum Handler {
     Other(Option<String>),
     /// The question has no answer from here: this process is not running as
     /// Spool.app — `cargo run`, say — so there is no app for macOS to point
-    /// the scheme at.
+    /// the scheme at. On Linux, the same for a Spool with no desktop entry.
     Unbundled,
+    /// Chosen in the system's own settings, and not something an app can
+    /// change: inside a Flatpak.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    System,
 }
 
 impl Handler {
@@ -69,7 +73,12 @@ pub fn current() -> Handler {
     Handler::Other(name)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub fn current() -> Handler {
+    linux::current()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "freebsd")))]
 pub fn current() -> Handler {
     Handler::Unbundled
 }
@@ -105,11 +114,114 @@ pub fn claim() -> smol::channel::Receiver<Result<(), String>> {
     answer
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub fn claim() -> smol::channel::Receiver<Result<(), String>> {
+    linux::claim()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "freebsd")))]
 pub fn claim() -> smol::channel::Receiver<Result<(), String>> {
     let (done, answer) = smol::channel::bounded(1);
     let _ = done.try_send(Err("Only available on macOS".to_string()));
     answer
+}
+
+/// Linux keeps the choice in `mimeapps.list`, by desktop entry, and
+/// `xdg-mime` reads and writes it the way each desktop expects.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+mod linux {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    use super::Handler;
+
+    /// Spool's desktop entry: the app's id, as the windows carry it.
+    const ENTRY: &str = "com.joedesigns.spool.desktop";
+    const SCHEME: &str = "x-scheme-handler/mailto";
+
+    pub fn current() -> Handler {
+        // A Flatpak declares what it opens in its entry, and the person
+        // chooses in the system's settings. It cannot see `mimeapps.list`.
+        if Path::new("/.flatpak-info").exists() {
+            return Handler::System;
+        }
+        // No entry, nothing for the desktop to point at.
+        if find(ENTRY).is_none() {
+            return Handler::Unbundled;
+        }
+        let Ok(output) = Command::new("xdg-mime").args(["query", "default", SCHEME]).output() else {
+            return Handler::Other(None);
+        };
+        let theirs = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if theirs == ENTRY {
+            return Handler::Spool;
+        }
+        if theirs.is_empty() {
+            return Handler::Other(None);
+        }
+        let name = find(&theirs)
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|text| name(&text))
+            .or_else(|| theirs.strip_suffix(".desktop").map(str::to_string));
+        Handler::Other(name)
+    }
+
+    pub fn claim() -> smol::channel::Receiver<Result<(), String>> {
+        let (done, answer) = smol::channel::bounded(1);
+        std::thread::spawn(move || {
+            // Where the choice is written, which xdg-mime will not make itself.
+            if let Some(config) = config_home() {
+                let _ = std::fs::create_dir_all(config);
+            }
+            let result = match Command::new("xdg-mime").args(["default", ENTRY, SCHEME]).output() {
+                Ok(output) if output.status.success() => Ok(()),
+                Ok(output) => Err(String::from_utf8_lossy(&output.stderr).trim().to_string()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    Err("xdg-mime is not installed; it comes with xdg-utils.".to_string())
+                }
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = done.send_blocking(result);
+        });
+        answer
+    }
+
+    fn config_home() -> Option<PathBuf> {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+    }
+
+    /// Where a desktop entry is installed, looked for where the desktop
+    /// looks: the user's own first, then the system's.
+    fn find(entry: &str) -> Option<PathBuf> {
+        let home = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
+        let system = std::env::var("XDG_DATA_DIRS")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "/usr/local/share:/usr/share".to_string());
+        home.into_iter()
+            .chain(system.split(':').map(PathBuf::from))
+            .map(|dir| dir.join("applications").join(entry))
+            .find(|path| path.is_file())
+    }
+
+    /// The name an entry gives its app, untranslated.
+    pub(super) fn name(entry: &str) -> Option<String> {
+        let mut in_entry = false;
+        for line in entry.lines().map(str::trim) {
+            if line.starts_with('[') {
+                in_entry = line == "[Desktop Entry]";
+            } else if in_entry && let Some(name) = line.strip_prefix("Name=") {
+                return Some(name.trim().to_string());
+            }
+        }
+        None
+    }
 }
 
 impl Workspace {
@@ -137,8 +249,16 @@ impl Workspace {
                 self.say("Spool already opens email links", cx);
                 return;
             }
-            Handler::Unbundled => {
+            Handler::Unbundled if cfg!(target_os = "macos") => {
                 self.say("Only Spool.app can be the default email app, not a build run from cargo", cx);
+                return;
+            }
+            Handler::Unbundled => {
+                self.say("Only an installed Spool can be the default email app; see scripts/install-linux.sh", cx);
+                return;
+            }
+            Handler::System => {
+                self.say("Choose Spool for email under Default Apps in your system settings", cx);
                 return;
             }
             Handler::Unknown | Handler::Other(_) => {}
@@ -151,12 +271,17 @@ impl Workspace {
 
         let answer = claim();
         cx.spawn(async move |this, cx| {
-            let result = answer.recv().await.unwrap_or_else(|_| Err("no answer from macOS".into()));
+            let result = answer.recv().await.unwrap_or_else(|_| Err("no answer from the system".into()));
             this.update(cx, |this, cx| {
                 this.claiming_default_mail = false;
                 this.default_mail = current();
                 match (&this.default_mail, result) {
                     (Handler::Spool, _) => this.say("Email links now open in Spool", cx),
+                    // On Linux the reason is usually worth reading: a missing
+                    // tool, rather than somebody saying no to a prompt.
+                    (_, Err(why)) if !cfg!(target_os = "macos") => {
+                        this.say(format!("Could not make Spool the default email app: {why}"), cx);
+                    }
                     (_, Err(why)) => {
                         log::info!("macOS did not make Spool the default email app: {why}");
                         this.say("Email links still open in another app", cx);
@@ -274,5 +399,16 @@ impl Workspace {
             Some(mail) => self.compose_mailto(mail, cx),
             None => log::warn!("asked to open a link that is not mailto: {url}"),
         }
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "freebsd")))]
+mod tests {
+    #[test]
+    fn an_entry_is_named_by_its_own_name_and_not_a_translation_or_an_action() {
+        let entry = "[Desktop Entry]\nType=Application\nName[de]=Post\nName=Thunderbird\n\n\
+                     [Desktop Action ComposeMessage]\nName=Write a message\n";
+        assert_eq!(super::linux::name(entry).as_deref(), Some("Thunderbird"));
+        assert_eq!(super::linux::name("[Desktop Action X]\nName=No\n"), None);
     }
 }

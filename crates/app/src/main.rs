@@ -37,6 +37,8 @@ mod folder_tree;
 mod folder_ui;
 mod icons;
 mod images;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+mod instance;
 mod keys;
 mod message_list;
 mod menus;
@@ -89,10 +91,13 @@ struct Args {
     write_config: bool,
     /// Open Clients at launch: `Some(true)` on the board.
     clients: Option<bool>,
+    /// `mailto:` links to write to, which is how Linux hands one over: the
+    /// desktop entry runs `spool %u`.
+    links: Vec<String>,
 }
 
 fn parse_args() -> Result<Args> {
-    let mut args = Args { db: None, demo: None, bench: None, write_config: false, clients: None };
+    let mut args = Args { db: None, demo: None, bench: None, write_config: false, clients: None, links: Vec::new() };
     let mut argv = std::env::args().skip(1);
 
     while let Some(arg) = argv.next() {
@@ -116,6 +121,9 @@ fn parse_args() -> Result<Args> {
             "-h" | "--help" => {
                 println!("{}", help());
                 std::process::exit(0);
+            }
+            link if link.get(..7).is_some_and(|scheme| scheme.eq_ignore_ascii_case("mailto:")) => {
+                args.links.push(link.to_string());
             }
             other => anyhow::bail!("unrecognized argument: {other}"),
         }
@@ -216,6 +224,21 @@ fn main() -> Result<()> {
         None => (args.db.unwrap_or_else(default_db_path), None),
     };
 
+    // Before the store is touched, and before a demo is made afresh over the
+    // top of one in use: if a copy of Spool already has this store, it gets
+    // the links and this one goes. The Mac sees to that itself.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    let other_copies = match instance::claim(&path, &args.links) {
+        instance::Start::HandedOver => {
+            // Said for whoever started it from a terminal, who might otherwise
+            // wonder why nothing happened there: a `--demo` asked for while
+            // that demo is open is not made afresh, for one.
+            println!("Spool is already open on {}; handed over to it.", path.display());
+            return Ok(());
+        }
+        instance::Start::First(arrivals) => arrivals,
+    };
+
     let store = if let Some(count) = seed_with {
         // Regenerating is the point of the flag, so it starts from empty.
         let started = Instant::now();
@@ -265,6 +288,10 @@ fn main() -> Result<()> {
     // the callback is given no `App` to act with, and the mailbox it is meant
     // for may not exist yet when it fires.
     let (links, arrived_links) = smol::channel::unbounded::<Vec<String>>();
+    // The ones it was started with, which is how they come on Linux.
+    if !args.links.is_empty() {
+        let _ = links.try_send(args.links);
+    }
     let application = Application::new().with_assets(icons::Icons);
     application.on_open_urls(move |urls| {
         let _ = links.try_send(urls);
@@ -395,6 +422,28 @@ fn main() -> Result<()> {
             let workspace = workspace.clone();
             async move |cx| {
                 while let Ok(urls) = arrived_links.recv().await {
+                    let handled = workspace.update(cx, |workspace, cx| {
+                        for url in &urls {
+                            workspace.open_link(url, cx);
+                        }
+                    });
+                    if handled.is_err() {
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+
+        // What later copies handed over before they went: links to write
+        // to, or nothing, which means they were started to bring Spool
+        // forward. Either way the mailbox comes to the front.
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        cx.spawn({
+            let workspace = workspace.clone();
+            async move |cx| {
+                while let Ok(urls) = other_copies.recv().await {
+                    let _ = mailbox.update(cx, |_, window, _| window.activate_window());
                     let handled = workspace.update(cx, |workspace, cx| {
                         for url in &urls {
                             workspace.open_link(url, cx);

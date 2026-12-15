@@ -1,7 +1,9 @@
 spool — an email client built on gpui, the framework Zed is written in
 
 USAGE
-    spool [options]
+    spool [options] [mailto:...]
+
+    A mailto: link opens a new message to it.
 
 OPTIONS
     --db <path>       open a specific store (default: ~/.local/share/spool/mail.db)

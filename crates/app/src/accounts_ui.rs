@@ -1284,14 +1284,20 @@ impl Workspace {
         use crate::default_mail::Handler;
 
         let claiming = self.claiming_default_mail;
+        let mac = cfg!(target_os = "macos");
         let status: SharedString = match (&self.default_mail, claiming) {
-            (_, true) => "Waiting for macOS\u{2026}".into(),
+            (_, true) if mac => "Waiting for macOS\u{2026}".into(),
+            (_, true) => "Waiting for the system\u{2026}".into(),
             (Handler::Spool, _) => "Spool opens them.".into(),
             (Handler::Other(Some(name)), _) => format!("{name} opens them now.").into(),
             (Handler::Other(None), _) => "Another app opens them now.".into(),
-            (Handler::Unbundled, _) => {
+            (Handler::Unbundled, _) if mac => {
                 "Only Spool.app can open them \u{2014} not a build run from cargo.".into()
             }
+            (Handler::Unbundled, _) => {
+                "Only an installed Spool can open them \u{2014} see scripts/install-linux.sh.".into()
+            }
+            (Handler::System, _) => "Choose Spool for email under Default Apps in your system settings.".into(),
             (Handler::Unknown, _) => "".into(),
         };
 
