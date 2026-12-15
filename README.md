@@ -584,6 +584,8 @@ initial_limit = 2000
 # With nothing else set, the password comes from the keychain. An explicit
 # source wins, for anyone who keeps credentials somewhere else:
 # password_command = "security find-generic-password -s spool -a me@example.com -w"
+# or on Linux:
+# password_command = "secret-tool lookup service spool account me@example.com"
 ```
 
 Presets for iCloud, Outlook, Fastmail and Yahoo are written but commented out
@@ -922,13 +924,41 @@ signature is different every build — so a copy run from `target/` asks for
 your mail passwords again after every rebuild, and one signed with a stable
 identity does not.
 
+### On Linux
+
+It runs on Wayland and X11, and draws its own title bar where the desktop
+leaves that to the app, as GNOME does. It needs a Vulkan driver, which Mesa
+provides on any distribution, and to build, the libraries gpui links against.
+On Debian and Ubuntu:
+
+```
+sudo apt install build-essential pkg-config clang cmake libssl-dev \
+  libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev
+cargo build --release
+```
+
+To use it rather than work on it:
+
+```
+scripts/install-linux.sh    # builds, then installs for you alone
+```
+
+That puts `spool` in `~/.local/bin`, with its icon and an entry in the app
+grid, and needs no root. Once it is installed, Settings → Accounts can make it
+the app that opens email links. Passwords and sign-ins go to your keyring
+(GNOME Keyring, or anything else that speaks the Secret Service, which recent
+KWallet does), or to a file only you can read on a machine with none; Settings
+says which. `--uninstall` takes it away again and leaves
+your mail where it is.
+
 ## Caveats
 
-- **macOS is the only platform with a release.** Linux is being worked on and
-  Windows is next, but neither is ready to use. HTML mail there is drawn by the
-  block renderer and cannot be composed, because both of those are a
-  `WKWebView`; there are no notifications; and passwords go in a file only you
-  can read, not a keyring.
+- **Linux is new, and Windows is next.** Linux builds, runs and installs (see
+  [Building](#building)) and is tested under GNOME on Wayland and on X11, but
+  there is no release to download yet. HTML mail is drawn by the block
+  renderer, and there is no HTML editor: an HTML message is written as text,
+  with the same marks for bold, lists and links. Both of those are a
+  `WKWebView` on the Mac. There is no unread count on the dock icon.
 - **Changes made elsewhere do not arrive.** Archiving, moving and flagging are
   written back to the server now, through a queue that survives being offline;
   the other direction is not. Sync only asks for UIDs above the highest one it

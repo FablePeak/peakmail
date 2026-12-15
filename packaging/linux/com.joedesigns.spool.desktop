@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Spool
+GenericName=Mail Client
+Comment=Mail, from the keyboard
+Icon=com.joedesigns.spool
+Exec=spool %u
+Terminal=false
+Categories=Network;Email;
+Keywords=email;mail;imap;gmail;
+MimeType=x-scheme-handler/mailto;
+StartupNotify=true
+StartupWMClass=com.joedesigns.spool
