@@ -32,7 +32,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates curl git \
-            build-essential pkg-config clang cmake libssl-dev \
+            build-essential pkg-config clang cmake libssl-dev perl \
             libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev
       - uses: actions/checkout@v4
       - name: Install rustup
@@ -62,16 +62,17 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
         include:
           - image: ubuntu:22.04
-            setup: apt-get update && apt-get install -y libssl3 libxkbcommon-x11-0 libfontconfig1
+            setup: apt-get update && apt-get install -y libxkbcommon-x11-0 libfontconfig1
           - image: debian:12
-            setup: apt-get update && apt-get install -y libssl3 libxkbcommon-x11-0 libfontconfig1
+            setup: apt-get update && apt-get install -y libxkbcommon-x11-0 libfontconfig1
           - image: fedora:latest
-            setup: dnf install -y openssl-libs libxkbcommon-x11 fontconfig tar gzip
+            setup: dnf install -y libxkbcommon-x11 fontconfig tar gzip
           - image: archlinux:latest
-            setup: pacman -Sy --noconfirm openssl libxkbcommon-x11 fontconfig
+            setup: pacman -Sy --noconfirm libxkbcommon-x11 fontconfig
     steps:
       - uses: actions/download-artifact@v4
         with:

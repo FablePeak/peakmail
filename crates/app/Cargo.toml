@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Builds OpenSSL in rather than using the system's. For the Linux download,
+# which has to start on distributions with different major versions of it.
+static-openssl = ["spool-net/static-openssl"]
+
 [dependencies]
 spool-core.workspace = true
 spool-store.workspace = true

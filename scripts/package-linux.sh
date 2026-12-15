@@ -13,7 +13,9 @@ id=com.joedesigns.spool
 name=spool-linux-$(uname -m)
 out=target/$name
 
-cargo build --release --locked -p spool
+# With its own OpenSSL: Arch is on 4 while Debian and Fedora are on 3, and a
+# binary linked to one does not start beside the other.
+cargo build --release --locked -p spool --features static-openssl
 
 rm -rf "$out"
 mkdir -p "$out"
