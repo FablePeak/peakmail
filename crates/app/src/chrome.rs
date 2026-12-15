@@ -4,13 +4,13 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, Animation, AnimationExt, Context, Div, Hsla, Pixels, Render, SharedString,
-    Stateful, Window, div, ease_in_out, prelude::*, px, relative,
+    Stateful, Window, div, ease_in_out, prelude::*, px, relative, svg,
 };
 
 use crate::{
     actions::{Archive, Compose, DeleteMessage, Forward, Reply, ReplyAll, ToggleFlag, ToggleSidebar},
     activity::ActivityKind,
-    frame,
+    frame, icons,
     perf::{format_count, format_duration},
     sync_flow::Flow,
     theme::{Theme, ThemeAccess},
@@ -26,6 +26,9 @@ use crate::{
 pub(crate) const TRAFFIC_LIGHT_INSET: f32 = 78.;
 #[cfg(not(target_os = "macos"))]
 pub(crate) const TRAFFIC_LIGHT_INSET: f32 = 12.;
+
+/// The toolbar's mark for Move to Trash.
+const BACKSPACE: &str = "\u{232B}";
 
 /// Height of the top strip, shared by the sidebar's header and the content's
 /// so the two line up across the divider.
@@ -99,7 +102,7 @@ impl Workspace {
                 // The keystroke for this is backspace, and this is the glyph
                 // for backspace. The sidebar's own Trash mark reads as "no
                 // entry" out of that context.
-                "\u{232B}",
+                BACKSPACE,
                 "Move to Trash",
                 has_message,
                 false,
@@ -657,6 +660,7 @@ fn tool_button(
 
     frame::not_a_handle(div())
         .id(id)
+        .group(id)
         .flex()
         .items_center()
         .justify_center()
@@ -676,7 +680,19 @@ fn tool_button(
                     window.dispatch_action(action.boxed_clone(), cx);
                 }))
         })
-        .child(glyph)
+        .child(match glyph {
+            // Drawn rather than typed off the Mac; see `icons/delete.svg`.
+            BACKSPACE if cfg!(not(target_os = "macos")) => svg()
+                .path(icons::DELETE)
+                .size(px(14.))
+                .text_color(color)
+                .when(enabled, |this| {
+                    let hover = theme.text;
+                    this.group_hover(id, move |s| s.text_color(hover))
+                })
+                .into_any_element(),
+            _ => glyph.into_any_element(),
+        })
 }
 
 /// Clients, once it has been added: past the search field, apart from the

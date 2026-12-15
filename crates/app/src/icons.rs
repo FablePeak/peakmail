@@ -24,6 +24,10 @@ pub const PERSON: &str = "person";
 pub const CHEVRON_RIGHT: &str = "chevron-right";
 pub const CHEVRON_DOWN: &str = "chevron-down";
 
+/// Move to Trash in the toolbar, where the system font has no mark of its own
+/// for it.
+pub const DELETE: &str = "delete";
+
 /// The window buttons, where the desktop leaves them to the app.
 pub const WINDOW_CLOSE: &str = "window-close";
 pub const WINDOW_MINIMIZE: &str = "window-minimize";
@@ -54,6 +58,7 @@ const FILES: &[(&str, &[u8])] = &[
     (PERSON, include_bytes!("../icons/person.svg")),
     (CHEVRON_RIGHT, include_bytes!("../icons/chevron-right.svg")),
     (CHEVRON_DOWN, include_bytes!("../icons/chevron-down.svg")),
+    (DELETE, include_bytes!("../icons/delete.svg")),
     (WINDOW_CLOSE, include_bytes!("../icons/window-close.svg")),
     (WINDOW_MINIMIZE, include_bytes!("../icons/window-minimize.svg")),
     (WINDOW_MAXIMIZE, include_bytes!("../icons/window-maximize.svg")),

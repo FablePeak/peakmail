@@ -1,0 +1,10 @@
+<!--
+  Move to Trash, off the Mac: the backspace key's own mark, drawn the way the
+  Mac's system font draws it. The fonts Linux falls back to for U+232B make it
+  wide, with a cross that runs corner to corner, next to which nothing else in
+  the toolbar looks like it belongs.
+-->
+<svg viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M5.9 3 H12.6 A1.7 1.7 0 0 1 14.3 4.7 V11.3 A1.7 1.7 0 0 1 12.6 13 H5.9 A1.7 1.7 0 0 1 4.7 12.5 L1.6 8.9 A1.4 1.4 0 0 1 1.6 7.1 L4.7 3.5 A1.7 1.7 0 0 1 5.9 3 Z" stroke="#000" stroke-width="1.3" stroke-linejoin="round"/>
+  <path d="M7.3 6 L11.3 10 M11.3 6 L7.3 10" stroke="#000" stroke-width="1.3" stroke-linecap="round"/>
+</svg>
