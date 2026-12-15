@@ -550,7 +550,7 @@ impl Workspace {
                     "Make a key in the Anthropic Console, at console.anthropic.com. Requests are \
                      billed to that account. Anthropic doesn\u{2019}t let other apps use a Claude.ai \
                      plan, so a key is the way in. It is kept in {}.",
-                    spool_net::secrets::KEPT_IN,
+                    spool_net::secrets::kept_in(),
                 )),
             )
             .into_any_element()

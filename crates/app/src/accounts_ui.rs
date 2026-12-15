@@ -1230,7 +1230,7 @@ impl Workspace {
                     format!(
                         "Mail is synced from every account listed here. Passwords and sign-ins \
                          are kept in {}, not in the config file.",
-                        spool_net::secrets::KEPT_IN,
+                        spool_net::secrets::kept_in(),
                     ),
                 )
                 .child(
@@ -1798,7 +1798,7 @@ impl Workspace {
                     false => format!(
                         "Stored in {}, never in the config file. Most providers want an \
                          app-specific password rather than your login password.",
-                        spool_net::secrets::KEPT_IN,
+                        spool_net::secrets::kept_in(),
                     ),
                 },
             ))

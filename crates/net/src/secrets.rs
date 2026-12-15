@@ -5,9 +5,12 @@
 //! keychain and the config keeps only a note that one is there.
 //!
 //! On macOS this shells out to `security`, the same tool the documented
-//! `password_command` uses — one mechanism to understand rather than two.
-//! Elsewhere there is no equivalent CLI, so it falls back to a file only the
-//! owner can read, which is weaker and says so.
+//! `password_command` uses — one mechanism to understand rather than two. On
+//! Linux it uses the desktop's keyring through the Secret Service (GNOME
+//! Keyring, KWallet, or inside a Flatpak the portal's own), with the same
+//! service and account names, so `secret-tool` can read what Spool wrote.
+//! Where there is no keyring at all — a machine with no desktop session — it
+//! falls back to a file only the owner can read, which is weaker and says so.
 
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
@@ -96,42 +99,69 @@ impl Slot {
     pub const ALL: [Slot; 3] = [Slot::Password, Slot::RefreshToken, Slot::GoogleClient];
 }
 
-/// True when secrets go to a real keychain rather than a file.
-///
-/// The UI says which, because "stored in your keychain" and "stored in a file
-/// on this disk" deserve different amounts of trust.
-pub const fn keychain_available() -> bool {
-    cfg!(target_os = "macos")
+/// Where secrets go on this machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Backend {
+    /// The macOS keychain, through `security`.
+    Keychain,
+    /// The desktop's keyring, through the Secret Service.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "freebsd")), allow(dead_code))]
+    Keyring,
+    /// A file only the owner can read.
+    File,
+}
+
+fn backend() -> Backend {
+    if cfg!(target_os = "macos") {
+        return Backend::Keychain;
+    }
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    if keyring::available() {
+        return Backend::Keyring;
+    }
+    Backend::File
 }
 
 /// Where secrets go, to finish a sentence that starts "kept in".
 ///
 /// A plain file is a worse place than a keychain, and somebody typing a
-/// password should be told which of the two is getting it.
-pub const KEPT_IN: &str = match keychain_available() {
-    true => "your keychain",
-    false => "a file only you can read",
-};
+/// password should be told which of the two is getting it. Asked rather than
+/// fixed, because on Linux it depends on whether a keyring is running.
+pub fn kept_in() -> &'static str {
+    match backend() {
+        Backend::Keychain => "your keychain",
+        Backend::Keyring => "your keyring",
+        Backend::File => "a file only you can read",
+    }
+}
 
 /// The shell command that reads this secret back, for display and for the
 /// `password_command` a hand-edited config would use.
 pub fn read_command(slot: Slot, account: &str) -> String {
-    if keychain_available() {
-        format!(
+    match backend() {
+        Backend::Keychain => format!(
             "security find-generic-password -s {} -a {} -w",
             slot.service(),
             account
-        )
-    } else {
-        format!("(from {})", fallback_path().display())
+        ),
+        Backend::Keyring => format!("secret-tool lookup service {} account {}", slot.service(), account),
+        Backend::File => format!("(from {})", fallback_path().display()),
     }
 }
 
 pub fn store(slot: Slot, account: &str, secret: &str) -> Result<()> {
-    if keychain_available() {
-        keychain_store(slot, account, secret)
-    } else {
-        file_store(slot, account, Some(secret))
+    match backend() {
+        Backend::Keychain => keychain_store(slot, account, secret),
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        Backend::Keyring => {
+            keyring::store(slot, account, secret)?;
+            // Saved somewhere better, so not left behind somewhere worse.
+            if let Err(e) = file_store(slot, account, None) {
+                log::warn!("could not remove the old copy from {}: {e:#}", fallback_path().display());
+            }
+            Ok(())
+        }
+        _ => file_store(slot, account, Some(secret)),
     }
 }
 
@@ -140,9 +170,19 @@ pub fn store(slot: Slot, account: &str, secret: &str) -> Result<()> {
 /// A missing entry is `Ok(None)`: the first time an account is set up there is
 /// nothing there yet, and that is not a failure.
 pub fn load(slot: Slot, account: &str) -> Result<Option<String>> {
-    if keychain_available() {
-        keychain_load(slot, account)
-    } else {
+    match backend() {
+        Backend::Keychain => return keychain_load(slot, account),
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        Backend::Keyring => {
+            if let Some(secret) = keyring::load(slot, account)? {
+                return Ok(Some(secret));
+            }
+            // Stored in the file before there was a keyring to put it in. It
+            // moves when it is next saved, as a renamed one does on the Mac.
+        }
+        _ => {}
+    }
+    {
         let all = file_load()?;
         all.get(slot.service())
             .and_then(|m| m.get(account))
@@ -154,10 +194,14 @@ pub fn load(slot: Slot, account: &str) -> Result<Option<String>> {
 }
 
 pub fn delete(slot: Slot, account: &str) -> Result<()> {
-    if keychain_available() {
-        keychain_delete(slot, account)
-    } else {
-        file_store(slot, account, None)
+    match backend() {
+        Backend::Keychain => keychain_delete(slot, account),
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        Backend::Keyring => {
+            keyring::delete(slot, account)?;
+            file_store(slot, account, None)
+        }
+        _ => file_store(slot, account, None),
     }
 }
 
@@ -257,6 +301,104 @@ fn keychain_forget(service: &str, account: &str) -> Result<()> {
     Ok(())
 }
 
+/// The desktop's keyring, through the Secret Service.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+mod keyring {
+    use std::{collections::HashMap, sync::OnceLock};
+
+    use anyhow::{Context, Result};
+
+    use super::{Slot, decode};
+
+    /// Connected once, the first time a secret is wanted. `None` when there is
+    /// no keyring to connect to, which is the answer for the life of the
+    /// process: one does not appear partway through a session.
+    fn get() -> Option<&'static oo7::Keyring> {
+        static KEYRING: OnceLock<Option<oo7::Keyring>> = OnceLock::new();
+        KEYRING
+            .get_or_init(|| match smol::block_on(oo7::Keyring::new()) {
+                Ok(keyring) => Some(keyring),
+                Err(e) => {
+                    log::info!("no keyring ({e}); secrets go to a file instead");
+                    None
+                }
+            })
+            .as_ref()
+    }
+
+    pub fn available() -> bool {
+        get().is_some()
+    }
+
+    /// The names `secret-tool` looks things up by, so what Spool writes can
+    /// be read back the documented way, as on the Mac.
+    fn attributes(slot: Slot, account: &str) -> HashMap<&'static str, String> {
+        HashMap::from([("service", slot.service().to_string()), ("account", account.to_string())])
+    }
+
+    /// What the keyring's own window lists it as.
+    fn label(slot: Slot, account: &str) -> String {
+        match slot {
+            Slot::Password => format!("Spool: password for {account}"),
+            Slot::RefreshToken => format!("Spool: sign-in for {account}"),
+            Slot::GoogleClient => format!("Spool: Google Cloud client for {account}"),
+            Slot::ChatGpt => "Spool: ChatGPT sign-in".to_string(),
+            Slot::Claude => "Spool: Anthropic API key".to_string(),
+            Slot::ClientSource => format!("Spool: token for {account}"),
+        }
+    }
+
+    fn keyring() -> Result<&'static oo7::Keyring> {
+        get().context("there is no keyring")
+    }
+
+    pub fn store(slot: Slot, account: &str, secret: &str) -> Result<()> {
+        let keyring = keyring()?;
+        smol::block_on(async {
+            // A locked keyring asks to be unlocked here, in the desktop's own
+            // prompt, rather than refusing.
+            keyring.unlock().await?;
+            // Stored as it is: the keyring takes any bytes, so the encoding
+            // the keychain needs would only be something `secret-tool` hands
+            // back that is not the password.
+            keyring
+                .create_item(&label(slot, account), &attributes(slot, account), secret, true)
+                .await
+        })
+        .context("could not save to the keyring")
+    }
+
+    pub fn load(slot: Slot, account: &str) -> Result<Option<String>> {
+        let keyring = keyring()?;
+        let secret = smol::block_on(async {
+            let items = keyring.search_items(&attributes(slot, account)).await?;
+            let Some(item) = items.first() else { return Ok(None) };
+            if item.is_locked().await? {
+                item.unlock().await?;
+            }
+            item.secret().await.map(Some)
+        })
+        .context("could not read from the keyring")?;
+
+        secret
+            .map(|secret| {
+                let text = String::from_utf8(secret.to_vec()).context("the keyring returned a secret that is not text")?;
+                // A value someone put there by hand is returned as it is.
+                decode(&text)
+            })
+            .transpose()
+    }
+
+    pub fn delete(slot: Slot, account: &str) -> Result<()> {
+        let keyring = keyring()?;
+        smol::block_on(async {
+            keyring.unlock().await?;
+            keyring.delete(&attributes(slot, account)).await
+        })
+        .context("could not remove from the keyring")
+    }
+}
+
 fn encode(secret: &str) -> String {
     format!("{ENCODED_PREFIX}{}", base64(secret.as_bytes()))
 }
@@ -303,11 +445,14 @@ fn file_store(slot: Slot, account: &str, secret: Option<&str>) -> Result<()> {
                 .insert(account.to_string(), encode(secret));
         }
         None => {
-            if let Some(entries) = all.get_mut(slot.service()) {
-                entries.remove(account);
-                if entries.is_empty() {
-                    all.remove(slot.service());
-                }
+            let Some(entries) = all.get_mut(slot.service()) else { return Ok(()) };
+            // Nothing to take out is nothing to write: no rewriting the file,
+            // and no making one where there was none.
+            if entries.remove(account).is_none() {
+                return Ok(());
+            }
+            if entries.is_empty() {
+                all.remove(slot.service());
             }
         }
     }
@@ -391,7 +536,7 @@ mod tests {
         assert_eq!(names.len(), slots.len(), "one slot would overwrite another");
     }
 
-    // Elsewhere it names the file instead, which holds every account.
+    // With no keyring it names the file instead, which holds every account.
     #[cfg(target_os = "macos")]
     #[test]
     fn the_read_command_names_the_account() {
@@ -423,9 +568,17 @@ mod tests {
         assert!(decode(&format!("{ENCODED_PREFIX}not base64!")).is_err());
     }
 
-    #[cfg(target_os = "macos")]
+    // On Linux, only with a keyring running: `SPOOL_TEST_KEYRING=1`, so that
+    // a test run never writes into somebody's real keyring by surprise.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn a_secret_round_trips_through_the_keychain() {
+        if cfg!(target_os = "linux") {
+            if std::env::var_os("SPOOL_TEST_KEYRING").is_none() {
+                return;
+            }
+            assert_eq!(backend(), Backend::Keyring, "SPOOL_TEST_KEYRING is set but there is no keyring");
+        }
         // A unique account name, so a failed run leaves nothing that a later
         // run or a real account could collide with.
         let account = format!("spool-test-{}@example.invalid", std::process::id());
@@ -442,6 +595,18 @@ mod tests {
         // Storing twice updates rather than failing on a duplicate.
         store(Slot::Password, &account, "second").unwrap();
         assert_eq!(load(Slot::Password, &account).unwrap().as_deref(), Some("second"));
+
+        // The command the config file is told to use reads back the password
+        // itself. Not on the Mac, where what `security` prints is encoded.
+        if backend() == Backend::Keyring {
+            let read = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(read_command(Slot::Password, &account))
+                .output()
+                .expect("running secret-tool");
+            assert!(read.status.success(), "{}", String::from_utf8_lossy(&read.stderr));
+            assert_eq!(String::from_utf8_lossy(&read.stdout).trim_end(), "second");
+        }
 
         // The slots are independent.
         assert_eq!(load(Slot::RefreshToken, &account).unwrap(), None);

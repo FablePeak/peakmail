@@ -5912,6 +5912,7 @@ dependencies = [
  "futures",
  "log",
  "mail-parser",
+ "oo7",
  "serde",
  "serde_json",
  "smol",

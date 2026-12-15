@@ -17,3 +17,11 @@ smol = "2"
 async-imap = { version = "0.11", default-features = false, features = ["runtime-async-std"] }
 async-native-tls = "0.6"
 mail-parser = "0.11"
+
+# The desktop keyring, through the Secret Service. The features are gpui's own,
+# so this is the copy it already builds rather than a second one.
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.oo7]
+version = "0.5"
+default-features = false
+features = ["async-std", "native_crypto"]
+
