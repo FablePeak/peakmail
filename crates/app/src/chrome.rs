@@ -10,6 +10,7 @@ use gpui::{
 use crate::{
     actions::{Archive, Compose, DeleteMessage, Forward, Reply, ReplyAll, ToggleFlag, ToggleSidebar},
     activity::ActivityKind,
+    frame,
     perf::{format_count, format_duration},
     sync_flow::Flow,
     theme::{Theme, ThemeAccess},
@@ -44,7 +45,7 @@ impl Workspace {
         // label. The window's own minimum is 760, so this is the narrowest
         // the app can be plus the width of a field worth having.
         const ROOM_FOR_CHIPS: Pixels = px(940.);
-        let chips = window.viewport_size().width >= ROOM_FOR_CHIPS;
+        let chips = frame::content_size(window).width >= ROOM_FOR_CHIPS;
 
         let search = self.search.clone();
         let searching = !self.search_text.is_empty();
@@ -55,9 +56,11 @@ impl Workspace {
         let has_message = selected.is_some();
         let flagged = selected.is_some_and(|envelope| envelope.flags.is_flagged());
 
-        div()
-            // The whole bar is the window's drag handle, since there is no
-            // system titlebar behind it.
+        let (top_left, top_right) = frame::corners(window);
+
+        // The whole bar is the window's drag handle, since there is no system
+        // titlebar behind it. The Mac sees to that itself.
+        frame::handle(div(), window)
             .id("title-bar")
             .flex()
             .items_center()
@@ -69,6 +72,8 @@ impl Workspace {
             // edge itself.
             .pl(px(if self.sidebar_visible { 8. } else { TRAFFIC_LIGHT_INSET }))
             .pr_3()
+            .when(!self.sidebar_visible, |bar| bar.rounded_tl(top_left))
+            .rounded_tr(top_right)
             // The last line of defence for a narrow window: the buttons are a
             // fixed width and the row can run out of room, and a toolbar whose
             // contents paint past the window edge looks like a broken window
@@ -197,7 +202,7 @@ impl Workspace {
             // of a narrow window.
             .child(
                 div().flex_1().min_w_0().flex().justify_end().child(
-                div()
+                frame::not_a_handle(div())
                     .id("search-field")
                     .flex()
                     .items_center()
@@ -244,6 +249,7 @@ impl Workspace {
                 ),
             )
             .children(self.settings.clients.then(|| clients_button(theme, cx)))
+            .children(frame::controls(theme, window).map(|buttons| buttons.ml_2()))
     }
 
     /// The status bar: position, activity, transient status, undo — and, in a
@@ -649,7 +655,7 @@ fn tool_button(
         (true, false) => theme.text_muted,
     };
 
-    div()
+    frame::not_a_handle(div())
         .id(id)
         .flex()
         .items_center()
@@ -680,7 +686,7 @@ fn tool_button(
 /// way in, so the same shape — and an svg takes its colour from itself, not
 /// the row, which is why the hover reaches it through the group.
 fn clients_button(theme: &Theme, cx: &mut Context<Workspace>) -> Stateful<Div> {
-    div()
+    frame::not_a_handle(div())
         .id("toolbar-clients")
         .group("toolbar-clients")
         .flex()

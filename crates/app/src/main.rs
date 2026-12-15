@@ -32,6 +32,7 @@ mod extensions;
 mod clock;
 mod compose;
 mod flight;
+mod frame;
 mod folder_tree;
 mod folder_ui;
 mod icons;
@@ -290,7 +291,8 @@ fn main() -> Result<()> {
         // no longer fits the displays that are actually attached.
         let window_bounds = restore_bounds(settings.window, display);
 
-        let mailbox = cx.open_window(
+        let mailbox = frame::open(
+            cx,
             WindowOptions {
                 window_bounds: Some(window_bounds),
                 titlebar: Some(TitlebarOptions {

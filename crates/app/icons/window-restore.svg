@@ -1,0 +1,5 @@
+<!-- Restore, while maximised: one window behind another. See window-close.svg. -->
+<svg viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <rect x="3.5" y="5.5" width="7" height="7" rx="1" stroke="#000" stroke-width="1.4"/>
+  <path d="M6 3.5 L11.5 3.5 Q12.5 3.5 12.5 4.5 L12.5 10" stroke="#000" stroke-width="1.4" stroke-linecap="round"/>
+</svg>

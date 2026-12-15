@@ -24,6 +24,12 @@ pub const PERSON: &str = "person";
 pub const CHEVRON_RIGHT: &str = "chevron-right";
 pub const CHEVRON_DOWN: &str = "chevron-down";
 
+/// The window buttons, where the desktop leaves them to the app.
+pub const WINDOW_CLOSE: &str = "window-close";
+pub const WINDOW_MINIMIZE: &str = "window-minimize";
+pub const WINDOW_MAXIMIZE: &str = "window-maximize";
+pub const WINDOW_RESTORE: &str = "window-restore";
+
 /// The app's own icon, for the About window: a PNG drawn by
 /// `scripts/make_icon.py`, the same script the bundle's icon comes from, so
 /// the two cannot drift apart. Regenerate it with:
@@ -33,12 +39,25 @@ pub const CHEVRON_DOWN: &str = "chevron-down";
 pub const APP_ICON: &str = "spool.png";
 const APP_ICON_PNG: &[u8] = include_bytes!("../icons/spool.png");
 
+/// The app icon, as [`gpui::img`] has to be given it.
+///
+/// Not the bare name: gpui takes any string that parses as a URI for one, and
+/// `spool.png` parses as a host name, so `img(APP_ICON)` went looking for it
+/// on the network and drew nothing.
+pub fn app_icon() -> gpui::ImageSource {
+    gpui::ImageSource::Resource(gpui::Resource::Embedded(APP_ICON.into()))
+}
+
 /// Every icon, by the name [`gpui::svg`] asks for.
 const FILES: &[(&str, &[u8])] = &[
     (PAPERCLIP, include_bytes!("../icons/paperclip.svg")),
     (PERSON, include_bytes!("../icons/person.svg")),
     (CHEVRON_RIGHT, include_bytes!("../icons/chevron-right.svg")),
     (CHEVRON_DOWN, include_bytes!("../icons/chevron-down.svg")),
+    (WINDOW_CLOSE, include_bytes!("../icons/window-close.svg")),
+    (WINDOW_MINIMIZE, include_bytes!("../icons/window-minimize.svg")),
+    (WINDOW_MAXIMIZE, include_bytes!("../icons/window-maximize.svg")),
+    (WINDOW_RESTORE, include_bytes!("../icons/window-restore.svg")),
 ];
 
 pub struct Icons;
@@ -87,6 +106,19 @@ mod tests {
     fn the_app_icon_loads_and_is_a_png() {
         let bytes = Icons.load(APP_ICON).unwrap().expect("the app icon");
         assert!(bytes.starts_with(b"\x89PNG"), "not a PNG");
+    }
+
+    #[test]
+    fn the_app_icon_is_looked_for_in_the_binary_and_not_on_the_network() {
+        // The way it used to be asked for, which is the trap.
+        assert!(matches!(
+            gpui::ImageSource::from(APP_ICON),
+            gpui::ImageSource::Resource(gpui::Resource::Uri(_))
+        ));
+        assert!(matches!(
+            app_icon(),
+            gpui::ImageSource::Resource(gpui::Resource::Embedded(name)) if name.as_ref() == APP_ICON
+        ));
     }
 
     #[test]

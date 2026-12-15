@@ -18,6 +18,7 @@ use gpui::{
 
 use crate::{
     actions::Cancel,
+    frame::{self, TitleBar},
     menus::CloseWindow,
     theme::ThemeAccess,
     workspace::Workspace,
@@ -75,7 +76,7 @@ impl Render for SettingsWindow {
             workspace.render_settings(&theme, window, cx)
         });
 
-        div()
+        let content = div()
             .key_context("Settings")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::cancel))
@@ -88,7 +89,9 @@ impl Render for SettingsWindow {
             .text_size(theme.text_size)
             .text_color(theme.text)
             .line_height(px(18.))
-            .children(pane)
+            .children(pane);
+
+        frame::wrap(TitleBar::Titled("Settings".into()), content, window, cx)
     }
 }
 
@@ -151,7 +154,7 @@ pub fn open(workspace: Entity<Workspace>, cx: &mut App) {
         ..Default::default()
     };
 
-    let opened = cx.open_window(options, {
+    let opened = frame::open(cx, options, {
         let workspace = workspace.clone();
         move |_, cx| {
             cx.new(|cx| SettingsWindow {

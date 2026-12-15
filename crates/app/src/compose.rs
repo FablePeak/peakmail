@@ -2353,7 +2353,7 @@ impl Render for Composer {
             self.body.read(cx).focus_handle.clone().tab_index(next()).tab_stop(true),
         ];
 
-        div()
+        let content = div()
             // Its own context: `tab` moves between fields here, and the
             // mailbox's single-letter bindings belong to a window showing a
             // list, not to one you are typing into.
@@ -2565,7 +2565,10 @@ impl Render for Composer {
                             ),
                     ),
             ))
-            .children(group_panel)
+            .children(group_panel);
+
+        let title = self.titled.clone().unwrap_or_default();
+        crate::frame::wrap(crate::frame::TitleBar::Titled(title.into()), content, window, cx)
     }
 }
 
@@ -2951,7 +2954,7 @@ impl Workspace {
             ..Default::default()
         };
 
-        let opened = cx.open_window(options, |window, cx| {
+        let opened = crate::frame::open(cx, options, |window, cx| {
             cx.new(|cx| {
                 Composer::new(
                     &draft, focus, draft_id, identities, store, workspace, group, text_size, reminders, window,

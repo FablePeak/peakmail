@@ -1201,7 +1201,7 @@ impl Render for ClientsWindow {
             web_view.borrow_mut().hide();
         }
 
-        div()
+        let content = div()
             .key_context("Clients")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::close))
@@ -1241,7 +1241,9 @@ impl Render for ClientsWindow {
             )
             .child(self.render_status(&theme, cx))
             .children(self.render_sheet(&theme, window, cx))
-            .children(self.render_sort_menu(&theme, cx))
+            .children(self.render_sort_menu(&theme, cx));
+
+        crate::frame::wrap(crate::frame::TitleBar::Titled("Clients".into()), content, window, cx)
     }
 }
 
@@ -2109,7 +2111,7 @@ pub fn open(workspace: Entity<Workspace>, focus: Option<Address>, board: bool, c
     };
 
     let weak = workspace.downgrade();
-    let opened = cx.open_window(options, move |window, cx| {
+    let opened = crate::frame::open(cx, options, move |window, cx| {
         cx.new(|cx| {
             window.set_rem_size(px(16.));
             ClientsWindow::new(weak, window, cx)

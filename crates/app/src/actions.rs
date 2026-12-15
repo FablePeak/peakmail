@@ -412,7 +412,7 @@ pub fn commands() -> Vec<Command> {
         }
     }
 
-    vec![
+    let mut commands = vec![
         cmd("Search messages", "cmd-f", FocusSearch),
         cmd("New message", "cmd-n", Compose),
         cmd("Resume the saved draft", "cmd-shift-d", ResumeDraft),
@@ -464,7 +464,13 @@ pub fn commands() -> Vec<Command> {
         cmd("Check for updates\u{2026}", "", CheckForUpdates),
         cmd("Make Spool the default email app", "", MakeDefaultMailApp),
         cmd("Quit", "cmd-q", Quit),
-    ]
+    ];
+    // The Mac has it in the app menu. Nowhere else has a menu bar, and this is
+    // the only thing in one that has no key and no other way in.
+    if !cfg!(target_os = "macos") {
+        commands.insert(commands.len() - 1, cmd("About Spool", "", AboutSpool));
+    }
+    commands
 }
 
 #[cfg(test)]

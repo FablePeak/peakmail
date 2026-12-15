@@ -27,6 +27,7 @@ use crate::{
     activity::{Activities, ActivityKind},
     actions::*,
     folder_ui::{FolderAction, FolderPrompt},
+    frame,
     images::{Embedded, ImageStore, Remote},
     menus::CloseWindow,
     palette::{Destination, PaletteMode, PaletteState},
@@ -5348,7 +5349,7 @@ impl Render for Workspace {
 
         // How many rows fit, so PageDown moves by a screen rather than a guess.
         self.perf.visible_rows =
-            (window.viewport_size().height / self.settings.messages.row_height())
+            (frame::content_size(window).height / self.settings.messages.row_height())
                 .floor()
                 .max(1.) as usize;
 
@@ -5393,6 +5394,7 @@ impl Render for Workspace {
             })
             .child(content);
 
+        let (top_left, top_right) = frame::corners(window);
         let root = div()
             .key_context("Spool")
             .track_focus(&self.focus_handle)
@@ -5493,6 +5495,8 @@ impl Render for Workspace {
             // The window's own surface is the chrome; the content sits on top
             // of it as a card, so what shows through at the edges is panel.
             .bg(theme.panel)
+            .rounded_tl(top_left)
+            .rounded_tr(top_right)
             .font_family(theme.font)
             .text_size(theme.text_size)
             .text_color(theme.text)
@@ -5505,8 +5509,8 @@ impl Render for Workspace {
             )
             .children(self.render_palette(&theme, cx))
             .children(self.render_folder_menu(&theme, cx))
-            .children(self.render_folder_prompt(&theme, cx))
-;
+            .children(self.render_folder_prompt(&theme, cx));
+        let root = frame::wrap(frame::TitleBar::Toolbar, root, window, cx);
 
         if let Some(started) = frame_started {
             self.perf.record_frame(started.elapsed());

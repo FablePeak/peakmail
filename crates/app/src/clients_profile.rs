@@ -655,7 +655,7 @@ impl ClientsWindow {
         // that is known before it is measured.
         let width = match self.view {
             View::Directory => {
-                (window.viewport_size().width / px(1.)) - crate::clients_window::SIDEBAR_WIDTH - crate::clients_window::LIST_WIDTH - 1.
+                (crate::frame::content_size(window).width / px(1.)) - crate::clients_window::SIDEBAR_WIDTH - crate::clients_window::LIST_WIDTH - 1.
             }
             View::Board => BOARD_PROFILE_WIDTH - 1.,
         }

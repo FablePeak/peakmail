@@ -14,6 +14,7 @@ use crate::update::Stage;
 use spool_store::Scope;
 
 use crate::{
+    frame,
     perf::format_count,
     theme::Theme,
     workspace::{DraggedMessages, Workspace},
@@ -68,12 +69,13 @@ impl Workspace {
             .flex_shrink_0()
             .h_full()
             .bg(theme.panel)
+            .rounded_tl(frame::corners(window).0)
             // The sidebar runs the whole height of the window, so its own top
             // strip is where the traffic lights live. No rule crosses it: that
             // continuous panel down the side of the window is most of what
             // makes it read as a Mac app rather than a web page.
             .child(
-                div()
+                frame::handle(div(), window)
                     .flex()
                     .items_center()
                     .gap_2()
