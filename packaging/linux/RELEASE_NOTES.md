@@ -1,4 +1,7 @@
-**The first beta of Spool for Linux**, for Intel/AMD (x86_64) and ARM (aarch64).
+**Spool for Linux, in beta**, for Intel/AMD (x86_64) and ARM (aarch64).
+
+**Changed since beta 1:** the gear is gone from the toolbar. Open Settings with
+`Ctrl+,`, or press `Ctrl+K` and type "settings".
 
 ```
 curl -fsSL https://github.com/wes/spool/releases/download/@TAG@/install.sh | sh
