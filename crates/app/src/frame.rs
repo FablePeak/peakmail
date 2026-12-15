@@ -31,7 +31,7 @@ use crate::{
 
 /// What the desktop knows the app as. It is how GNOME finds the name and icon
 /// to show for a window, so it has to match the name of the `.desktop` file.
-const APP_ID: &str = "com.joedesigns.spool";
+pub(crate) const APP_ID: &str = "com.joedesigns.spool";
 
 /// The margin around the window that the shadow falls in. It is also what the
 /// pointer grabs to resize by, so it is as wide as something you have to hit.

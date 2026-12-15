@@ -24,6 +24,10 @@ smol.workspace = true
 # The reader embeds a real WKWebView for HTML mail, which means talking to
 # AppKit directly. macOS only, deliberately: there is no cross-platform web
 # view worth having, and the block renderer stays the fallback everywhere else.
+# Notifications, over the session bus. The copy the keyring already brings in.
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+zbus = { version = "5", default-features = false, features = ["async-io"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 block2 = "0.6"

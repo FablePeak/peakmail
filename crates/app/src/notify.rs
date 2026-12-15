@@ -141,7 +141,67 @@ fn bundled() -> bool {
     NSBundle::mainBundle().bundleIdentifier().is_some()
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Posts the banners through the desktop's notification service, which GNOME,
+/// KDE and the rest all answer to. Silent about failing, as on the Mac.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub fn post(banners: &[Banner]) {
+    if banners.is_empty() {
+        return;
+    }
+    let banners = banners.to_vec();
+    // Off the frame thread: a session bus slow to answer is not worth a frame,
+    // and nothing waits on the answer.
+    std::thread::spawn(move || {
+        if let Err(e) = smol::block_on(post_over_dbus(&banners)) {
+            log::debug!("could not post {} notification(s): {e}", banners.len());
+        }
+    });
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+async fn post_over_dbus(banners: &[Banner]) -> zbus::Result<()> {
+    use std::collections::HashMap;
+    use zbus::zvariant::Value;
+
+    let bus = zbus::Connection::session().await?;
+    for banner in banners {
+        // Which app it is from, so the desktop can show the right name and
+        // icon and group them; and what kind of thing it is.
+        let hints: HashMap<&str, Value> = HashMap::from([
+            ("desktop-entry", Value::from(crate::frame::APP_ID)),
+            ("category", Value::from("email.arrived")),
+        ]);
+        bus.call_method(
+            Some("org.freedesktop.Notifications"),
+            "/org/freedesktop/Notifications",
+            Some("org.freedesktop.Notifications"),
+            "Notify",
+            &(
+                "Spool",
+                // Nothing to replace: each message is a banner of its own.
+                0u32,
+                crate::frame::APP_ID,
+                banner.title.as_str(),
+                escape_markup(&banner.body),
+                Vec::<&str>::new(),
+                hints,
+                // However long the desktop keeps them.
+                -1i32,
+            ),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// The body of a notification is read as markup by GNOME and others, so a
+/// subject with `<` or `&` in it would arrive mangled, or not at all.
+#[cfg_attr(not(any(target_os = "linux", target_os = "freebsd")), allow(dead_code))]
+fn escape_markup(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "freebsd")))]
 pub fn post(_banners: &[Banner]) {}
 
 #[cfg(test)]
@@ -210,5 +270,22 @@ mod tests {
     #[test]
     fn nothing_arriving_says_nothing() {
         assert!(banners(&[], 0).is_empty());
+    }
+
+    #[test]
+    fn a_subject_with_markup_in_it_arrives_as_written() {
+        assert_eq!(escape_markup("Q&A: <b>not bold</b>"), "Q&amp;A: &lt;b&gt;not bold&lt;/b&gt;");
+    }
+
+    /// Posts a real one. Only with `SPOOL_TEST_NOTIFY=1`, and a desktop to
+    /// show it, since it lands on somebody's screen.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[test]
+    fn a_banner_reaches_the_desktop() {
+        if std::env::var_os("SPOOL_TEST_NOTIFY").is_none() {
+            return;
+        }
+        let banner = Banner { title: "Ana Ruiz".into(), body: "Q&A <tomorrow>".into() };
+        smol::block_on(post_over_dbus(&[banner])).expect("the notification service answered");
     }
 }
