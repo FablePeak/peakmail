@@ -44,6 +44,28 @@ uncommitted. A version that was tagged but never published — a publish that
 failed half-way — is offered again, to build and publish, while the app has not
 changed since the tag.
 
+## Releasing for Linux
+
+Push a tag named for the version in `Cargo.toml`, with the number of the beta:
+
+```sh
+git tag -a linux-v0.1.18-beta.2 -m "Spool for Linux 0.1.18 beta 2"
+git push origin linux-v0.1.18-beta.2
+```
+
+`.github/workflows/release-linux.yml` builds x86_64 and aarch64 on Ubuntu 22.04,
+whose glibc sets the oldest system the result runs on, starts the x86_64 one on
+four distributions, and publishes it with `packaging/linux/install.sh` and the
+notes in `packaging/linux/RELEASE_NOTES.md`. Write those first.
+
+It is always a prerelease, and has to be: Macs update from this repository's
+*latest* release and expect a disk image in it. The tags start with `linux-` so
+that `scripts/release.sh`, which looks for `v*`, does not count from them.
+
+For Gmail's one-button sign-in, set the `SPOOL_GOOGLE_CLIENT_ID` and
+`SPOOL_GOOGLE_CLIENT_SECRET` repository secrets. Without them the build works,
+and Gmail accounts need an app password or their own client.
+
 ## What the Mac needs, once
 
 - **The Developer ID certificate** — "Developer ID Application: JOE DESIGNS

@@ -1,6 +1,6 @@
 # Spool
 
-An email client for macOS built on [gpui](https://crates.io/crates/gpui) — the
+An email client for macOS, and for Linux in beta, built on [gpui](https://crates.io/crates/gpui) — the
 GPU-accelerated UI framework Zed is written in. Rust end to end, no Electron:
 the interface is drawn on the GPU, and the only web view is the one that shows
 HTML mail [as its sender laid it out](#rendering-html-mail).
@@ -17,6 +17,15 @@ This is a working answer to that, at a scale where the answer means something.
 — macOS 13 or later, Apple silicon and Intel. Signed, notarized, and it
 updates itself.
 
+**On Linux (beta)**, for Intel/AMD and ARM:
+
+```
+curl -fsSL https://github.com/wes/spool/releases/download/linux-v0.1.18-beta.1/install.sh | sh
+```
+
+That always installs the newest Linux release, for you alone and without root.
+See [Installing on Linux](#installing-on-linux).
+
 You don't have to connect an account to try it: the first window offers a
 **demo mailbox** of 50,000 made-up messages, kept apart from your own mail.
 Nothing in it syncs or sends, and one click at the foot of the sidebar takes
@@ -26,6 +35,35 @@ bigger one:
 ```
 spool --demo 250000
 ```
+
+## Installing on Linux
+
+The Linux version is a beta. It needs a 64-bit Intel/AMD or ARM machine, a
+distribution with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, or later), and
+a Vulkan driver, which Mesa provides on most desktops. It runs on Wayland and
+X11.
+
+```
+curl -fsSL https://github.com/wes/spool/releases/download/linux-v0.1.18-beta.1/install.sh | sh
+```
+
+The script finds the newest Linux release, checks the download against its
+checksum, and puts `spool` in `~/.local/bin` with an icon and an entry in your
+app menu. If your system is missing a library Spool needs, it says which and
+installs nothing.
+
+- **Update:** Spool tells you when there is a newer version. Run the same
+  command again to get it.
+- **Uninstall:** add `-s -- --uninstall` after `sh`. Your mail and accounts stay
+  where they are, in `~/.local/share/spool` and `~/.config/spool`.
+- **By hand:** the archives and their checksums are on the
+  [releases page](https://github.com/wes/spool/releases).
+
+Passwords go to your desktop's keyring, or to a file only you can read if there
+is none. Gmail's one-button sign-in may be missing from a beta build; an app
+password or [your own Google Cloud client](#using-your-own-google-cloud-client)
+works instead. [Caveats](#caveats) lists what Linux does not have yet, and
+[Building](#on-linux) covers building it yourself.
 
 ## Where it stands
 
@@ -954,8 +992,8 @@ your mail where it is.
 ## Caveats
 
 - **Linux is new, and Windows is next.** Linux builds, runs and installs (see
-  [Building](#building)) and is tested under GNOME on Wayland and on X11, but
-  there is no release to download yet. HTML mail is drawn by the block
+  [Building](#building)) and is tested under GNOME on Wayland and on X11, and
+  is [released as a beta](#installing-on-linux). It does not update itself. HTML mail is drawn by the block
   renderer, and there is no HTML editor: an HTML message is written as text,
   with the same marks for bold, lists and links. Both of those are a
   `WKWebView` on the Mac. There is no unread count on the dock icon.

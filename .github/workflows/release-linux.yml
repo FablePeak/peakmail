@@ -1,0 +1,111 @@
+# Builds Spool for Linux and publishes it as a prerelease.
+#
+# Started by pushing a tag such as linux-v0.1.18-beta.1. A prerelease on
+# purpose: installed Macs update from this repository's *latest* release, which
+# has to be one with a disk image in it, and a prerelease is never the latest.
+name: Release Linux
+
+on:
+  push:
+    tags: ["linux-v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    # The oldest distribution to support, for its glibc; see
+    # scripts/package-linux.sh.
+    container: ubuntu:22.04
+    timeout-minutes: 60
+    steps:
+      - name: Install what gpui links against
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git \
+            build-essential pkg-config clang cmake libssl-dev \
+            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev
+      - uses: actions/checkout@v4
+      - name: Install rustup
+        run: |
+          curl --proto '=https' -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: The tag has to name the version it contains
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          case "$GITHUB_REF_NAME" in
+            "linux-v$version" | "linux-v$version-beta."*) ;;
+            *) echo "$GITHUB_REF_NAME does not match $version" >&2; exit 1 ;;
+          esac
+      - name: Build
+        env:
+          SPOOL_LINUX_TAG: ${{ github.ref_name }}
+          SPOOL_GOOGLE_CLIENT_ID: ${{ secrets.SPOOL_GOOGLE_CLIENT_ID }}
+          SPOOL_GOOGLE_CLIENT_SECRET: ${{ secrets.SPOOL_GOOGLE_CLIENT_SECRET }}
+        run: scripts/package-linux.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spool-linux-${{ matrix.arch }}
+          path: target/spool-linux-${{ matrix.arch }}.tar.gz
+
+  # Starts on the distributions people have, before anybody is given it.
+  try:
+    needs: build
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        include:
+          - image: ubuntu:22.04
+            setup: apt-get update && apt-get install -y libssl3 libxkbcommon-x11-0 libfontconfig1
+          - image: debian:12
+            setup: apt-get update && apt-get install -y libssl3 libxkbcommon-x11-0 libfontconfig1
+          - image: fedora:latest
+            setup: dnf install -y openssl-libs libxkbcommon-x11 fontconfig tar gzip
+          - image: archlinux:latest
+            setup: pacman -Sy --noconfirm openssl libxkbcommon-x11 fontconfig
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: spool-linux-x86_64
+      - name: Start it on ${{ matrix.image }}
+        run: |
+          docker run --rm -v "$PWD:/in:ro" ${{ matrix.image }} sh -ec '
+            ( ${{ matrix.setup }} ) >/dev/null
+            tar -C /tmp -xzf /in/spool-linux-x86_64.tar.gz
+            ldd /tmp/spool-linux-x86_64/spool
+            ! ldd /tmp/spool-linux-x86_64/spool 2>&1 | grep "not found"
+            /tmp/spool-linux-x86_64/spool --help
+            /tmp/spool-linux-x86_64/spool --bench 1000'
+
+  publish:
+    needs: [build, try]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Publish the prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cp packaging/linux/install.sh out/
+          (cd out && sha256sum *.tar.gz > SHA256SUMS && cat SHA256SUMS)
+          sed "s/@TAG@/$TAG/g" packaging/linux/RELEASE_NOTES.md > notes.md
+          title=$(echo "${TAG#linux-v}" | sed 's/-beta\./ beta /')
+          gh release create "$TAG" out/* --verify-tag --prerelease --latest=false \
+            --title "Spool for Linux $title" --notes-file notes.md
