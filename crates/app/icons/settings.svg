@@ -1,8 +1,0 @@
-<!--
-  Settings: a gear, in the same line as the person beside it. Eight teeth, as
-  many as stay apart from each other at fifteen points.
--->
-<svg viewBox="1 1 14 14" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <path d="M6.89 3.38 L6.99 1.63 L9.01 1.63 L9.11 3.38 L10.48 3.95 L11.79 2.78 L13.22 4.21 L12.05 5.52 L12.62 6.89 L14.37 6.99 L14.37 9.01 L12.62 9.11 L12.05 10.48 L13.22 11.79 L11.79 13.22 L10.48 12.05 L9.11 12.62 L9.01 14.37 L6.99 14.37 L6.89 12.62 L5.52 12.05 L4.21 13.22 L2.78 11.79 L3.95 10.48 L3.38 9.11 L1.63 9.01 L1.63 6.99 L3.38 6.89 L3.95 5.52 L2.78 4.21 L4.21 2.78 L5.52 3.95 Z" stroke="#000" stroke-width="1.2" stroke-linejoin="round"/>
-  <circle cx="8" cy="8" r="2" stroke="#000" stroke-width="1.2"/>
-</svg>
