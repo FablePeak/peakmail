@@ -310,24 +310,59 @@ mod keyring {
 
     use super::{Slot, decode};
 
-    /// Connected once, the first time a secret is wanted. `None` when there is
-    /// no keyring to connect to, which is the answer for the life of the
-    /// process: one does not appear partway through a session.
-    fn get() -> Option<&'static oo7::Keyring> {
-        static KEYRING: OnceLock<Option<oo7::Keyring>> = OnceLock::new();
-        KEYRING
-            .get_or_init(|| match smol::block_on(oo7::Keyring::new()) {
-                Ok(keyring) => Some(keyring),
-                Err(e) => {
-                    log::info!("no keyring ({e}); secrets go to a file instead");
-                    None
-                }
-            })
-            .as_ref()
+    /// Whether there is a keyring to talk to, decided once: one does not appear
+    /// partway through a session. Asking never prompts anybody.
+    pub fn available() -> bool {
+        static AVAILABLE: OnceLock<bool> = OnceLock::new();
+        *AVAILABLE.get_or_init(|| {
+            let found = match sandboxed() {
+                true => open().map(|_| ()),
+                false => service().map(|_| ()),
+            };
+            if let Err(e) = &found {
+                log::info!("no keyring ({e:#}); secrets go to a file instead");
+            }
+            found.is_ok()
+        })
     }
 
-    pub fn available() -> bool {
-        get().is_some()
+    /// In a sandbox the keyring is the portal's, which has no collections to
+    /// ask after.
+    fn sandboxed() -> bool {
+        std::path::Path::new("/.flatpak-info").exists() || std::env::var_os("SNAP").is_some()
+    }
+
+    fn service() -> Result<oo7::dbus::Service<'static>> {
+        smol::block_on(oo7::dbus::Service::new()).context("connecting to the keyring")
+    }
+
+    static OPEN: OnceLock<oo7::Keyring> = OnceLock::new();
+
+    /// The keyring, for writing to. Somebody who has never had one is asked by
+    /// the desktop to make it here; saying no is an error, and not a reason to
+    /// put the secret in a file.
+    fn open() -> Result<&'static oo7::Keyring> {
+        if let Some(keyring) = OPEN.get() {
+            return Ok(keyring);
+        }
+        let keyring = smol::block_on(oo7::Keyring::new()).context("could not open the keyring")?;
+        Ok(OPEN.get_or_init(|| keyring))
+    }
+
+    /// The keyring, for reading from: `None` when nobody has made one yet.
+    ///
+    /// `oo7::Keyring::new` makes it, with a prompt, so it is only called once
+    /// there is one. Spool looks for sign-ins at launch, and looking is no
+    /// reason to ask anybody to choose a password.
+    fn existing() -> Result<Option<&'static oo7::Keyring>> {
+        if OPEN.get().is_none() && !sandboxed() {
+            let service = service()?;
+            let found = smol::block_on(service.with_alias("default")).context("looking for the keyring")?;
+            if found.is_none() {
+                return Ok(None);
+            }
+        }
+        open().map(Some)
     }
 
     /// The names `secret-tool` looks things up by, so what Spool writes can
@@ -348,12 +383,8 @@ mod keyring {
         }
     }
 
-    fn keyring() -> Result<&'static oo7::Keyring> {
-        get().context("there is no keyring")
-    }
-
     pub fn store(slot: Slot, account: &str, secret: &str) -> Result<()> {
-        let keyring = keyring()?;
+        let keyring = open()?;
         smol::block_on(async {
             // A locked keyring asks to be unlocked here, in the desktop's own
             // prompt, rather than refusing.
@@ -369,7 +400,7 @@ mod keyring {
     }
 
     pub fn load(slot: Slot, account: &str) -> Result<Option<String>> {
-        let keyring = keyring()?;
+        let Some(keyring) = existing()? else { return Ok(None) };
         let secret = smol::block_on(async {
             let items = keyring.search_items(&attributes(slot, account)).await?;
             let Some(item) = items.first() else { return Ok(None) };
@@ -390,7 +421,7 @@ mod keyring {
     }
 
     pub fn delete(slot: Slot, account: &str) -> Result<()> {
-        let keyring = keyring()?;
+        let Some(keyring) = existing()? else { return Ok(()) };
         smol::block_on(async {
             keyring.unlock().await?;
             keyring.delete(&attributes(slot, account)).await
