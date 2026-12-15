@@ -107,6 +107,10 @@ pub struct Release {
 ///
 /// `Ok(None)` is the ordinary answer: it means this copy is current.
 pub async fn check() -> Result<Option<Release>> {
+    if cfg!(target_os = "linux") {
+        return check_linux().await;
+    }
+
     let (status, body) = spool_net::http::fetch_status(
         RELEASES_API,
         "application/vnd.github+json",
@@ -130,6 +134,69 @@ pub async fn check() -> Result<Option<Release>> {
         serde_json::from_slice(&body).context("reading the release list")?;
 
     latest_from(&json)
+}
+
+/// Every release rather than the latest one: the Linux beta is published as a
+/// prerelease, which `releases/latest` leaves out, so that Macs are never
+/// offered a release with no disk image in it.
+const LINUX_RELEASES_API: &str = "https://api.github.com/repos/wes/spool/releases?per_page=30";
+
+/// The tag a Linux download was built from, set by the release workflow.
+const LINUX_TAG: Option<&str> = option_env!("SPOOL_LINUX_TAG");
+
+/// Whether to look for updates without being asked.
+///
+/// A copy that can replace itself, or a Linux one that came from a release and
+/// so has a newer download to point at. Not a build of somebody's own.
+pub fn checks_by_itself() -> bool {
+    can_install() || (cfg!(target_os = "linux") && LINUX_TAG.is_some())
+}
+
+async fn check_linux() -> Result<Option<Release>> {
+    let body = spool_net::http::fetch(
+        LINUX_RELEASES_API,
+        "application/vnd.github+json",
+        MAX_JSON_BYTES,
+    )
+    .await
+    .context("asking for the latest release")?;
+    let json = serde_json::from_slice(&body).context("reading the release list")?;
+
+    let mine = LINUX_TAG.and_then(linux_version).unwrap_or((current(), u32::MAX));
+    Ok(newest_linux(&json, mine, std::env::consts::ARCH))
+}
+
+/// `linux-v0.1.18-beta.2` as something to compare. A release that is not a
+/// beta comes after every beta of the same version.
+fn linux_version(tag: &str) -> Option<(Version, u32)> {
+    let tag = tag.strip_prefix("linux-").unwrap_or(tag);
+    match tag.split_once("-beta.") {
+        Some((version, beta)) => Some((Version::parse(version)?, beta.parse().ok()?)),
+        None => Some((Version::parse(tag)?, u32::MAX)),
+    }
+}
+
+/// The newest release with a Linux download for this processor, if it is newer
+/// than `mine`.
+fn newest_linux(json: &serde_json::Value, mine: (Version, u32), arch: &str) -> Option<Release> {
+    let wanted = format!("spool-linux-{arch}.tar.gz");
+    json.as_array()?
+        .iter()
+        .filter(|release| release["draft"].as_bool() != Some(true))
+        .filter(|release| {
+            release["assets"]
+                .as_array()
+                .is_some_and(|assets| assets.iter().any(|a| a["name"].as_str() == Some(&wanted)))
+        })
+        .filter_map(|release| Some((linux_version(release["tag_name"].as_str()?)?, release)))
+        .filter(|(version, _)| *version > mine)
+        .max_by_key(|(version, _)| *version)
+        .map(|((version, _), release)| Release {
+            version,
+            notes: release["body"].as_str().unwrap_or_default().trim().to_string(),
+            dmg_url: String::new(),
+            page_url: release["html_url"].as_str().unwrap_or_default().to_string(),
+        })
 }
 
 /// The half of [`check`] that does not need the network, so it can be tested.
@@ -522,6 +589,26 @@ impl UpdateState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_linux_copy_is_offered_only_a_newer_linux_download() {
+        let release = |tag: &str, asset: &str| {
+            serde_json::json!({ "tag_name": tag, "html_url": tag, "assets": [{ "name": asset }] })
+        };
+        let list = serde_json::json!([
+            release("v9.0.0", "Spool.dmg"),
+            release("linux-v0.1.18-beta.2", "spool-linux-x86_64.tar.gz"),
+            release("linux-v0.1.18-beta.10", "spool-linux-x86_64.tar.gz"),
+        ]);
+        let offered = |mine: &str, arch: &str| {
+            newest_linux(&list, linux_version(mine).unwrap(), arch).map(|r| r.page_url)
+        };
+
+        assert_eq!(offered("linux-v0.1.18-beta.1", "x86_64").as_deref(), Some("linux-v0.1.18-beta.10"));
+        assert_eq!(offered("linux-v0.1.18-beta.10", "x86_64"), None, "already the newest");
+        assert_eq!(offered("v0.1.18", "x86_64"), None, "a beta of what is already out");
+        assert_eq!(offered("linux-v0.1.18-beta.1", "aarch64"), None, "nothing for this processor");
+    }
 
     #[test]
     fn versions_read_with_or_without_their_v() {

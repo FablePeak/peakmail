@@ -776,7 +776,7 @@ impl Workspace {
         // running out of `target/` has nothing to replace, and telling its
         // developer that their own working tree is out of date every time
         // they press run would be a notification with no action behind it.
-        if crate::update::can_install() {
+        if crate::update::checks_by_itself() {
             this.check_for_updates(false, cx);
             // And again every few hours while it stays open: a Mac that is
             // never quit is a copy that would otherwise never hear of a
