@@ -195,8 +195,8 @@ impl Workspace {
     /// Nothing at all when there is nothing to say. A background check that
     /// found the current version already installed has no business taking a
     /// band of the sidebar to report it.
-    /// The foot of the sidebar: which Spool this is, and — when there is a
-    /// newer one — the button that installs it.
+    /// The foot of the sidebar: which Spool this is, when there is a newer
+    /// one the button that installs it, and the way into Settings.
     ///
     /// Always there, so the version is somewhere to be read without an About
     /// window; quiet, so a copy that is up to date says only its number.
@@ -250,6 +250,7 @@ impl Workspace {
                         .on_click(cx.listener(|workspace, _, _, cx| workspace.advance_update(cx)))
                         .child(label)
                 }))
+                .child(settings_button(theme))
                 .into_any_element(),
         )
     }
@@ -283,7 +284,7 @@ impl Workspace {
             .child(
                 folder_row(
                     "all-mail",
-                    "\u{2756}",
+                    crate::icons::FOLDER_ALL,
                     "All Mail".into(),
                     unread,
                     total,
@@ -566,7 +567,7 @@ impl Workspace {
 
         let mut row = folder_row(
             SharedString::from(format!("folder-{}-{}", context.email, node.path)),
-            node.role().glyph(),
+            crate::icons::folder(node.role()),
             node.name.clone().into(),
             unread,
             total,
@@ -713,6 +714,43 @@ fn twisty(
 /// Names the triangle's column, so hovering anywhere in it lights the chevron.
 const TWISTY_GROUP: &str = "twisty";
 
+/// A gear at the foot of the sidebar, for Settings.
+///
+/// The Mac has Settings in its menu bar, where everybody looks for it.
+/// Nothing else has a menu bar, and a shortcut is no help to somebody who
+/// does not know it yet — so it is here on every platform, out of the way of
+/// the toolbar's buttons that act on mail.
+fn settings_button(theme: &Theme) -> gpui::Stateful<gpui::Div> {
+    let tip: SharedString =
+        format!("Settings ({})", crate::keys::label("cmd-,")).into();
+    let (muted, bright) = (theme.text_faint, theme.text);
+    div()
+        .id("sidebar-settings")
+        .group("sidebar-settings")
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(22.))
+        .flex_shrink_0()
+        .rounded_md()
+        .cursor_pointer()
+        .hover(|s| s.bg(theme.hover))
+        .tooltip(move |_, cx| cx.new(|_| crate::chrome::Tip { text: tip.clone() }).into())
+        .on_click(|_, window, cx| {
+            window.dispatch_action(Box::new(crate::actions::OpenSettings), cx)
+        })
+        .child(
+            gpui::svg()
+                .path(crate::icons::SETTINGS)
+                .size(px(14.))
+                .text_color(muted)
+                .group_hover("sidebar-settings", move |s| s.text_color(bright)),
+        )
+}
+
+/// How big a folder's mark is drawn, inside its 14-point column.
+const FOLDER_ICON: f32 = 13.;
+
 /// How big the chevron is drawn, inside its column.
 const TWISTY_ICON: f32 = 10.;
 
@@ -829,7 +867,9 @@ enum Disclosure {
 #[allow(clippy::too_many_arguments)]
 fn folder_row(
     id: impl Into<gpui::ElementId>,
-    glyph: &'static str,
+    // The folder's mark: one of `crate::icons`, drawn rather than typed, so
+    // it is the same size and weight on every platform's fonts.
+    icon: &'static str,
     name: SharedString,
     unread: u32,
     total: u32,
@@ -876,8 +916,14 @@ fn folder_row(
             div()
                 .w(px(14.))
                 .flex_shrink_0()
-                .text_color(if selected { accent } else { theme.text_faint })
-                .child(glyph),
+                .flex()
+                .items_center()
+                .child(
+                    gpui::svg()
+                        .path(icon)
+                        .size(px(FOLDER_ICON))
+                        .text_color(if selected { accent } else { theme.text_faint }),
+                ),
         )
         .child(
             div()

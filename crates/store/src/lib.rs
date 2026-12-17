@@ -1361,6 +1361,7 @@ impl Store {
                         format: spool_core::draft::Format::parse(&format),
                         quoted_html,
                         html,
+                        signature_html: None,
                         // Filled in below: one query for the lot rather than
                         // one per draft, since the common case is a handful of
                         // drafts and at most one of them has files.
@@ -2672,6 +2673,7 @@ mod tests {
             format: spool_core::draft::Format::Html,
             quoted_html: Some("<div>On Monday, Ana wrote:</div><blockquote><p>Hi</p></blockquote>".into()),
             html: Some("<div id=\"spool-writing\"><p><b>Yes</b></p></div>".into()),
+            signature_html: None,
             attachments: vec![
                 Attached::new("q3.pdf", vec![1, 2, 3, 4, 5]),
                 // Bytes that are not text, because a BLOB column that

@@ -24,6 +24,34 @@ pub const PERSON: &str = "person";
 pub const CHEVRON_RIGHT: &str = "chevron-right";
 pub const CHEVRON_DOWN: &str = "chevron-down";
 
+/// The sidebar's folder marks, one for each role a folder can have, and one
+/// for the unified view above them. See `icons/folder-inbox.svg`.
+pub const FOLDER_INBOX: &str = "folder-inbox";
+pub const FOLDER_SENT: &str = "folder-sent";
+pub const FOLDER_DRAFTS: &str = "folder-drafts";
+pub const FOLDER_ARCHIVE: &str = "folder-archive";
+pub const FOLDER_TRASH: &str = "folder-trash";
+pub const FOLDER_JUNK: &str = "folder-junk";
+pub const FOLDER: &str = "folder";
+pub const FOLDER_ALL: &str = "folder-all";
+
+/// The mark for a folder, by what it is for.
+pub fn folder(role: spool_core::MailboxRole) -> &'static str {
+    use spool_core::MailboxRole;
+    match role {
+        MailboxRole::Inbox => FOLDER_INBOX,
+        MailboxRole::Sent => FOLDER_SENT,
+        MailboxRole::Drafts => FOLDER_DRAFTS,
+        MailboxRole::Archive => FOLDER_ARCHIVE,
+        MailboxRole::Trash => FOLDER_TRASH,
+        MailboxRole::Junk => FOLDER_JUNK,
+        MailboxRole::Other => FOLDER,
+    }
+}
+
+/// The way into Settings, at the foot of the sidebar.
+pub const SETTINGS: &str = "settings";
+
 /// Move to Trash in the toolbar, where the system font has no mark of its own
 /// for it.
 pub const DELETE: &str = "delete";
@@ -58,6 +86,15 @@ const FILES: &[(&str, &[u8])] = &[
     (PERSON, include_bytes!("../icons/person.svg")),
     (CHEVRON_RIGHT, include_bytes!("../icons/chevron-right.svg")),
     (CHEVRON_DOWN, include_bytes!("../icons/chevron-down.svg")),
+    (FOLDER_INBOX, include_bytes!("../icons/folder-inbox.svg")),
+    (FOLDER_SENT, include_bytes!("../icons/folder-sent.svg")),
+    (FOLDER_DRAFTS, include_bytes!("../icons/folder-drafts.svg")),
+    (FOLDER_ARCHIVE, include_bytes!("../icons/folder-archive.svg")),
+    (FOLDER_TRASH, include_bytes!("../icons/folder-trash.svg")),
+    (FOLDER_JUNK, include_bytes!("../icons/folder-junk.svg")),
+    (FOLDER, include_bytes!("../icons/folder.svg")),
+    (FOLDER_ALL, include_bytes!("../icons/folder-all.svg")),
+    (SETTINGS, include_bytes!("../icons/settings.svg")),
     (DELETE, include_bytes!("../icons/delete.svg")),
     (WINDOW_CLOSE, include_bytes!("../icons/window-close.svg")),
     (WINDOW_MINIMIZE, include_bytes!("../icons/window-minimize.svg")),

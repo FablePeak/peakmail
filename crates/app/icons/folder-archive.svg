@@ -1,0 +1,6 @@
+<!-- Archive: a box with its lid on. See folder-inbox.svg. -->
+<svg viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <rect x="1.9" y="2.6" width="12.2" height="3.2" rx="0.9" stroke="#000" stroke-width="1.3"/>
+  <path d="M3 5.8 V12.2 A1.1 1.1 0 0 0 4.1 13.3 H11.9 A1.1 1.1 0 0 0 13 12.2 V5.8" stroke="#000" stroke-width="1.3" stroke-linejoin="round"/>
+  <path d="M6.4 8.6 H9.6" stroke="#000" stroke-width="1.3" stroke-linecap="round"/>
+</svg>
