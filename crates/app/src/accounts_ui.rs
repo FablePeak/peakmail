@@ -142,6 +142,10 @@ impl StoredClient {
     }
 }
 
+/// How tall the signature's box is: a few lines of a typed signature
+/// without scrolling, and a window onto a longer one.
+const SIGNATURE_HEIGHT: f32 = 96.;
+
 pub struct AccountEditor {
     /// The account being edited, or `None` when adding.
     pub index: Option<usize>,
@@ -157,6 +161,9 @@ pub struct AccountEditor {
     pub fields: [Entity<TextInput>; Field::ALL.len()],
     /// The signature, which is the one field that is not a single line.
     pub signature: Entity<TextArea>,
+    /// The signature's box, which scrolls once the signature is taller than
+    /// it: an HTML signature pasted in is dozens of lines.
+    pub signature_scroll: gpui::ScrollHandle,
     pub probe: ProbeState,
     pub sign_in: SignInState,
     /// Set once a sign-in has stored a refresh token for this draft, so Save
@@ -212,8 +219,10 @@ impl AccountEditor {
             input
         });
 
+        let signature_scroll = gpui::ScrollHandle::new();
         let signature = cx.new(|cx| {
             let mut area = TextArea::new("Signed off with\u{2026}", cx);
+            area.follow_with(signature_scroll.clone());
             area.set_text(account.signature.clone(), cx);
             area
         });
@@ -228,6 +237,7 @@ impl AccountEditor {
             color: account.color,
             fields,
             signature,
+            signature_scroll,
             probe: ProbeState::Idle,
             sign_in: SignInState::Idle,
             signed_in: false,
@@ -1708,8 +1718,14 @@ impl Workspace {
             .child(
                 group(theme, "Signature")
                     .child(
+                        // The area grows to fit what is in it, so the box
+                        // around it scrolls: without that, a long signature
+                        // spilled out over the hint and the buttons below.
                         div()
-                            .h(px(76.))
+                            .id("signature")
+                            .h(px(SIGNATURE_HEIGHT))
+                            .overflow_y_scroll()
+                            .track_scroll(&editor.signature_scroll)
                             .px_2p5()
                             .py_1p5()
                             .rounded_md()
@@ -1724,7 +1740,7 @@ impl Workspace {
                     )
                     .child(hint(
                         theme,
-                        "Added above the quoted text when you reply, under a \u{201c}-- \u{201d} line.",
+                        "Added above the quoted text when you reply, under a \u{201c}-- \u{201d} line. Text or HTML.",
                     )),
             )
             // Problems, then the test results, then the buttons.

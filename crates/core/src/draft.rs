@@ -43,6 +43,14 @@ pub struct Draft {
     /// When it is set, [`Draft::body`] is the text read back out of it, so the
     /// two versions of the message say the same thing.
     pub html: Option<String>,
+    /// The account's signature as configured, when it is written in HTML.
+    ///
+    /// [`Draft::body`] carries it as text (see [`signature_text`]); this is
+    /// what the HTML part shows in its place, as long as that text is still
+    /// there as it was put — once it has been typed over, what was typed is
+    /// what goes. Not saved with the draft: the composer reads it from the
+    /// account each time it opens.
+    pub signature_html: Option<String>,
 
     /// The `Message-ID` this is answering, bare (no angle brackets).
     pub in_reply_to: Option<String>,
@@ -372,6 +380,7 @@ pub fn reply(original: Original<'_>, me: &Address, kind: ReplyKind, quoted_body:
         format: Format::Plain,
         quoted_html: None,
         html: None,
+        signature_html: None,
         in_reply_to: parent,
         references,
         replying_to: Some(envelope.id),
@@ -409,8 +418,12 @@ pub const SIGNATURE_DELIMITER: &str = "-- ";
 /// Above the quoted text, not at the very bottom: a reply is read from the
 /// top, and a signature underneath the entire history of a thread is a
 /// signature nobody ever sees.
+///
+/// A signature written in HTML goes in as its text; the HTML part puts the
+/// formatting back (see [`Draft::signature_html`]).
 pub fn sign(body: &str, signature: &str) -> String {
-    let signature = signature.trim_end();
+    let signature = signature_text(signature);
+    let signature = signature.as_str();
     if signature.is_empty() {
         return body.to_string();
     }
@@ -433,8 +446,8 @@ pub fn sign(body: &str, signature: &str) -> String {
 /// from is not permission to rewrite what somebody has written, and a
 /// signature that has been edited is writing.
 pub fn resign(body: &str, was: &str, now: &str) -> Option<String> {
-    let was = was.trim_end();
-    let now = now.trim_end();
+    let (was, now) = (signature_text(was), signature_text(now));
+    let (was, now) = (was.as_str(), now.as_str());
     if was.is_empty() || was == now {
         return None;
     }
@@ -473,23 +486,71 @@ pub fn resign(body: &str, was: &str, now: &str) -> Option<String> {
 /// [`resign`], for a signature in HTML made by [`editor_content`]: swapped
 /// when it is still as it was put there, and left alone once edited.
 pub fn resign_html(html: &str, was: &str, now: &str) -> Option<String> {
-    let block = |signature: &str| {
-        let lines: Vec<String> = signature.trim_end().lines().map(crate::markup::escape).collect();
-        lines.join("<br>\n")
-    };
     let (was, now) = (was.trim_end(), now.trim_end());
     if was.is_empty() || was == now {
         return None;
     }
-    let old = format!("<div class=\"spool-signature\">-- <br>\n{}</div>", block(was));
+    let old = signature_block(was);
     if !html.contains(&old) {
         return None;
     }
     let new = match now.is_empty() {
         true => String::new(),
-        false => format!("<div class=\"spool-signature\">-- <br>\n{}</div>", block(now)),
+        false => signature_block(now),
     };
     Some(html.replacen(&old, &new, 1))
+}
+
+/// Whether a signature is written in HTML rather than typed as text.
+///
+/// By its tags, and only the ones a signature is made of: a signature that
+/// says `Wes <wes@example.com>` is text with an address in it, not markup.
+pub fn signature_is_html(signature: &str) -> bool {
+    const TAGS: &[&str] = &[
+        "a", "b", "i", "u", "p", "br", "hr", "div", "span", "table", "tbody", "thead", "tr", "td",
+        "th", "img", "font", "strong", "em", "small", "center", "ul", "ol", "li", "h1", "h2",
+        "h3", "h4", "h5", "h6", "html", "body", "style", "blockquote", "pre",
+    ];
+    signature.match_indices('<').any(|(at, _)| {
+        let rest = signature[at + 1..].trim_start_matches('/');
+        let name: String = rest
+            .chars()
+            .take_while(char::is_ascii_alphanumeric)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        let after = rest[name.len()..].chars().next();
+        TAGS.contains(&name.as_str())
+            && matches!(after, Some('>' | '/') | Some(' ' | '\t' | '\n' | '\r'))
+    })
+}
+
+/// A signature as the text of a message carries it.
+///
+/// Text as typed; HTML read as text, a line for each line it shows rather
+/// than a paragraph each, because a signature's lines are short and belong
+/// together.
+pub fn signature_text(signature: &str) -> String {
+    if !signature_is_html(signature) {
+        return signature.trim_end().to_string();
+    }
+    crate::markup::to_text(signature)
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The signature's block in the HTML part: its HTML as written, or its text
+/// with each line a line.
+fn signature_block(signature: &str) -> String {
+    let inner = if signature_is_html(signature) {
+        crate::markup::body_of(signature).trim().to_string()
+    } else {
+        let lines: Vec<String> = signature.trim_end().lines().map(crate::markup::escape).collect();
+        lines.join("<br>\n")
+    };
+    format!("<div class=\"spool-signature\">-- <br>\n{inner}</div>")
 }
 
 /// `Re: ` unless it is already there.
@@ -609,7 +670,16 @@ pub fn editor_content(draft: &Draft) -> String {
     // An empty writing area still needs a line to put the caret on.
     let writing = if writing.is_empty() { "<p style=\"margin:0 0 1em\"><br></p>".to_string() } else { writing };
     let mut html = format!("<div id=\"spool-writing\">{writing}</div>\n");
-    html.push_str(&signature_html(&signature));
+    // The account's HTML signature, while its text is still the signature
+    // that is there; what somebody has typed over it is theirs.
+    let configured = draft
+        .signature_html
+        .as_deref()
+        .filter(|configured| !signature.is_empty() && signature.join("\n") == signature_text(configured));
+    match configured {
+        Some(configured) => html.push_str(&format!("{}\n", signature_block(configured))),
+        None => html.push_str(&signature_html(&signature)),
+    }
     if !quote.is_empty() {
         let quoted = match &draft.quoted_html {
             Some(original) => original.clone(),
@@ -1161,6 +1231,56 @@ mod tests {
 
         let blank = editor_content(&Draft::new(me()));
         assert!(blank.contains("<br>"), "somewhere to put the caret: {blank}");
+    }
+
+    const HTML_SIGNATURE: &str = "<table style=\"width: 100%;\"><tbody>\n<tr><td><div>Mit freundlichen Grüßen / Best regards<br /></div></td></tr>\n<tr><td><div style=\"color: #a684ff;\"><span style=\"font-weight: 700;\">Luna Seemann<br /> </span></div></td></tr>\n</tbody></table>";
+
+    #[test]
+    fn a_signature_is_html_by_its_tags_and_not_by_an_address() {
+        assert!(signature_is_html(HTML_SIGNATURE));
+        assert!(signature_is_html("Wes<br>Joe Designs"));
+        assert!(!signature_is_html("Wes <wes@example.com>"));
+        assert!(!signature_is_html("Wes\nJoe Designs"));
+        assert!(!signature_is_html("a < b > c"));
+    }
+
+    #[test]
+    fn an_html_signature_goes_in_the_text_as_its_text() {
+        assert_eq!(signature_text(HTML_SIGNATURE), "Mit freundlichen Grüßen / Best regards\nLuna Seemann");
+        let body = sign("", HTML_SIGNATURE);
+        assert!(!body.contains('<'), "no markup in the text: {body}");
+        assert!(body.contains("-- \nMit freundlichen"), "{body}");
+    }
+
+    #[test]
+    fn an_html_signature_goes_in_the_html_as_written() {
+        let mut draft = Draft::new(me());
+        draft.body = sign("", HTML_SIGNATURE);
+        draft.format = Format::Html;
+        draft.signature_html = Some(HTML_SIGNATURE.into());
+        let html = html_body(&draft);
+        assert!(html.contains("<span style=\"font-weight: 700;\">Luna Seemann"), "{html}");
+        assert!(!html.contains("&lt;table"), "not escaped: {html}");
+
+        // Typed over, the text is what goes.
+        draft.body = draft.body.replace("Luna Seemann", "Luna");
+        let html = html_body(&draft);
+        assert!(!html.contains("<table"), "{html}");
+        assert!(html.contains("Luna"), "{html}");
+    }
+
+    #[test]
+    fn an_html_signature_is_swapped_like_a_text_one() {
+        let mut draft = Draft::new(me());
+        draft.body = sign("", HTML_SIGNATURE);
+        draft.signature_html = Some(HTML_SIGNATURE.into());
+        let content = editor_content(&draft);
+        let swapped = resign_html(&content, HTML_SIGNATURE, "Wes").expect("still as it was put");
+        assert!(!swapped.contains("Luna"), "{swapped}");
+        assert!(swapped.contains("-- <br>\nWes</div>"), "{swapped}");
+
+        let text = resign(&draft.body, HTML_SIGNATURE, "Wes").expect("the text too");
+        assert!(text.ends_with("-- \nWes"), "{text}");
     }
 
     #[test]

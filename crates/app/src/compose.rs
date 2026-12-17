@@ -118,6 +118,9 @@ pub struct Composer {
     quoted_html: Option<String>,
     /// The body as edited in the HTML editor; see [`Draft::html`].
     html: Option<String>,
+    /// The sending account's signature, when it is written in HTML; see
+    /// [`Draft::signature_html`].
+    signature_html: Option<String>,
     /// The text of the writing part of the HTML editor, as the page last
     /// reported it — what the writing tools work on in HTML.
     writing_text: String,
@@ -383,6 +386,9 @@ impl Composer {
             }
         }
 
+        // Read once, for the composer and for what it opened with.
+        let signature_html = html_signature_of(&draft.from.addr);
+
         Self {
             to,
             cc,
@@ -401,6 +407,7 @@ impl Composer {
             format: draft.format,
             quoted_html: draft.quoted_html.clone(),
             html: draft.html.clone(),
+            signature_html: signature_html.clone(),
             writing_text: String::new(),
             #[cfg(target_os = "macos")]
             editor: None,
@@ -418,7 +425,9 @@ impl Composer {
             show_bcc: !draft.bcc.is_empty(),
             sending: false,
             error: None,
-            opened: draft.clone(),
+            // As `draft` will read it back, so a draft nobody has touched is
+            // still untouched.
+            opened: Draft { signature_html, ..draft.clone() },
             draft_id,
             identities,
             picking_from: false,
@@ -463,6 +472,7 @@ impl Composer {
                 Format::Html => self.html.clone(),
                 Format::Plain => None,
             },
+            signature_html: self.signature_html.clone(),
         }
     }
 
@@ -2054,6 +2064,7 @@ impl Composer {
         let was = self.signature_for(&self.from);
         let now = self.signature_for(&identity);
         self.from = identity;
+        self.signature_html = Some(now.clone()).filter(|s| draft::signature_is_html(s));
 
         if was != now {
             let body = self.body.read(cx).text().to_string();
@@ -3124,6 +3135,11 @@ pub(crate) fn signature_of(addr: &str) -> String {
                 .map(|a| a.signature)
         })
         .unwrap_or_default()
+}
+
+/// The signature configured for an address, when it is written in HTML.
+fn html_signature_of(addr: &str) -> Option<String> {
+    Some(signature_of(addr)).filter(|s| draft::signature_is_html(s))
 }
 
 /// The text a reply quotes: the plain body, or the formatted one flattened.
