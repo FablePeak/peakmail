@@ -1,7 +1,14 @@
 **Spool for Linux, in beta**, for Intel/AMD (x86_64) and ARM (aarch64).
 
-**Changed since beta 1:** the gear is gone from the toolbar. Open Settings with
-`Ctrl+,`, or press `Ctrl+K` and type "settings".
+**Changed since beta 2:**
+
+- A gear at the bottom of the sidebar opens Settings. `Ctrl+,` and `Ctrl+K`
+  then "settings" still work.
+- The sidebar's folder icons are drawn by Spool instead of borrowed from your
+  fonts, so Inbox is no longer a colour emoji and Junk and Trash no longer
+  share one oversized circle.
+- An HTML signature appears in the message as its text, not its source. In
+  Settings, the signature box scrolls instead of spilling over the buttons below.
 
 ```
 curl -fsSL https://github.com/wes/spool/releases/download/@TAG@/install.sh | sh
