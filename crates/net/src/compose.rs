@@ -8,7 +8,7 @@
 
 use spool_core::{
     Address,
-    draft::{Draft, Format, html_body},
+    draft::{Draft, html_body, sends_html},
     format_rfc5322_date,
 };
 
@@ -68,12 +68,13 @@ pub fn render_with(draft: &Draft, message_id: &str, now: i64, copy: Copy) -> Str
 
     header(&mut out, "MIME-Version", "1.0");
 
-    match (draft.format, draft.attachments.is_empty()) {
+    match (sends_html(draft), draft.attachments.is_empty()) {
         // Still exactly the message it was before attachments existed. A
         // plain note wrapped in a multipart envelope for no reason is a
         // message that reads worse in every client that shows structure.
-        (Format::Plain, true) => write_text(&mut out, &draft.body),
-        (Format::Html, true) => write_alternative(&mut out, draft, message_id),
+        (false, true) => write_text(&mut out, &draft.body),
+        // HTML, or text signed with an HTML signature (see `sends_html`).
+        (true, true) => write_alternative(&mut out, draft, message_id),
         (_, false) => write_multipart(&mut out, draft, message_id),
     }
 
@@ -128,17 +129,17 @@ fn write_multipart(out: &mut String, draft: &Draft, message_id: &str) {
     out.push_str(CRLF);
 
     out.push_str(&format!("--{boundary}{CRLF}"));
-    match draft.format {
+    match sends_html(draft) {
         // Stated rather than left to default. MIME says an absent
         // Content-Type is `text/plain; charset=us-ascii`, which is the wrong
         // charset for a body that may well not be ASCII at all.
-        Format::Plain => {
+        false => {
             header(out, "Content-Type", "text/plain; charset=utf-8");
             write_text_content(out, &draft.body);
         }
         // The text and the HTML travel together as the first part, and the
         // files after them.
-        Format::Html => write_alternative(out, draft, message_id),
+        true => write_alternative(out, draft, message_id),
     }
     if !out.ends_with(CRLF) {
         out.push_str(CRLF);
@@ -503,7 +504,10 @@ fn quoted_printable(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spool_core::{Address, draft::Attached};
+    use spool_core::{
+        Address,
+        draft::{Attached, Format},
+    };
 
     fn addr(name: &str, email: &str) -> Address {
         Address::new(name, email)
@@ -881,6 +885,19 @@ mod tests {
         assert!(rendered.contains("Hello **Ana**"), "the text version is what was typed");
         assert!(rendered.contains("<strong>Ana</strong>"), "{rendered}");
         assert!(rendered.contains("--=_spool_abc_alt--"), "the alternative is closed");
+    }
+
+    #[test]
+    fn a_text_message_signed_in_html_carries_both_versions() {
+        let signature = "<div style=\"color: #a684ff;\"><b>Luna Seemann</b></div>";
+        let mut d = draft();
+        d.body = spool_core::draft::sign("Hello", signature);
+        d.signature_html = Some(signature.into());
+        let rendered = render(&d, "abc@example.com", 0);
+
+        assert!(rendered.contains("multipart/alternative"), "{rendered}");
+        assert!(rendered.contains("-- \r\nLuna Seemann"), "the text version reads it as text: {rendered}");
+        assert!(rendered.contains("<b>Luna Seemann</b>"), "the HTML one as written: {rendered}");
     }
 
     #[test]
