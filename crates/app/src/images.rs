@@ -12,7 +12,7 @@
 //! reader has consented to; the workspace starts the requests, and only in
 //! response to a click.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use gpui::{Image, ImageFormat};
@@ -23,6 +23,13 @@ use spool_core::{Body, MessageId, html};
 /// Generous for a banner, small enough that a hostile or broken server cannot
 /// spend the reader's memory.
 pub const MAX_REMOTE_BYTES: usize = 8 * 1024 * 1024;
+
+/// How much fetched remote imagery is kept for the session.
+///
+/// The cache only ever grew: every newsletter opened left its pictures in
+/// memory until quit. Past this the oldest go first, and a message opened
+/// again fetches what it lost.
+const REMOTE_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 /// What has happened to one remote image.
 #[derive(Debug, Clone)]
@@ -61,6 +68,10 @@ pub struct ImageStore {
     /// Fetched remote images, keyed by URL and shared across messages — a
     /// newsletter's logo is the same bytes in every issue.
     remote: HashMap<String, Remote>,
+    /// The finished entries of `remote`, oldest first, for eviction.
+    finished: VecDeque<String>,
+    /// What the `Ready` entries of `remote` hold, in bytes.
+    held: usize,
 }
 
 impl ImageStore {
@@ -143,7 +154,22 @@ impl ImageStore {
     }
 
     pub fn finish(&mut self, url: String, outcome: Remote) {
-        self.remote.insert(url, outcome);
+        if let Remote::Ready(image) = &outcome {
+            self.held += image.bytes.len();
+        }
+        if let Some(Remote::Ready(old)) = self.remote.insert(url.clone(), outcome) {
+            self.held = self.held.saturating_sub(old.bytes.len());
+        }
+        self.finished.retain(|u| *u != url);
+        self.finished.push_back(url);
+
+        // Never the one just finished: it is for the message on screen.
+        while self.held > REMOTE_CACHE_BYTES && self.finished.len() > 1 {
+            let Some(oldest) = self.finished.pop_front() else { break };
+            if let Some(Remote::Ready(image)) = self.remote.remove(&oldest) {
+                self.held = self.held.saturating_sub(image.bytes.len());
+            }
+        }
     }
 }
 
@@ -432,5 +458,31 @@ mod tests {
         let html::Block::Image(image) = &blocks[0] else { panic!("expected an image block") };
         let key = Embedded::key(&image.source).unwrap();
         assert!(embedded.get(&key).is_some());
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    fn picture(bytes: usize) -> Remote {
+        Remote::Ready(Arc::new(Image::from_bytes(ImageFormat::Png, vec![0; bytes])))
+    }
+
+    #[test]
+    fn the_remote_cache_lets_the_oldest_go_past_its_budget() {
+        let mut store = ImageStore::default();
+        let size = REMOTE_CACHE_BYTES / 4 + 1;
+        for n in 0..4 {
+            store.finish(format!("https://example.com/{n}.png"), picture(size));
+        }
+        assert!(store.remote("https://example.com/0.png").is_none(), "the oldest went");
+        assert!(store.remote("https://example.com/3.png").is_some(), "the newest stays");
+        assert!(store.held <= REMOTE_CACHE_BYTES);
+
+        // One image larger than the whole budget is still kept: it is on screen.
+        store.finish("https://example.com/huge.png".into(), picture(REMOTE_CACHE_BYTES + 1));
+        assert!(store.remote("https://example.com/huge.png").is_some());
+        assert_eq!(store.finished.len(), 1);
     }
 }

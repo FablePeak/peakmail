@@ -312,6 +312,7 @@ pub fn populate_with_progress(
             attachments,
             inline_images,
             list_unsubscribe,
+            gm_msgid: None,
         };
 
         // Keep a bounded pool of recent conversations to reply into.

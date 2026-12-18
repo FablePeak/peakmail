@@ -96,6 +96,7 @@ pub fn parse_message(
         attachment_bytes,
         size: raw.len() as u32,
         list_unsubscribe: ListUnsubscribe::from_message(&parsed),
+        gm_msgid: None,
     })
 }
 
