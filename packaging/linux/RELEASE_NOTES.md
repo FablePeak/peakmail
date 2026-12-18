@@ -1,6 +1,20 @@
 **Spool for Linux, in beta**, for Intel/AMD (x86_64) and ARM (aarch64).
 
-**Changed since beta 3:**
+**Changed since beta 4:**
+
+- Gmail syncs much faster the first time, and with far less CPU. Gmail shows a
+  message in every folder its labels name, All Mail included, and Spool used
+  to download each of those copies separately. Now each message is downloaded
+  once and copied into the other folders it belongs in. Mail you have already
+  synced stays as it is.
+- The message count moves as mail downloads, instead of only when a whole
+  folder finishes, so a large first sync no longer looks stuck.
+- Fixed a case where downloading older mail could keep fetching the same
+  messages over and over.
+- Pictures loaded from the web are kept in memory up to a limit, instead of
+  for as long as Spool is open.
+
+**Changed in beta 4:**
 
 - An HTML signature arrives formatted, as you wrote it, even though messages
   here are written as text: the message goes out with an HTML version that is
