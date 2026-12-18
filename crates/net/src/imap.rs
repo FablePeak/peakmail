@@ -1321,20 +1321,60 @@ async fn sync_folder(
     // BODY.PEEK[] rather than BODY[]: syncing must not mark mail read on the
     // server as a side effect of downloading it.
     const ITEMS: &str = "(UID FLAGS RFC822.SIZE BODY.PEEK[])";
+    const GMAIL_ITEMS: &str = "(UID FLAGS RFC822.SIZE X-GM-MSGID BODY.PEEK[])";
+    let gmail = is_gmail(config);
 
     let mut stored = 0usize;
     for range in ranges {
-        // `uid_fetch` and `fetch` return different stream types, so each arm
-        // drains its own; `collect_batch` holds the logic they share.
-        let batch = match &range {
-            Range::Uid(spec) => {
-                let messages = session.uid_fetch(spec, ITEMS).await?;
-                collect_batch(messages, account_id, mailbox_id).await?
+        let before = stored;
+        let batch = match gmail {
+            // Gmail lists a message under every label it has, All Mail
+            // included, so most of an account is in two or three folders.
+            // Its id first, then only what is not already here is downloaded;
+            // the rest is copied from where it was stored.
+            true => {
+                let listed = match &range {
+                    Range::Uid(spec) => collect_gmail_ids(session.uid_fetch(spec, "(UID FLAGS X-GM-MSGID)").await?).await?,
+                    Range::Sequence(spec) => collect_gmail_ids(session.fetch(spec, "(UID FLAGS X-GM-MSGID)").await?).await?,
+                };
+                let (copied, mut missing) = store.copy_gmail(account_id, mailbox_id, &listed.known)?;
+                missing.extend(listed.unknown);
+                stored += copied.len();
+                for copy in &copied {
+                    if ingested.len() < MAX_INGESTED {
+                        ingested.push(copy.id);
+                    }
+                    if folder.role == MailboxRole::Inbox && arrived.len() < MAX_ARRIVALS {
+                        arrived.push(Arrival {
+                            account: config.name.clone(),
+                            from: match copy.from.name.trim().is_empty() {
+                                true => copy.from.addr.clone(),
+                                false => copy.from.name.clone(),
+                            },
+                            subject: copy.subject.clone(),
+                        });
+                    }
+                }
+                match missing.is_empty() {
+                    true => Vec::new(),
+                    false => {
+                        let messages = session.uid_fetch(&uid_set(&mut missing), GMAIL_ITEMS).await?;
+                        collect_batch(messages, account_id, mailbox_id).await?
+                    }
+                }
             }
-            Range::Sequence(spec) => {
-                let messages = session.fetch(spec, ITEMS).await?;
-                collect_batch(messages, account_id, mailbox_id).await?
-            }
+            // `uid_fetch` and `fetch` return different stream types, so each
+            // arm drains its own; `collect_batch` holds the logic they share.
+            false => match &range {
+                Range::Uid(spec) => {
+                    let messages = session.uid_fetch(spec, ITEMS).await?;
+                    collect_batch(messages, account_id, mailbox_id).await?
+                }
+                Range::Sequence(spec) => {
+                    let messages = session.fetch(spec, ITEMS).await?;
+                    collect_batch(messages, account_id, mailbox_id).await?
+                }
+            },
         };
 
         if !batch.is_empty() {
@@ -1368,6 +1408,13 @@ async fn sync_folder(
                     });
                 }
             }
+        }
+
+        // Each batch, not only the folder at the end: a first sync of a large
+        // folder is minutes of downloading, and a count that only moves when
+        // a folder finishes reads as stuck for all of them.
+        if stored > before {
+            progress(Progress::Fetched { folder: folder.path.clone(), count: stored });
         }
     }
 
@@ -1443,6 +1490,14 @@ async fn fill_backwards(
         }
 
         if !report.more {
+            return Ok(total);
+        }
+        // Each round starts below the lowest UID stored. A round that stored
+        // nothing leaves that where it was — every message in it unreadable,
+        // say — and the next round would fetch the same batch again, for
+        // ever. What is left is for the next sync to try.
+        if store.min_uid(mailbox_id)? == lowest + 1 {
+            log::warn!("stopped filling {}: a batch below UID {} stored nothing", folder.path, lowest + 1);
             return Ok(total);
         }
     }
@@ -1543,13 +1598,70 @@ async fn collect_batch(
 
         let flags = flags_of(&message);
 
-        if let Some(parsed) =
+        if let Some(mut parsed) =
             parse::parse_message(raw, account_id, mailbox_id, message.uid, flags)
         {
+            parsed.gm_msgid = message.gmail_msg_id().copied();
             batch.push(parsed);
         }
     }
     Ok(batch)
+}
+
+/// What a folder holds, by Gmail's id: the messages that carry one, and the
+/// UIDs of any that, unexpectedly, do not.
+#[derive(Debug, Default)]
+struct GmailIds {
+    known: Vec<(u32, Flags, u64)>,
+    unknown: Vec<u32>,
+}
+
+/// Drains a `(UID FLAGS X-GM-MSGID)` response.
+async fn collect_gmail_ids(
+    messages: impl Stream<Item = async_imap::error::Result<Fetch>>,
+) -> Result<GmailIds> {
+    futures::pin_mut!(messages);
+    let mut ids = GmailIds::default();
+    while let Some(message) = messages.next().await {
+        let message = message?;
+        let Some(uid) = message.uid else { continue };
+        match message.gmail_msg_id() {
+            Some(&id) => ids.known.push((uid, flags_of(&message), id)),
+            None => ids.unknown.push(uid),
+        }
+    }
+    Ok(ids)
+}
+
+/// Whether an account is on Gmail, whose folders are labels: see
+/// [`Store::copy_gmail`].
+fn is_gmail(config: &AccountConfig) -> bool {
+    let host = config.imap_host.to_ascii_lowercase();
+    host == "imap.gmail.com" || host == "imap.googlemail.com"
+}
+
+/// A UID set for a `UID FETCH`, with runs written as ranges: `3:7,9,12:13`.
+fn uid_set(uids: &mut [u32]) -> String {
+    uids.sort_unstable();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < uids.len() {
+        let start = uids[i];
+        let mut end = start;
+        while i + 1 < uids.len() && uids[i + 1] <= end + 1 {
+            i += 1;
+            end = uids[i];
+        }
+        if !out.is_empty() {
+            out.push(',');
+        }
+        match start == end {
+            true => out.push_str(&start.to_string()),
+            false => out.push_str(&format!("{start}:{end}")),
+        }
+        i += 1;
+    }
+    out
 }
 
 /// A FETCH range, either by UID or by sequence number.
@@ -1596,6 +1708,13 @@ pub fn fetch_ranges(since: u32, exists: u32, limit: usize) -> Vec<Range> {
 #[cfg(test)]
 mod tests {
     use super::{describe, unwrap_info};
+
+    #[test]
+    fn a_uid_set_writes_runs_as_ranges() {
+        assert_eq!(super::uid_set(&mut [9, 3, 4, 5, 12, 13, 7]), "3:5,7,9,12:13");
+        assert_eq!(super::uid_set(&mut [1]), "1");
+        assert_eq!(super::uid_set(&mut [2, 2, 3]), "2:3");
+    }
 
     #[test]
     fn a_no_response_is_reduced_to_what_the_server_said() {

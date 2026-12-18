@@ -82,6 +82,9 @@ pub struct IncomingMessage {
     /// anything that did not read them, which stores "not looked" rather
     /// than a "none" nobody established.
     pub list_unsubscribe: ListUnsubscribe,
+    /// Gmail's own id for the message (`X-GM-MSGID`), the same under every
+    /// label it carries. `None` off Gmail. See [`Store::copy_gmail`].
+    pub gm_msgid: Option<u64>,
 }
 
 /// How the message list is filtered.
@@ -228,6 +231,14 @@ pub struct Ingested {
     pub position: usize,
     /// The row it went into.
     pub id: MessageId,
+}
+
+/// A message [`Store::copy_gmail`] filed from a copy already here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Copied {
+    pub id: MessageId,
+    pub from: Address,
+    pub subject: String,
 }
 
 impl Store {
@@ -676,8 +687,9 @@ impl Store {
                 "INSERT INTO messages (
                      account_id, mailbox_id, uid, rfc_message_id, thread_id, in_reply_to, refs,
                      from_name, from_addr, to_addrs, cc_addrs, reply_to, subject, norm_subject,
-                     date_ts, snippet, flags, size, has_attachments, list_unsub, list_unsub_post
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
+                     date_ts, snippet, flags, size, has_attachments, list_unsub, list_unsub_post,
+                     gm_msgid
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)
                  -- The uniqueness of (mailbox_id, uid) is enforced by a partial
                  -- index, so the conflict target has to repeat its predicate.
                  ON CONFLICT(mailbox_id, uid) WHERE uid IS NOT NULL DO NOTHING
@@ -704,6 +716,7 @@ impl Store {
                     !msg.attachments.is_empty(),
                     list_unsub,
                     list_unsub_post,
+                    msg.gm_msgid.map(|id| id as i64),
                 ],
                     |row| row.get(0),
                 )
@@ -822,6 +835,157 @@ impl Store {
 
         tx.commit()?;
         Ok(inserted)
+    }
+
+    /// Files messages already stored under one Gmail label under another,
+    /// without downloading them again.
+    ///
+    /// Gmail lists one message in every folder its labels name, All Mail
+    /// included, so an account with labels holds most of its mail two or
+    /// three times over. Each `(uid, flags, gm_msgid)` whose `X-GM-MSGID` is
+    /// already stored somewhere in the account becomes a row in `mailbox`
+    /// copied from it: its headers, body, attachments and pictures, with the
+    /// UID and flags this folder gave it. What is not stored yet is left for
+    /// the caller to fetch, and is what comes back in the second list.
+    ///
+    /// The copies are new messages like any other: indexed for search and in
+    /// the people index, and returned so the caller can treat them as
+    /// arrivals.
+    pub fn copy_gmail(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+        wanted: &[(u32, Flags, u64)],
+    ) -> Result<(Vec<Copied>, Vec<u32>)> {
+        let this = self.lock();
+        let Inner { conn, people, .. } = &*this;
+        let tx = conn.unchecked_transaction()?;
+        let me = match *people {
+            true => Some(people::Me::read(&tx)?),
+            false => None,
+        };
+
+        let mut copied = Vec::new();
+        let mut missing = Vec::new();
+        for &(uid, flags, gm_msgid) in wanted {
+            let source: Option<i64> = tx
+                .prepare_cached(
+                    "SELECT id FROM messages WHERE account_id = ?1 AND gm_msgid = ?2
+                     ORDER BY id LIMIT 1",
+                )?
+                .query_row(params![account.0, gm_msgid as i64], |r| r.get(0))
+                .optional()?;
+            let Some(source) = source else {
+                missing.push(uid);
+                continue;
+            };
+
+            // `DO NOTHING`: already here under this UID, which is a message
+            // that needs neither a copy nor a download.
+            let id: Option<i64> = tx
+                .prepare_cached(
+                    "INSERT INTO messages (
+                         account_id, mailbox_id, uid, rfc_message_id, thread_id, in_reply_to, refs,
+                         from_name, from_addr, to_addrs, cc_addrs, reply_to, subject, norm_subject,
+                         date_ts, snippet, flags, size, has_attachments, list_unsub, list_unsub_post,
+                         gm_msgid
+                     )
+                     SELECT account_id, ?2, ?3, rfc_message_id, thread_id, in_reply_to, refs,
+                         from_name, from_addr, to_addrs, cc_addrs, reply_to, subject, norm_subject,
+                         date_ts, snippet, ?4, size, has_attachments, list_unsub, list_unsub_post,
+                         gm_msgid
+                     FROM messages WHERE id = ?1
+                     ON CONFLICT(mailbox_id, uid) WHERE uid IS NOT NULL DO NOTHING
+                     RETURNING id",
+                )?
+                .query_row(params![source, mailbox.0, uid, flags.0], |r| r.get(0))
+                .optional()?;
+            let Some(id) = id else { continue };
+
+            tx.execute(
+                "INSERT INTO bodies (message_id, plain, html, attachments)
+                 SELECT ?2, plain, html, attachments FROM bodies WHERE message_id = ?1",
+                params![source, id],
+            )?;
+            tx.execute(
+                "INSERT INTO attachment_blobs (message_id, idx, bytes)
+                 SELECT ?2, idx, bytes FROM attachment_blobs WHERE message_id = ?1",
+                params![source, id],
+            )?;
+            tx.execute(
+                "INSERT INTO inline_images (message_id, content_id, mime, bytes)
+                 SELECT ?2, content_id, mime, bytes FROM inline_images WHERE message_id = ?1",
+                params![source, id],
+            )?;
+
+            // The search index is contentless, so what it is given comes from
+            // the row and the body just copied, as `ingest` gives it.
+            let (subject, from_name, from_addr, to, cc, reply_to, date, snippet, plain): (
+                String,
+                String,
+                String,
+                String,
+                String,
+                String,
+                i64,
+                String,
+                Option<String>,
+            ) = tx.query_row(
+                "SELECT m.subject, m.from_name, m.from_addr, m.to_addrs, m.cc_addrs, m.reply_to,
+                        m.date_ts, m.snippet, b.plain
+                 FROM messages m LEFT JOIN bodies b ON b.message_id = m.id
+                 WHERE m.id = ?1",
+                [id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                    ))
+                },
+            )?;
+            let plain = plain.unwrap_or_default();
+            tx.execute(
+                "INSERT INTO messages_fts (rowid, subject, sender, body) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    id,
+                    subject,
+                    format!("{from_name} {from_addr}"),
+                    if plain.is_empty() { &snippet } else { &plain },
+                ],
+            )?;
+            let from = Address::new(from_name, from_addr);
+            if let Some(me) = &me {
+                let (to, cc, reply_to) =
+                    (address::decode_list(&to), address::decode_list(&cc), address::decode_list(&reply_to));
+                people::index(
+                    &tx,
+                    me,
+                    people::Indexed {
+                        id,
+                        account: account.0,
+                        mailbox: mailbox.0,
+                        date,
+                        from: &from,
+                        to: &to,
+                        cc: &cc,
+                        reply_to: &reply_to,
+                        snippet: &snippet,
+                    },
+                    true,
+                )?;
+            }
+            copied.push(Copied { id: MessageId(id), from, subject });
+        }
+
+        tx.commit()?;
+        Ok((copied, missing))
     }
 
     /// The message list, newest first.
@@ -2085,7 +2249,7 @@ fn decode_attachments(encoded: &str) -> Vec<Attachment> {
 ///
 /// Every `if version < n` block below has to leave the database at this
 /// number; they are applied in order for exactly that reason.
-pub const SCHEMA_VERSION: u32 = 20;
+pub const SCHEMA_VERSION: u32 = 21;
 
 impl Inner {
     fn migrate(&mut self) -> Result<()> {
@@ -2564,6 +2728,22 @@ impl Inner {
             )?;
         }
 
+        if version < 21 {
+            // Gmail's id for a message, the same under every label, so a
+            // message already downloaded under one is copied to the next
+            // rather than fetched again. See `Store::copy_gmail`. Guarded
+            // like `reply_to`: `ADD COLUMN` cannot be re-run.
+            if !self.has_column("messages", "gm_msgid")? {
+                self.conn.execute("ALTER TABLE messages ADD COLUMN gm_msgid INTEGER", [])?;
+            }
+            self.conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_messages_gm_msgid
+                     ON messages(account_id, gm_msgid) WHERE gm_msgid IS NOT NULL;
+
+                 PRAGMA user_version = 21;",
+            )?;
+        }
+
         // The FTS index is created separately: contentless-delete needs a
         // recent SQLite, and an old one should cost search, not startup.
         let fts = self.conn.execute_batch(
@@ -2923,6 +3103,43 @@ mod tests {
             size: 1024,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_gmail_message_under_a_second_label_is_copied_not_fetched() {
+        let store = Store::in_memory().unwrap();
+        let account = store.add_account("A", "a@gmail.com", 0).unwrap();
+        let inbox = store.upsert_mailbox(account, "INBOX", MailboxRole::Inbox).unwrap();
+        let all = store.upsert_mailbox(account, "[Gmail]/All Mail", MailboxRole::Archive).unwrap();
+
+        let mut first = message(inbox, account, 1, "Roof quote");
+        first.gm_msgid = Some(77);
+        first.inline_images = vec![InlineImage { content_id: "logo".into(), mime: "image/png".into(), bytes: vec![1, 2, 3] }];
+        store.ingest(&[first]).unwrap();
+
+        // All Mail lists it under its own UID, beside one not stored yet.
+        let (copied, missing) =
+            store.copy_gmail(account, all, &[(900, Flags(Flags::SEEN), 77), (901, Flags::default(), 78)]).unwrap();
+        assert_eq!(missing, vec![901], "only the new one is left to download");
+        assert_eq!(copied.len(), 1);
+        assert_eq!(copied[0].subject, "Roof quote");
+        assert_eq!(copied[0].from.addr, "ana@example.com");
+
+        let rows = store.envelopes(Scope::Mailbox(all), &Query::All, 100).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].flags.is_seen(), "the flags this folder gave it");
+        let body = store.body(copied[0].id).unwrap().expect("the body came too");
+        assert!(body.plain.contains("pomegranate"), "{body:?}");
+        let pictures: i64 = store
+            .lock()
+            .conn
+            .query_row("SELECT COUNT(*) FROM inline_images WHERE message_id = ?1", [copied[0].id.0], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pictures, 1, "and its pictures");
+
+        // Copied again, nothing happens: it is already here.
+        let (again, missing) = store.copy_gmail(account, all, &[(900, Flags(Flags::SEEN), 77)]).unwrap();
+        assert!(again.is_empty() && missing.is_empty());
     }
 
     /// A mailbox with enough variety for the search operators to bite on.
