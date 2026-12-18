@@ -1,14 +1,21 @@
 **Spool for Linux, in beta**, for Intel/AMD (x86_64) and ARM (aarch64).
 
-**Changed since beta 2:**
+**Changed since beta 3:**
+
+- An HTML signature arrives formatted, as you wrote it, even though messages
+  here are written as text: the message goes out with an HTML version that is
+  your text as typed with the signature in its place. Edit the signature in a
+  message and it goes as plain text.
+
+**Changed in beta 3:**
 
 - A gear at the bottom of the sidebar opens Settings. `Ctrl+,` and `Ctrl+K`
   then "settings" still work.
 - The sidebar's folder icons are drawn by Spool instead of borrowed from your
   fonts, so Inbox is no longer a colour emoji and Junk and Trash no longer
   share one oversized circle.
-- An HTML signature appears in the message as its text, not its source. In
-  Settings, the signature box scrolls instead of spilling over the buttons below.
+- In Settings, the signature box scrolls instead of spilling over the buttons
+  below.
 
 ```
 curl -fsSL https://github.com/wes/spool/releases/download/@TAG@/install.sh | sh
