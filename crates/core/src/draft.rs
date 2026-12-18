@@ -624,9 +624,10 @@ pub fn forward_quote_html(envelope: &Envelope, date: &str, to: &[Address], origi
 /// own HTML when there is one and its text quote is still in the body, else
 /// that text quote, marked up like the rest.
 pub fn html_body(draft: &Draft) -> String {
-    let content = match &draft.html {
-        Some(edited) => edited.clone(),
-        None => editor_content(draft),
+    let content = match (&draft.html, draft.format) {
+        (Some(edited), _) => edited.clone(),
+        (None, Format::Html) => editor_content(draft),
+        (None, Format::Plain) => text_content(draft),
     };
     format!(
         "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">\
@@ -640,54 +641,99 @@ pub fn html_body(draft: &Draft) -> String {
 /// the writing, the signature and the quote, each in an element of its own so
 /// the writing tools can find the part that is the author's.
 pub fn editor_content(draft: &Draft) -> String {
-    let body = &draft.body;
-    let written = crate::assist::written_part(body);
-    let rest = &body[written.end..];
-
-    // The signature: after the delimiter, up to where the quote starts.
-    let mut signature = Vec::new();
-    let mut quote_at = rest.len();
-    let mut offset = 0;
-    let mut in_signature = false;
-    for line in rest.split_inclusive('\n') {
-        let text = line.trim_end_matches(['\n', '\r']);
-        if !in_signature && text.trim_end() == SIGNATURE_DELIMITER.trim_end() {
-            in_signature = true;
-        } else if starts_quote(text) {
-            quote_at = offset;
-            break;
-        } else if in_signature {
-            signature.push(text);
-        }
-        offset += line.len();
-    }
-    while signature.last().is_some_and(|l| l.trim().is_empty()) {
-        signature.pop();
-    }
-    let quote = rest[quote_at.min(rest.len())..].trim();
-
-    let writing = crate::markup::to_html(&body[written]);
+    let parts = Parts::of(&draft.body);
+    let writing = crate::markup::to_html(parts.writing);
     // An empty writing area still needs a line to put the caret on.
     let writing = if writing.is_empty() { "<p style=\"margin:0 0 1em\"><br></p>".to_string() } else { writing };
     let mut html = format!("<div id=\"spool-writing\">{writing}</div>\n");
-    // The account's HTML signature, while its text is still the signature
-    // that is there; what somebody has typed over it is theirs.
-    let configured = draft
-        .signature_html
-        .as_deref()
-        .filter(|configured| !signature.is_empty() && signature.join("\n") == signature_text(configured));
-    match configured {
-        Some(configured) => html.push_str(&format!("{}\n", signature_block(configured))),
-        None => html.push_str(&signature_html(&signature)),
-    }
-    if !quote.is_empty() {
+    html.push_str(&signature_part(draft, &parts.signature));
+    if !parts.quote.is_empty() {
         let quoted = match &draft.quoted_html {
             Some(original) => original.clone(),
-            None => crate::markup::to_html(quote),
+            None => crate::markup::to_html(parts.quote),
         };
         html.push_str(&format!("<br>\n<div id=\"spool-quote\">{quoted}</div>\n"));
     }
     html
+}
+
+/// Whether the message goes out with an HTML part: written in HTML, or
+/// written as text under the account's HTML signature, still as it was put.
+///
+/// A text message signed in HTML is sent as both, so the signature arrives
+/// formatted; the rest of it reads exactly as typed (see [`text_content`]).
+pub fn sends_html(draft: &Draft) -> bool {
+    draft.format == Format::Html || configured_signature(draft, &Parts::of(&draft.body).signature).is_some()
+}
+
+/// The HTML part of a message written as text: what was typed, line for
+/// line and escaped rather than marked up, and the HTML signature in its
+/// place. Text mode means `**this**` is sent as typed.
+fn text_content(draft: &Draft) -> String {
+    let lines = |text: &str| text.lines().map(crate::markup::escape).collect::<Vec<_>>().join("<br>\n");
+    let parts = Parts::of(&draft.body);
+    let mut html = format!("<div id=\"spool-writing\">{}</div>\n", lines(parts.writing.trim_end()));
+    html.push_str(&signature_part(draft, &parts.signature));
+    if !parts.quote.is_empty() {
+        html.push_str(&format!("<br>\n<div id=\"spool-quote\">{}</div>\n", lines(parts.quote)));
+    }
+    html
+}
+
+/// The account's HTML signature, while its text is still the signature
+/// that is there; what somebody has typed over it is theirs.
+fn configured_signature<'a>(draft: &'a Draft, signature: &[&str]) -> Option<&'a str> {
+    draft
+        .signature_html
+        .as_deref()
+        .filter(|configured| !signature.is_empty() && signature.join("\n") == signature_text(configured))
+}
+
+/// The signature's block in the HTML part: the configured HTML one when it
+/// still stands, else the lines that are there.
+fn signature_part(draft: &Draft, signature: &[&str]) -> String {
+    match configured_signature(draft, signature) {
+        Some(configured) => format!("{}\n", signature_block(configured)),
+        None => signature_html(signature),
+    }
+}
+
+/// A text body taken apart: the writing, the signature's lines under the
+/// `-- ` line, and the quote under them.
+struct Parts<'a> {
+    writing: &'a str,
+    signature: Vec<&'a str>,
+    quote: &'a str,
+}
+
+impl<'a> Parts<'a> {
+    fn of(body: &'a str) -> Self {
+        let written = crate::assist::written_part(body);
+        let rest = &body[written.end..];
+
+        // The signature: after the delimiter, up to where the quote starts.
+        let mut signature = Vec::new();
+        let mut quote_at = rest.len();
+        let mut offset = 0;
+        let mut in_signature = false;
+        for line in rest.split_inclusive('\n') {
+            let text = line.trim_end_matches(['\n', '\r']);
+            if !in_signature && text.trim_end() == SIGNATURE_DELIMITER.trim_end() {
+                in_signature = true;
+            } else if starts_quote(text) {
+                quote_at = offset;
+                break;
+            } else if in_signature {
+                signature.push(text);
+            }
+            offset += line.len();
+        }
+        while signature.last().is_some_and(|l| l.trim().is_empty()) {
+            signature.pop();
+        }
+        let quote = rest[quote_at.min(rest.len())..].trim();
+        Parts { writing: &body[written], signature, quote }
+    }
 }
 
 /// A signature as the HTML part carries it: under the `-- ` line, as the text
@@ -1267,6 +1313,29 @@ mod tests {
         let html = html_body(&draft);
         assert!(!html.contains("<table"), "{html}");
         assert!(html.contains("Luna"), "{html}");
+    }
+
+    #[test]
+    fn a_text_message_signed_in_html_sends_the_signature_formatted() {
+        let mut draft = Draft::new(me());
+        draft.body = sign("Hi **Ana** <3", HTML_SIGNATURE);
+        draft.signature_html = Some(HTML_SIGNATURE.into());
+        assert_eq!(draft.format, Format::Plain);
+        assert!(sends_html(&draft), "an HTML part, for the signature");
+
+        let html = html_body(&draft);
+        assert!(html.contains("<span style=\"font-weight: 700;\">Luna Seemann"), "{html}");
+        // Text mode: what was typed goes as typed, not marked up.
+        assert!(html.contains("Hi **Ana** &lt;3"), "{html}");
+        assert!(!html.contains("<strong>"), "{html}");
+
+        // Typed over, it is a text message again.
+        draft.body = draft.body.replace("Luna Seemann", "Luna");
+        assert!(!sends_html(&draft));
+        // And with no HTML signature at all.
+        let mut plain = Draft::new(me());
+        plain.body = sign("Hi", "Wes");
+        assert!(!sends_html(&plain));
     }
 
     #[test]
