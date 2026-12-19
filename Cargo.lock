@@ -5850,7 +5850,7 @@ dependencies = [
 
 [[package]]
 name = "spool"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "anyhow",
  "block2",
@@ -5878,7 +5878,7 @@ dependencies = [
 
 [[package]]
 name = "spool-bench"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "anyhow",
  "rusqlite",
@@ -5890,7 +5890,7 @@ dependencies = [
 
 [[package]]
 name = "spool-core"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "anyhow",
  "mail-parser",
@@ -5900,7 +5900,7 @@ dependencies = [
 
 [[package]]
 name = "spool-ext"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "anyhow",
  "log",
@@ -5915,7 +5915,7 @@ dependencies = [
 
 [[package]]
 name = "spool-net"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "anyhow",
  "async-imap",
@@ -5934,7 +5934,7 @@ dependencies = [
 
 [[package]]
 name = "spool-store"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "anyhow",
  "log",

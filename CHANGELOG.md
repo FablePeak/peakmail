@@ -5,6 +5,13 @@ A section here for a version, if there is one, is its release notes;
 notes are the commit subjects since the last tag. Write for someone who has the
 app and not the source: what changed for them, not which files moved.
 
+## 0.1.20
+
+**Clients moves to the foot of the sidebar.** The Clients button now sits next
+to the Settings gear at the bottom of the sidebar, the same size and the same
+quiet colour, instead of in the toolbar among the buttons that act on mail. It
+still appears only once you've added Clients.
+
 ## 0.1.19
 
 **HTML signatures arrive formatted.** A signature written in HTML in Settings →
