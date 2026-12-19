@@ -251,7 +251,6 @@ impl Workspace {
                     })),
                 ),
             )
-            .children(self.settings.clients.then(|| clients_button(theme, cx)))
             .children(frame::controls(theme, window).map(|buttons| buttons.ml_2()))
     }
 
@@ -693,37 +692,6 @@ fn tool_button(
                 .into_any_element(),
             _ => glyph.into_any_element(),
         })
-}
-
-/// Clients, once it has been added: past the search field, apart from the
-/// buttons that act on a message, because this one opens a window of its own.
-///
-/// The person mark from the reader's header rather than a glyph — the same
-/// way in, so the same shape — and an svg takes its colour from itself, not
-/// the row, which is why the hover reaches it through the group.
-fn clients_button(theme: &Theme, cx: &mut Context<Workspace>) -> Stateful<Div> {
-    frame::not_a_handle(div())
-        .id("toolbar-clients")
-        .group("toolbar-clients")
-        .flex()
-        .items_center()
-        .justify_center()
-        .w(px(28.))
-        .h(px(24.))
-        .ml_1()
-        .flex_shrink_0()
-        .rounded_md()
-        .cursor_pointer()
-        .hover(|s| s.bg(theme.hover))
-        .tooltip(|_, cx| cx.new(|_| Tip { text: "Clients".into() }).into())
-        .on_click(cx.listener(|this, _, _, cx| this.open_clients(cx)))
-        .child(
-            gpui::svg()
-                .path(crate::icons::PERSON)
-                .size(px(15.))
-                .text_color(theme.text_muted)
-                .group_hover("toolbar-clients", |s| s.text_color(theme.text)),
-        )
 }
 
 /// The flag, wherever one is drawn: the toolbar, a flagged row, and the

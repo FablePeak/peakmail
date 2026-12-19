@@ -250,6 +250,7 @@ impl Workspace {
                         .on_click(cx.listener(|workspace, _, _, cx| workspace.advance_update(cx)))
                         .child(label)
                 }))
+                .when(self.settings.clients, |s| s.child(clients_button(theme, cx)))
                 .child(settings_button(theme))
                 .into_any_element(),
         )
@@ -745,6 +746,33 @@ fn settings_button(theme: &Theme) -> gpui::Stateful<gpui::Div> {
                 .size(px(14.))
                 .text_color(muted)
                 .group_hover("sidebar-settings", move |s| s.text_color(bright)),
+        )
+}
+
+/// Clients, once it has been added: beside the gear rather than in the
+/// toolbar, because it opens a window of its own instead of acting on mail,
+/// and drawn the same way as the gear so the two read as a pair.
+fn clients_button(theme: &Theme, cx: &mut Context<Workspace>) -> gpui::Stateful<gpui::Div> {
+    let (muted, bright) = (theme.text_faint, theme.text);
+    div()
+        .id("sidebar-clients")
+        .group("sidebar-clients")
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(22.))
+        .flex_shrink_0()
+        .rounded_md()
+        .cursor_pointer()
+        .hover(|s| s.bg(theme.hover))
+        .tooltip(|_, cx| cx.new(|_| crate::chrome::Tip { text: "Clients".into() }).into())
+        .on_click(cx.listener(|this, _, _, cx| this.open_clients(cx)))
+        .child(
+            gpui::svg()
+                .path(crate::icons::PERSON)
+                .size(px(14.))
+                .text_color(muted)
+                .group_hover("sidebar-clients", move |s| s.text_color(bright)),
         )
 }
 
