@@ -127,6 +127,20 @@ if [ "$next" != "$current" ] && tagged "$next"; then
     fail "v$next is already tagged."
 fi
 
+# --- Linux -----------------------------------------------------------------
+
+# Linux goes out with the Mac release when anything that goes into the Linux
+# build has changed since the last Linux tag: a tag named for this version and
+# the next beta number, which .github/workflows/release-linux.yml builds and
+# publishes as a prerelease. Nothing changed for Linux, no Linux release.
+LINUX_PATHS=(crates extensions Cargo.toml Cargo.lock rust-toolchain.toml packaging/linux .github/workflows/release-linux.yml)
+last_linux=$(git describe --tags --abbrev=0 --match 'linux-v*' 2>/dev/null || true)
+linux_tag=
+if [ -z "$last_linux" ] || ! git diff --quiet "$last_linux" HEAD -- "${LINUX_PATHS[@]}"; then
+    beta=$(( $(git tag -l "linux-v$next-beta.*" | wc -l) + 1 ))
+    linux_tag="linux-v$next-beta.$beta"
+fi
+
 # --- the notes --------------------------------------------------------------
 
 # A "## $next" section in CHANGELOG.md, if one was written, is the notes.
@@ -150,6 +164,11 @@ bold "About to:"
 echo "  • build both architectures, sign as $IDENTITY, and notarize (about 10–15 minutes)"
 tagged "$next" || echo "  • commit \"Release $next\" (if anything changed), tag v$next, push both"
 echo "  • publish Spool-$next.dmg (and a copy as Spool.dmg) to $RELEASES_REPO — installed copies are offered it"
+if [ -n "$linux_tag" ]; then
+    echo "  • tag $linux_tag, which builds and publishes Spool for Linux as a prerelease, and wait for it"
+else
+    echo "  • no Linux release: nothing Linux builds from has changed since $last_linux"
+fi
 echo
 read -r -p "Go ahead? [y/N] " answer
 [[ "$answer" =~ ^[Yy]$ ]] || { echo "Nothing done."; exit 1; }
@@ -219,3 +238,35 @@ rm -f "$notes_file"
 
 bold "Spool $next is out: https://github.com/$RELEASES_REPO/releases/tag/v$next"
 echo "Latest download: https://github.com/$RELEASES_REPO/releases/latest/download/Spool.dmg"
+
+# --- Linux ------------------------------------------------------------------
+
+# After the Mac release rather than before it: the Mac one is what installed
+# copies are offered, and a Linux build that fails should not hold it back.
+# The workflow publishes the CHANGELOG section for this version as its notes.
+if [ -n "$linux_tag" ]; then
+    git tag -a "$linux_tag" -m "Spool for Linux $next beta $beta"
+    git push -q origin "$linux_tag"
+    bold "Pushed $linux_tag. Building Spool for Linux…"
+
+    run=
+    for _ in $(seq 1 30); do
+        run=$(gh run list --repo "$RELEASES_REPO" --workflow release-linux.yml --branch "$linux_tag" \
+            --limit 1 --json databaseId --jq '.[0].databaseId // empty' 2>/dev/null || true)
+        [ -n "$run" ] && break
+        sleep 5
+    done
+
+    if [ -z "$run" ]; then
+        echo "The Linux build has not started; check https://github.com/$RELEASES_REPO/actions" >&2
+        exit 1
+    fi
+    if gh run watch "$run" --repo "$RELEASES_REPO" --exit-status --interval 30 >/dev/null; then
+        bold "Spool for Linux is out: https://github.com/$RELEASES_REPO/releases/tag/$linux_tag"
+    else
+        # The Mac release stands. The tag can be deleted and pushed again
+        # once whatever broke is fixed.
+        echo "The Linux build failed: https://github.com/$RELEASES_REPO/actions/runs/$run" >&2
+        exit 1
+    fi
+fi
