@@ -46,17 +46,26 @@ changed since the tag.
 
 ## Releasing for Linux
 
-Push a tag named for the version in `Cargo.toml`, with the number of the beta:
-
-```sh
-git tag -a linux-v0.1.18-beta.2 -m "Spool for Linux 0.1.18 beta 2"
-git push origin linux-v0.1.18-beta.2
-```
+`scripts/release.sh` releases Linux too. After the Mac release is published it
+pushes a tag named for the version with the next beta number, such as
+`linux-v0.1.21-beta.1`, and waits for the build. It only does this when
+something Linux builds from has changed since the last Linux tag (`crates`,
+`extensions`, `Cargo.*`, `rust-toolchain.toml`, `packaging/linux` or the
+workflow). A Linux build that fails leaves the Mac release in place; fix it,
+delete the tag, and push it again.
 
 `.github/workflows/release-linux.yml` builds x86_64 and aarch64 on Ubuntu 22.04,
 whose glibc sets the oldest system the result runs on, starts the x86_64 one on
-four distributions, and publishes it with `packaging/linux/install.sh` and the
-notes in `packaging/linux/RELEASE_NOTES.md`. Write those first.
+four distributions, and publishes it with `packaging/linux/install.sh`. Its
+notes are `packaging/linux/RELEASE_NOTES.md` with the `CHANGELOG.md` section for
+the version in place of `@CHANGES@`, so one changelog entry serves both.
+
+A Linux beta on its own is still a tag pushed by hand:
+
+```sh
+git tag -a linux-v0.1.21-beta.2 -m "Spool for Linux 0.1.21 beta 2"
+git push origin linux-v0.1.21-beta.2
+```
 
 It is always a prerelease, and has to be: Macs update from this repository's
 *latest* release and expect a disk image in it. The tags start with `linux-` so

@@ -106,7 +106,21 @@ jobs:
           set -euo pipefail
           cp packaging/linux/install.sh out/
           (cd out && sha256sum *.tar.gz > SHA256SUMS && cat SHA256SUMS)
-          sed "s/@TAG@/$TAG/g" packaging/linux/RELEASE_NOTES.md > notes.md
+          # What changed is the CHANGELOG.md section for this version, the
+          # same notes the Mac release has; the rest is the Linux page.
+          version=$(echo "${TAG#linux-v}" | sed 's/-beta\..*//')
+          awk -v v="$version" '
+            $0 ~ "^## " v "( |$)" { found = 1; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md > changes.md
+          if [ ! -s changes.md ]; then
+            echo "See the commits for what changed." > changes.md
+          fi
+          awk 'FNR == NR { changes = changes $0 "\n"; next }
+               $0 == "@CHANGES@" { printf "%s", changes; next }
+               { print }' changes.md packaging/linux/RELEASE_NOTES.md \
+            | sed "s/@TAG@/$TAG/g" > notes.md
           title=$(echo "${TAG#linux-v}" | sed 's/-beta\./ beta /')
           gh release create "$TAG" out/* --verify-tag --prerelease --latest=false \
             --title "Spool for Linux $title" --notes-file notes.md
