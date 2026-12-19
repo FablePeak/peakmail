@@ -5,6 +5,36 @@ A section here for a version, if there is one, is its release notes;
 notes are the commit subjects since the last tag. Write for someone who has the
 app and not the source: what changed for them, not which files moved.
 
+## 0.1.19
+
+**HTML signatures arrive formatted.** A signature written in HTML in Settings →
+Accounts used to go out as its source code. Now the message carries it as you
+wrote it, colours, tables and all, while the text version of the message gets
+it as plain lines. That's true even for a message you write in Text mode: it
+goes out with an HTML version that is your text exactly as typed, with the
+signature formatted in its place. Edit the signature in a message and what you
+typed is what goes. The signature box in Settings now scrolls instead of
+spilling a long signature over the buttons below it.
+
+**Gmail syncs much faster the first time.** Gmail shows a message in every
+folder its labels name, All Mail included, and Spool used to download each of
+those copies separately. Now each message is downloaded once and copied into
+the other folders it belongs in. Mail you've already synced stays as it is.
+
+**Sync progress you can see.** The message count moves as mail downloads, every
+couple of hundred messages, instead of only when a whole folder finishes, so a
+large first sync no longer looks stuck.
+
+**A gear for Settings** at the bottom of the sidebar, and the sidebar's folder
+icons are drawn by Spool rather than borrowed from your fonts.
+
+**Fixed:** downloading older mail could, in rare cases, fetch the same messages
+over and over. Pictures loaded from the web are now kept in memory up to a
+limit, instead of for as long as Spool is open.
+
+**Spool for Linux** is in beta. See the
+[Linux releases](https://github.com/wes/spool/releases) for the installer.
+
 ## 0.1.18
 
 **Use your own Google Cloud client for Gmail.** If signing in with Google
