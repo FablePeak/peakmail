@@ -1,5 +1,5 @@
 [package]
-name = "spool"
+name = "peakmail"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -7,13 +7,13 @@ license.workspace = true
 [features]
 # Builds OpenSSL in rather than using the system's. For the Linux download,
 # which has to start on distributions with different major versions of it.
-static-openssl = ["spool-net/static-openssl"]
+static-openssl = ["peakmail-net/static-openssl"]
 
 [dependencies]
-spool-core.workspace = true
-spool-store.workspace = true
-spool-net.workspace = true
-spool-ext.workspace = true
+peakmail-core.workspace = true
+peakmail-store.workspace = true
+peakmail-net.workspace = true
+peakmail-ext.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -75,4 +75,12 @@ features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_Threading",
+    "Win32_System_Console",
+    "Win32_System_Pipes",
+    "Win32_Storage_FileSystem",
+    "Win32_Security",
 ]
+
+# The icon and version details inside the Windows executable; see `build.rs`.
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"

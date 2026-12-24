@@ -1,9 +1,9 @@
-//! Spool — an email client drawn with Longbridge's Native Shell (nsh).
+//! PeakMail — an email client drawn with Longbridge's Native Shell (nsh).
 //!
 //! Usage:
-//!   spool                    open the store at ~/.local/share/spool
-//!   spool --demo 100000      generate a synthetic mailbox and open it
-//!   spool --db path.db       use a specific store
+//!   peakmail                    open the store at ~/.local/share/peakmail
+//!   peakmail --demo 100000      generate a synthetic mailbox and open it
+//!   peakmail --db path.db       use a specific store
 
 // A release build on Windows is a window, not a console program.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -40,6 +40,9 @@ mod icons;
 mod images;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod instance;
+#[cfg(windows)]
+#[path = "instance_windows.rs"]
+mod instance;
 mod keys;
 mod links;
 mod message_list;
@@ -67,7 +70,7 @@ mod update;
 mod workspace;
 
 use anyhow::{Context as _, Result};
-use spool_store::Store;
+use peakmail_store::Store;
 use std::{path::PathBuf, sync::Mutex, time::Instant};
 
 use nsh_core::element::{self, Component, IntoElement as _, NoEvent, Scope};
@@ -94,7 +97,7 @@ struct Args {
     /// Open Clients at launch: `Some(true)` on the board.
     clients: Option<bool>,
     /// `mailto:` links to write to, which is how Linux hands one over: the
-    /// desktop entry runs `spool %u`.
+    /// desktop entry runs `peakmail %u`.
     links: Vec<String>,
 }
 
@@ -137,15 +140,22 @@ fn help() -> std::borrow::Cow<'static, str> {
     }
     // The ones that are not just `cmd` becoming `ctrl`, first; see `keys`.
     // Padded to what they replace, so the columns still line up.
-    help.replace("ctrl-n/p ", "alt-down/up ")
+    let help = help
+        .replace("ctrl-n/p ", "alt-down/up ")
         .replace("cmd-alt-d         ", "ctrl-shift-l      ")
-        .replace("cmd-", "ctrl-")
-        .into()
+        .replace("cmd-", "ctrl-");
+    if cfg!(windows) {
+        return help
+            .replace("~/.local/share/peakmail/", "%LOCALAPPDATA%\\peakmail\\")
+            .replace("~/.config/peakmail/", "%APPDATA%\\peakmail\\")
+            .into();
+    }
+    help.into()
 }
 
-/// `mail.db` in Spool's data directory.
+/// `mail.db` in PeakMail's data directory.
 fn default_db_path() -> PathBuf {
-    spool_core::paths::data_dir().join("mail.db")
+    peakmail_core::paths::data_dir().join("mail.db")
 }
 
 /// What the window side of start-up needs, made before NSH runs and picked up
@@ -157,12 +167,22 @@ struct Start {
     demo: bool,
     open_clients: Option<bool>,
     links: smol::channel::Receiver<Vec<String>>,
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(not(target_os = "macos"))]
     other_copies: smol::channel::Receiver<Vec<String>>,
     launched: Instant,
 }
 
 static START: Mutex<Option<Start>> = Mutex::new(None);
+
+/// Joins the console the app was started from, if there was one. A release
+/// build on Windows is not a console program, so without this `--help` and a
+/// mistyped option would say nothing at all.
+#[cfg(windows)]
+fn attach_console() {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+    // Failing is the ordinary case: started from Explorer, or already in one.
+    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+}
 
 fn main() -> Result<()> {
     // The clock start-up is measured against. Taken first so that everything
@@ -173,7 +193,7 @@ fn main() -> Result<()> {
     // Start-up is the one timing this app did not measure, and the one users
     // notice first: it is a number that swings by a factor of thirty between
     // a cold page cache and a warm one, and without the phases broken out
-    // there is no way to tell which phase swung. `RUST_LOG=spool=debug` prints
+    // there is no way to tell which phase swung. `RUST_LOG=peakmail=debug` prints
     // them.
     let launched = Instant::now();
 
@@ -182,8 +202,11 @@ fn main() -> Result<()> {
     // lost. The hook is the last place it exists.
     crash::install();
 
+    #[cfg(windows)]
+    attach_console();
+
     env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("spool=info,warn"),
+        env_logger::Env::default().default_filter_or("peakmail=info,warn"),
     )
     .init();
 
@@ -198,7 +221,7 @@ fn main() -> Result<()> {
     // and before the store, because they say whether that is the demo.
     let mut settings = Settings::load();
 
-    // The demo somebody chose on the welcome screen is where Spool opens until
+    // The demo somebody chose on the welcome screen is where PeakMail opens until
     // they leave it, unless a store was asked for by name.
     let named = args.db.is_some() || args.demo.is_some();
     if !named && settings.demo && !demo::store_path().exists() {
@@ -217,7 +240,7 @@ fn main() -> Result<()> {
     // or write into, real mail.
     let (path, seed_with) = match args.demo {
         Some(count) => (
-            args.db.unwrap_or_else(|| std::env::temp_dir().join("spool-demo.db")),
+            args.db.unwrap_or_else(|| std::env::temp_dir().join("peakmail-demo.db")),
             Some(count),
         ),
         None if tried_demo => (demo::store_path(), None),
@@ -225,15 +248,15 @@ fn main() -> Result<()> {
     };
 
     // Before the store is touched, and before a demo is made afresh over the
-    // top of one in use: if a copy of Spool already has this store, it gets
+    // top of one in use: if a copy of PeakMail already has this store, it gets
     // the links and this one goes. The Mac sees to that itself.
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(not(target_os = "macos"))]
     let other_copies = match instance::claim(&path, &args.links) {
         instance::Start::HandedOver => {
             // Said for whoever started it from a terminal, who might otherwise
             // wonder why nothing happened there: a `--demo` asked for while
             // that demo is open is not made afresh, for one.
-            println!("Spool is already open on {}; handed over to it.", path.display());
+            println!("PeakMail is already open on {}; handed over to it.", path.display());
             return Ok(());
         }
         instance::Start::First(arrivals) => arrivals,
@@ -242,7 +265,7 @@ fn main() -> Result<()> {
     let store = if let Some(count) = seed_with {
         // Regenerating is the point of the flag, so it starts from empty.
         let started = Instant::now();
-        let (store, clients) = spool_store::demo::create(&path, count, |_| {})?;
+        let (store, clients) = peakmail_store::demo::create(&path, count, |_| {})?;
         let elapsed = started.elapsed();
         println!(
             "generated {count} messages and {clients} clients in {:.2}s ({:.0} msg/s) -> {}",
@@ -264,7 +287,7 @@ fn main() -> Result<()> {
 
     if seed_with.is_none() && !tried_demo && store.is_empty()? {
         println!(
-            "The store at {} is empty. Try:\n    spool --demo 100000",
+            "The store at {} is empty. Try:\n    peakmail --demo 100000",
             path.display()
         );
     }
@@ -282,7 +305,7 @@ fn main() -> Result<()> {
     log::debug!("ready to open a window {:?} after launch", launched.elapsed());
 
     // Links handed over on the command line, which is how they come on
-    // Windows and Linux: a `mailto:` clicked in a browser starts Spool with
+    // Windows and Linux: a `mailto:` clicked in a browser starts PeakMail with
     // the address as an argument.
     let (links, arrived_links) = smol::channel::unbounded::<Vec<String>>();
     if !args.links.is_empty() {
@@ -297,16 +320,16 @@ fn main() -> Result<()> {
         demo: seed_with.is_some() || tried_demo,
         open_clients,
         links: arrived_links,
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        #[cfg(not(target_os = "macos"))]
         other_copies,
         launched,
     });
 
     let icon = icons::app_icon_path();
     let code = platform::run_app(
-        AppSource::Rust(Root::of::<Spool>()),
+        AppSource::Rust(Root::of::<PeakMail>()),
         AppOptions {
-            title: "Spool".into(),
+            title: "PeakMail".into(),
             app_id: frame::APP_ID.into(),
             size: (1280, 820),
             icon,
@@ -329,11 +352,11 @@ fn main() -> Result<()> {
     }
 }
 
-/// NSH's root: nothing to show of its own — Spool's windows are opened from
+/// NSH's root: nothing to show of its own — PeakMail's windows are opened from
 /// here, on NSH's thread.
-struct Spool;
+struct PeakMail;
 
-impl Component for Spool {
+impl Component for PeakMail {
     type Props = ();
     type Event = NoEvent;
 
@@ -355,7 +378,7 @@ fn run(start: Start, cx: &mut App) {
         demo,
         open_clients,
         links: arrived_links,
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        #[cfg(not(target_os = "macos"))]
         other_copies,
         launched,
     } = start;
@@ -371,8 +394,8 @@ fn run(start: Start, cx: &mut App) {
 
     let remembered = settings.window.filter(|state| state.x > -10_000. && state.y > -10_000.);
     let spec = ui::WindowSpec {
-        title: "Spool".into(),
-        context: "Spool",
+        title: "PeakMail".into(),
+        context: "PeakMail",
         size: remembered.map_or((1280., 820.), |w| (w.width.max(760.), w.height.max(480.))),
         min_size: Some((760., 480.)),
         position: remembered.map(|w| (w.x, w.y)),
@@ -471,11 +494,12 @@ fn run(start: Start, cx: &mut App) {
     .detach();
 
     // What later copies handed over before they went: links to write to, or
-    // nothing, which means they were started to bring Spool forward. Either
+    // nothing, which means they were started to bring PeakMail forward. Either
     // way the mailbox comes to the front.
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(not(target_os = "macos"))]
     cx.spawn({
         let workspace = workspace.clone();
+        let mailbox = mailbox.clone();
         async move |cx| {
             while let Ok(urls) = other_copies.recv().await {
                 let _ = cx.update(|cx| mailbox.update(cx, |_, window, _| window.activate_window()));
@@ -489,7 +513,7 @@ fn run(start: Start, cx: &mut App) {
     })
     .detach();
 
-    // Making Spool that app, from the palette, whichever window is in front.
+    // Making PeakMail that app, from the palette, whichever window is in front.
     ui::on_action({
         let workspace = workspace.clone();
         move |_: &crate::actions::MakeDefaultMailApp, cx: &mut App| {
@@ -509,7 +533,7 @@ fn run(start: Start, cx: &mut App) {
     // About, like Settings, from whichever window is in front.
     ui::on_action({
         let workspace = workspace.clone();
-        move |_: &crate::actions::AboutSpool, cx: &mut App| {
+        move |_: &crate::actions::AboutPeakMail, cx: &mut App| {
             crate::about_window::open(workspace.clone(), cx);
         }
     });
@@ -520,6 +544,9 @@ fn run(start: Start, cx: &mut App) {
         move |_: &crate::actions::Quit, cx: &mut App| {
             // The composers' autosave is debounced, so the last sentence
             // typed before quitting has not necessarily been written yet.
+            if workspace.update(cx, |workspace, cx| workspace.held_open(cx)) {
+                return;
+            }
             workspace.update(cx, |workspace, cx| workspace.save_open_drafts(cx));
             let _ = mailbox.update(cx, |workspace, window, cx| {
                 workspace.window_closing(window, cx)
@@ -530,10 +557,13 @@ fn run(start: Start, cx: &mut App) {
 
     // The close button does not go through this app's close action, and it is
     // the last moment the window can be measured. Closing the mailbox closes
-    // Spool: there is no way to reopen it from a window left behind.
+    // PeakMail: there is no way to reopen it from a window left behind.
     let _ = mailbox.update(cx, |_, window, cx| {
         let workspace = workspace.clone();
         window.on_window_should_close(cx, move |window, cx| {
+            if workspace.update(cx, |workspace, cx| workspace.held_open(cx)) {
+                return false;
+            }
             workspace.update(cx, |workspace, cx| {
                 workspace.save_open_drafts(cx);
                 workspace.window_closing(window, cx);
@@ -566,7 +596,7 @@ pub(crate) fn window_state(window: &Window) -> Option<WindowState> {
 
 /// Writes a commented example `accounts.toml`, without clobbering a real one.
 fn write_example_config() -> Result<()> {
-    let path = spool_net::Config::default_path();
+    let path = peakmail_net::Config::default_path();
 
     if path.exists() {
         println!("{} already exists; leaving it alone.", path.display());
@@ -577,10 +607,10 @@ fn write_example_config() -> Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
-    std::fs::write(&path, spool_net::Config::example())
+    std::fs::write(&path, peakmail_net::Config::example())
         .with_context(|| format!("writing {}", path.display()))?;
 
-    println!("Wrote {}. Edit it, then run spool and press {}.", path.display(), keys::native("cmd-shift-n"));
+    println!("Wrote {}. Edit it, then run peakmail and press {}.", path.display(), keys::native("cmd-shift-n"));
     Ok(())
 }
 

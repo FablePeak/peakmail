@@ -9,7 +9,7 @@
 //! sidebar, and everything around it is layout. Building it here means it can
 //! be tested without a window.
 
-use spool_core::{Mailbox, MailboxId, MailboxRole};
+use peakmail_core::{Mailbox, MailboxId, MailboxRole};
 
 /// One row of the folder tree.
 pub struct Node<'a> {
@@ -222,7 +222,7 @@ pub fn display_name(role: MailboxRole, name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spool_core::AccountId;
+    use peakmail_core::AccountId;
 
     fn mailbox(path: &str, unread: u32) -> Mailbox {
         Mailbox {

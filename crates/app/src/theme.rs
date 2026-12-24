@@ -6,7 +6,7 @@
 //! writes a color literal — that is what makes a theme picker a small feature
 //! instead of a rewrite.
 
-use spool_core::html;
+use peakmail_core::html;
 use crate::ui::{App, Hsla, Pixels, Rgba, px, rgb, rgba};
 use serde::{Deserialize, Serialize};
 
@@ -428,10 +428,13 @@ impl Theme {
     /// message.
     pub fn badge(&self, name: &str) -> (Hsla, Hsla) {
         let first = name.split(|c: char| !c.is_alphanumeric()).find(|word| !word.is_empty()).unwrap_or(name);
-        let seed = spool_core::Address::new("", first).color_seed();
-        // Folded, because short names' hashes bunch in the low digits the
-        // choice of pair goes by.
-        self.sender(seed ^ (seed >> 16))
+        let seed = peakmail_core::Address::new("", first).color_seed();
+        // Mixed (murmur3's finalizer), because short names' hashes bunch in
+        // the low digits the choice of pair goes by.
+        let mut mixed = seed;
+        mixed = (mixed ^ (mixed >> 16)).wrapping_mul(0x85eb_ca6b);
+        mixed = (mixed ^ (mixed >> 13)).wrapping_mul(0xc2b2_ae35);
+        self.sender(mixed ^ (mixed >> 16))
     }
 
     /// A stable colour for something small that carries no text: a tag's or

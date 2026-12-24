@@ -16,7 +16,7 @@ use std::time::Duration;
 use crate::i18n::{tr, trf};
 use crate::ui::prelude::*;
 use crate::ui::{AnyElement, ClickEvent, Context, SharedString, Window, div};
-use spool_core::{AccountId, Body, Envelope, MailboxRole, MessageId, unsubscribe::Method};
+use peakmail_core::{AccountId, Body, Envelope, MailboxRole, MessageId, unsubscribe::Method};
 
 use crate::{actions::Unsubscribe, theme::Theme, workspace::Workspace};
 
@@ -108,7 +108,7 @@ impl Workspace {
         // The account the list wrote to is the one a `mailto:` is sent from:
         // that is the address the list knows.
         let Some(config) = self.account_config(account) else {
-            let reason = tr("this message's account is not set up in Spool").to_string();
+            let reason = tr("this message's account is not set up in PeakMail").to_string();
             self.unsubscribe =
                 Some(Unsubscribing { message: id, method, list, stage: Stage::Failed(reason) });
             cx.notify();
@@ -128,7 +128,7 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { spool_net::unsubscribe::unsubscribe(&config, &method).await })
+                .spawn(async move { peakmail_net::unsubscribe::unsubscribe(&config, &method).await })
                 .await;
 
             this.update(cx, |this, cx| {
@@ -167,7 +167,7 @@ impl Workspace {
     }
 
     /// The configuration for one of the store's accounts.
-    fn account_config(&self, account: AccountId) -> Option<spool_net::AccountConfig> {
+    fn account_config(&self, account: AccountId) -> Option<peakmail_net::AccountConfig> {
         let email = &self.accounts.iter().find(|a| a.id == account)?.email;
         self.account_configs().into_iter().find(|c| c.email.eq_ignore_ascii_case(email))
     }
@@ -214,7 +214,7 @@ impl Workspace {
                 .spawn(async move {
                     // Read here rather than up front: it is a file, and this
                     // is the side of the await that may touch the disk.
-                    let config = spool_net::Config::load(spool_net::Config::default_path())?
+                    let config = peakmail_net::Config::load(peakmail_net::Config::default_path())?
                         .accounts
                         .into_iter()
                         .find(|c| c.email.eq_ignore_ascii_case(&email))
@@ -222,7 +222,7 @@ impl Workspace {
                     let origin = store.message_origin(id)?.ok_or_else(|| {
                         anyhow::anyhow!("the message has no copy on the server")
                     })?;
-                    let list = spool_net::fetch_list_unsubscribe(&config, &origin).await?;
+                    let list = peakmail_net::fetch_list_unsubscribe(&config, &origin).await?;
                     store.set_list_unsubscribe(id, &list)?;
                     anyhow::Ok(list)
                 })

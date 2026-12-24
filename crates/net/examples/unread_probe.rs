@@ -5,16 +5,16 @@
 //! settle disagreements between this client's count and another one's without
 //! having to trust either.
 //!
-//!     cargo run -p spool-net --example unread_probe -- INBOX
+//!     cargo run -p peakmail-net --example unread_probe -- INBOX
 
 fn main() -> anyhow::Result<()> {
     smol::block_on(async {
         let folder = std::env::args().nth(1).unwrap_or_else(|| "INBOX".into());
-        let config = spool_net::Config::load(spool_net::Config::default_path())?;
+        let config = peakmail_net::Config::load(peakmail_net::Config::default_path())?;
 
         for account in &config.accounts {
             let credentials = account.credentials().await?;
-            let mut session = spool_net::imap::connect_session(account, &credentials).await?;
+            let mut session = peakmail_net::imap::connect_session(account, &credentials).await?;
 
             let status = session.select(&folder).await?;
             let unseen = session.uid_search("UNSEEN").await?;

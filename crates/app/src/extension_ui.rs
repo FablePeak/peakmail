@@ -3,8 +3,7 @@
 //! An extension never gets a drawing surface. It returns a description — a
 //! badge, a banner, a tree of rows and buttons — and this is where that
 //! description becomes elements, in the app's own theme, on the app's own
-//! schedule. A frame is built in about 85µs and holds that number by never
-//! letting arbitrary code run while one is being built; everything here draws
+//! schedule. No arbitrary code runs while a frame is being built; everything here draws
 //! from data that is already in memory.
 //!
 //! The one thing an extension may not name is a colour. It names an
@@ -14,7 +13,7 @@
 
 use crate::ui::prelude::*;
 use crate::ui::{AnyElement, FontWeight, Hsla, SharedString, div, px};
-use spool_ext::api::{Badge, Banner, Emphasis, Node, NodeKind, Panel};
+use peakmail_ext::api::{Badge, Banner, Emphasis, Node, NodeKind, Panel};
 
 use crate::{actions::RunExtensionCommand, theme::Theme};
 

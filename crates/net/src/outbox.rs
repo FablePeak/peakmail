@@ -1,6 +1,6 @@
 //! Replaying queued changes onto the IMAP server.
 //!
-//! The store records what is owed (see `spool_store::outbox`); this is the
+//! The store records what is owed (see `peakmail_store::outbox`); this is the
 //! half that pays it. It runs at the front of every sync, on the connection
 //! the sync was going to open anyway, and before any fetching — so a message
 //! archived a moment ago is already out of the inbox by the time the same
@@ -18,8 +18,8 @@
 
 use anyhow::{Result, anyhow};
 use futures::StreamExt;
-use spool_core::{AccountId, Flags};
-use spool_store::{
+use peakmail_core::{AccountId, Flags};
+use peakmail_store::{
     Store,
     outbox::{OpKind, PendingOp},
 };

@@ -528,7 +528,7 @@ impl Workspace {
                     .text_color(theme.text_faint)
                     .child(match on {
                         false => tr("Adding it indexes who is on each message, a few seconds' work in the background. \
-                                  Nothing leaves this Mac."),
+                                  Nothing leaves this computer."),
                         true => tr("Removing it stops the index and puts Clients away. The book \u{2014} notes, tags, \
                                  the board \u{2014} is kept for if you add it back."),
                     }),
@@ -550,7 +550,7 @@ impl Workspace {
                 .child(tr("Books to keep clients in")),
         );
         for account in &self.accounts {
-            let email = spool_core::address::normalize(&account.email);
+            let email = peakmail_core::address::normalize(&account.email);
             let shown = !hidden.contains(&email);
             list = list.child(
                 div()
@@ -586,7 +586,7 @@ impl Workspace {
     /// One extension: what it is, what it may do, and what it wants.
     fn render_one_extension(
         &self,
-        extension: &spool_ext::registry::Installed,
+        extension: &peakmail_ext::registry::Installed,
         theme: &Theme,
         window: &Window,
         cx: &mut Context<Self>,
@@ -714,7 +714,7 @@ impl Workspace {
     fn render_extension_setting(
         &self,
         extension: &str,
-        decl: &spool_ext::manifest::ConfigDecl,
+        decl: &peakmail_ext::manifest::ConfigDecl,
         theme: &Theme,
         window: &Window,
         cx: &mut Context<Self>,
@@ -809,12 +809,12 @@ impl Workspace {
     fn render_extension_list(
         &self,
         extension: &str,
-        decl: &spool_ext::manifest::ConfigDecl,
+        decl: &peakmail_ext::manifest::ConfigDecl,
         theme: &Theme,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        use spool_ext::manifest::FieldKind;
+        use peakmail_ext::manifest::FieldKind;
 
         let key = decl.key.to_string();
         let rows = self

@@ -13,9 +13,9 @@
 //! says so by putting `{since}` in its URL, and is asked only for that.
 
 use anyhow::{Context as _, Result, bail};
-use spool_core::contacts::{self, Contact};
-use spool_net::secrets::{self, Slot};
-use spool_store::book::{Source, SourceFormat};
+use peakmail_core::contacts::{self, Contact};
+use peakmail_net::secrets::{self, Slot};
+use peakmail_store::book::{Source, SourceFormat};
 
 /// The most a pull will read. A list of signups is text; a hundred thousand
 /// rows of it is a few megabytes, and this is ten times that.
@@ -57,7 +57,7 @@ pub fn resolve_url(url: &str, last_success: Option<i64>) -> String {
 }
 
 fn iso8601(ts: i64) -> String {
-    let (y, mo, d, h, mi) = spool_core::civil_from_unix(ts);
+    let (y, mo, d, h, mi) = peakmail_core::civil_from_unix(ts);
     let s = ts.rem_euclid(60);
     format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
 }
@@ -102,7 +102,7 @@ pub async fn pull(source: &Source, _started: i64) -> Result<Vec<Contact>> {
         }
         smol::block_on(async {
             smol::future::or(
-                async { Some(spool_net::http::request("GET", &url, &headers, None, MAX_BYTES).await) },
+                async { Some(peakmail_net::http::request("GET", &url, &headers, None, MAX_BYTES).await) },
                 async {
                     smol::Timer::after(TIMEOUT).await;
                     None

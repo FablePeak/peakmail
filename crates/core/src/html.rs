@@ -1,6 +1,6 @@
 //! Turns message bodies into a flat list of styled [`Block`]s.
 //!
-//! Spool does not embed a browser. A message is laid out with the same text
+//! PeakMail does not embed a browser. A message is laid out with the same text
 //! system as the rest of the app, which is what keeps opening a message
 //! instant and makes mail look like it belongs in the window instead of like a
 //! web page bolted into it. That means reducing HTML mail to structure —

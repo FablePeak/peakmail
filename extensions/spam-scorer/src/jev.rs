@@ -31,7 +31,7 @@
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use spool_extension::host;
+use peakmail_extension::host;
 
 use crate::labels::{Label, OTHER};
 

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds a signed, notarized Spool.dmg ready to hand to a stranger.
+# Builds a signed, notarized PeakMail.dmg ready to hand to a stranger.
 #
 # `bundle.sh` makes an app that works on the machine that built it. This makes
 # one that survives being downloaded, which is a different problem: a signature
@@ -8,23 +8,23 @@
 # architectures in one binary because half the Macs in the world are not the
 # one on this desk.
 #
-#   scripts/package.sh            builds target/Spool-<version>.dmg
+#   scripts/package.sh            builds target/PeakMail-<version>.dmg
 #   scripts/package.sh --no-notarize   signs and packages, skips Apple
 #
 # What it needs, in the environment:
 #
-#   SPOOL_IDENTITY   the Developer ID, e.g.
+#   PEAKMAIL_IDENTITY   the Developer ID, e.g.
 #                    "Developer ID Application: JOE DESIGNS LLC (ULMVR3KWCR)"
 #
-#   SPOOL_GOOGLE_CLIENT_ID  SPOOL_GOOGLE_CLIENT_SECRET
+#   PEAKMAIL_GOOGLE_CLIENT_ID  PEAKMAIL_GOOGLE_CLIENT_SECRET
 #                    the Google OAuth client, compiled in. The source leaves
 #                    it empty (see crates/net/src/oauth.rs), so a release
 #                    built without these could not sign in to Gmail. Unset,
 #                    they are read from the login keychain, saved there once
 #                    with:
 #
-#       security add-generic-password -U -s spool-release -a google-client-id -w '<id>'
-#       security add-generic-password -U -s spool-release -a google-client-secret -w '<secret>'
+#       security add-generic-password -U -s peakmail-release -a google-client-id -w '<id>'
+#       security add-generic-password -U -s peakmail-release -a google-client-secret -w '<secret>'
 #
 # and, to notarize, either a keychain profile made once by hand —
 #
@@ -43,32 +43,32 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 notarize=1
 [ "${1:-}" = "--no-notarize" ] && notarize=0
 
-if [ -z "${SPOOL_IDENTITY:-}" ]; then
-	echo "package.sh: SPOOL_IDENTITY is not set." >&2
+if [ -z "${PEAKMAIL_IDENTITY:-}" ]; then
+	echo "package.sh: PEAKMAIL_IDENTITY is not set." >&2
 	echo "Pick one from: security find-identity -v -p codesigning" >&2
 	exit 1
 fi
 
 keychain_value() {
-	security find-generic-password -s spool-release -a "$1" -w 2>/dev/null || true
+	security find-generic-password -s peakmail-release -a "$1" -w 2>/dev/null || true
 }
-SPOOL_GOOGLE_CLIENT_ID=${SPOOL_GOOGLE_CLIENT_ID:-$(keychain_value google-client-id)}
-SPOOL_GOOGLE_CLIENT_SECRET=${SPOOL_GOOGLE_CLIENT_SECRET:-$(keychain_value google-client-secret)}
-if [ -z "$SPOOL_GOOGLE_CLIENT_ID" ] || [ -z "$SPOOL_GOOGLE_CLIENT_SECRET" ]; then
+PEAKMAIL_GOOGLE_CLIENT_ID=${PEAKMAIL_GOOGLE_CLIENT_ID:-$(keychain_value google-client-id)}
+PEAKMAIL_GOOGLE_CLIENT_SECRET=${PEAKMAIL_GOOGLE_CLIENT_SECRET:-$(keychain_value google-client-secret)}
+if [ -z "$PEAKMAIL_GOOGLE_CLIENT_ID" ] || [ -z "$PEAKMAIL_GOOGLE_CLIENT_SECRET" ]; then
 	echo "package.sh: no Google OAuth client, so this build could not sign in to Gmail." >&2
-	echo "Set SPOOL_GOOGLE_CLIENT_ID and SPOOL_GOOGLE_CLIENT_SECRET, or save them in the" >&2
+	echo "Set PEAKMAIL_GOOGLE_CLIENT_ID and PEAKMAIL_GOOGLE_CLIENT_SECRET, or save them in the" >&2
 	echo "keychain as described at the top of this script." >&2
 	exit 1
 fi
-export SPOOL_GOOGLE_CLIENT_ID SPOOL_GOOGLE_CLIENT_SECRET
+export PEAKMAIL_GOOGLE_CLIENT_ID PEAKMAIL_GOOGLE_CLIENT_SECRET
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -1)
 [ -n "$version" ] || { echo "package.sh: no version in Cargo.toml" >&2; exit 1; }
 
-app="$root/target/Spool.app"
-dmg="$root/target/Spool-$version.dmg"
+app="$root/target/PeakMail.app"
+dmg="$root/target/PeakMail-$version.dmg"
 
-SPOOL_UNIVERSAL=1 sh "$root/scripts/bundle.sh"
+PEAKMAIL_UNIVERSAL=1 sh "$root/scripts/bundle.sh"
 
 # Verify before packaging rather than after uploading. `codesign --verify`
 # catches a bundle signed with the wrong identity; `spctl` is the closer
@@ -82,17 +82,17 @@ spctl --assess --type execute --verbose=4 "$app" 2>&1 || true
 # /Applications is what makes the window a drag-and-drop install instead of an
 # icon the user is expected to know what to do with.
 staging=$(mktemp -d)
-cp -R "$app" "$staging/Spool.app"
+cp -R "$app" "$staging/PeakMail.app"
 ln -s /Applications "$staging/Applications"
 
 rm -f "$dmg"
-hdiutil create -volname "Spool $version" -srcfolder "$staging" \
+hdiutil create -volname "PeakMail $version" -srcfolder "$staging" \
 	-ov -format ULFO "$dmg"
 rm -rf "$staging"
 
 # The image is signed too. Notarization staples the ticket to the thing that
 # was submitted, and an unsigned container cannot carry one.
-codesign --force --timestamp --sign "$SPOOL_IDENTITY" "$dmg"
+codesign --force --timestamp --sign "$PEAKMAIL_IDENTITY" "$dmg"
 
 if [ "$notarize" = "0" ]; then
 	echo "packaged $dmg (not notarized)"

@@ -1,5 +1,5 @@
 //! What the views are written against: a small layer over Longbridge's Native
-//! Shell (`nsh`) that gives Spool's state objects, elements, actions and
+//! Shell (`nsh`) that gives PeakMail's state objects, elements, actions and
 //! windows the shapes the app's code is built around.
 //!
 //! See [`app`] for how state becomes something NSH can draw.
@@ -16,7 +16,7 @@ mod window;
 
 pub use app::{
     App, AppContext, AsyncApp, ClipboardItem, Context, Entity, EventEmitter,
-    Subscription, Task, WeakEntity, app_signal, spawn_local,
+    Subscription, Task, WeakEntity, app_signal, hearing, spawn_local,
 };
 pub use element::*;
 pub use events::on_window_activated;

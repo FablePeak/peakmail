@@ -18,7 +18,7 @@ use crate::ui::{
     AnyElement, App, ClickEvent, Context, Div, FontWeight, ListHandle, SharedString, StyleRefinement,
     Window, div, px, svg, virtual_list,
 };
-use spool_core::Envelope;
+use peakmail_core::Envelope;
 
 use crate::{
     clock::{local_offset, now_seconds},
@@ -495,7 +495,7 @@ impl Workspace {
                     .flex_col()
                     .gap_1()
                     .text_size(theme.small_text_size)
-                    .children(spool_store::search::OPERATORS.iter().map(
+                    .children(peakmail_store::search::OPERATORS.iter().map(
                         |(operator, meaning)| {
                             div()
                                 .flex()
@@ -754,7 +754,7 @@ fn reply_markers(envelope: &Envelope, theme: &Theme) -> Option<crate::ui::Div> {
 
 /// Which arrows a message has earned. Split out from the element so the
 /// four cases can be read back in a test.
-fn reply_mark(flags: spool_core::Flags) -> Option<&'static str> {
+fn reply_mark(flags: peakmail_core::Flags) -> Option<&'static str> {
     match (flags.is_answered(), flags.is_forwarded()) {
         (false, false) => None,
         (true, false) => Some("\u{21A9}"),
@@ -996,15 +996,15 @@ mod tests {
 
     fn envelope(from: &str, subject: &str) -> Envelope {
         Envelope {
-            id: spool_core::MessageId(1),
-            account_id: spool_core::AccountId(1),
-            mailbox_id: spool_core::MailboxId(1),
-            thread_id: spool_core::ThreadId(1),
-            from: spool_core::Address::new(from, "someone@example.com"),
+            id: peakmail_core::MessageId(1),
+            account_id: peakmail_core::AccountId(1),
+            mailbox_id: peakmail_core::MailboxId(1),
+            thread_id: peakmail_core::ThreadId(1),
+            from: peakmail_core::Address::new(from, "someone@example.com"),
             subject: subject.into(),
             date: 0,
             snippet: String::new(),
-            flags: spool_core::Flags::default(),
+            flags: peakmail_core::Flags::default(),
             has_attachments: false,
             size: 0,
             group: None,
@@ -1013,7 +1013,7 @@ mod tests {
 
     #[test]
     fn the_arrows_say_what_was_done_with_a_message() {
-        use spool_core::Flags;
+        use peakmail_core::Flags;
 
         assert_eq!(reply_mark(Flags::default()), None, "an untouched message is unmarked");
         assert_eq!(reply_mark(Flags(Flags::ANSWERED)), Some("\u{21A9}"));
@@ -1029,8 +1029,8 @@ mod tests {
     #[test]
     fn a_conversation_row_names_who_is_in_it() {
         let mut row = envelope("Cass Ando", "Re: The proposal");
-        row.group = Some(spool_core::Group {
-            ids: vec![spool_core::MessageId(1), spool_core::MessageId(2)],
+        row.group = Some(peakmail_core::Group {
+            ids: vec![peakmail_core::MessageId(1), peakmail_core::MessageId(2)],
             unread: 0,
             participants: vec!["Ana".into(), "Bo".into(), "Cass".into()],
         });
@@ -1043,8 +1043,8 @@ mod tests {
         let mut row = envelope("Wes Jones", "Re: The proposal");
         assert_eq!(initials(first_sender(&row)), "WJ");
 
-        row.group = Some(spool_core::Group {
-            ids: vec![spool_core::MessageId(1), spool_core::MessageId(2)],
+        row.group = Some(peakmail_core::Group {
+            ids: vec![peakmail_core::MessageId(1), peakmail_core::MessageId(2)],
             unread: 0,
             participants: vec!["Bo".into(), "Wes".into()],
         });
@@ -1063,8 +1063,8 @@ mod tests {
         // one participant where every other row shows a sender would be a
         // difference that means nothing.
         let mut row = envelope("Cass Ando", "The proposal");
-        row.group = Some(spool_core::Group {
-            ids: vec![spool_core::MessageId(1)],
+        row.group = Some(peakmail_core::Group {
+            ids: vec![peakmail_core::MessageId(1)],
             unread: 0,
             participants: vec!["Cass".into()],
         });

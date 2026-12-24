@@ -4,11 +4,14 @@
 //! The editing itself — the caret, selection, clipboard, undo and the input
 //! method that composes Vietnamese — is the platform's.
 
-use nsh_core::element::{self, Element as _, Interactive as _, IntoElement as _, Signal, Styled as _};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use nsh_core::element::{self, Element as _, Interactive as _, IntoElement as _, Styled as _};
 
 use crate::ui::{
     AnyElement, App, Context, Embed, EventEmitter, FocusHandle, Focusable, SharedString,
-    WeakEntity, field_colors, set_focused, signal_for_app, utf16_range, with_app_soon,
+    WeakEntity, field_colors, set_focused, utf16_range, with_app_soon,
 };
 
 /// Emitted whenever the content changes, so an owner can re-run a query
@@ -42,12 +45,13 @@ pub enum Edge {
 pub struct TextInput {
     pub focus_handle: FocusHandle,
     content: SharedString,
-    /// What the native field is told to show.
-    value: Signal<String>,
     placeholder: SharedString,
     masked: bool,
     /// The caret's place, in UTF-16 units, as the field last reported it.
     selection: (u32, u32),
+    /// Typed, and not yet in `content`: the app hears of it when it is free,
+    /// and then only of the newest.
+    typed: Rc<RefCell<Option<String>>>,
     this: WeakEntity<TextInput>,
 }
 
@@ -61,10 +65,10 @@ impl TextInput {
         Self {
             focus_handle,
             content: SharedString::default(),
-            value: signal_for_app(String::new()),
             placeholder: placeholder.into(),
             masked: false,
             selection: (0, 0),
+            typed: Rc::default(),
             this: cx.weak_entity(),
         }
     }
@@ -91,10 +95,11 @@ impl TextInput {
     }
 
     pub fn set_content(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.typed.take();
         self.content = text.into();
         let end = self.content.encode_utf16().count() as u32;
         self.selection = (end, end);
-        self.value.set(self.content.to_string());
+        crate::ui::replace_text(&self.focus_handle, &self.content);
         cx.emit(InputChanged(self.content.clone()));
         cx.notify();
     }
@@ -124,10 +129,10 @@ impl TextInput {
         let changed = self.this.clone();
         let moved = self.this.clone();
         let key = self.this.clone();
-        let value = self.value;
+        let typed = self.typed.clone();
 
         element::input()
-            .value(value)
+            .default_value(self.content.to_string())
             .placeholder(self.placeholder.to_string())
             .placeholder_color(colors.placeholder)
             .caret_color(colors.caret)
@@ -140,15 +145,14 @@ impl TextInput {
             .w_full()
             .min_w_0()
             .on_change(move |text: &str| {
-                let text = text.to_owned();
-                let changed = changed.clone();
+                typed.replace(Some(text.to_owned()));
+                let (changed, typed) = (changed.clone(), typed.clone());
                 with_app_soon(move |app: &mut App| {
                     let _ = changed.update(app, |input, cx| {
-                        if input.content.as_ref() == text {
+                        let Some(text) = typed.take().filter(|t| input.content.as_ref() != t) else {
                             return;
-                        }
-                        input.content = text.clone().into();
-                        input.value.set(text);
+                        };
+                        input.content = text.into();
                         cx.emit(InputChanged(input.content.clone()));
                         cx.notify();
                     });
@@ -187,7 +191,7 @@ impl TextInput {
 
 impl Embed for TextInput {
     fn embed(&self) -> AnyElement {
-        self.field()
+        crate::ui::hearing(|| self.field())
     }
 }
 

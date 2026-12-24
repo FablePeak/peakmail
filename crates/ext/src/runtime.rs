@@ -31,7 +31,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use spool_core::Envelope;
+use peakmail_core::Envelope;
 use wasmtime::{
     StoreLimits, StoreLimitsBuilder,
     component::{Component, HasSelf, Linker, ResourceTable, types::ComponentItem},
@@ -179,7 +179,7 @@ impl Engine {
             &mut linker,
             |state| state,
         ))
-        .context("linking the spool host")?;
+        .context("linking the peakmail host")?;
 
         let state = HostState {
             id: id.clone(),
@@ -216,7 +216,7 @@ impl Engine {
             // Only this host's own interface is charged for. WASI is linked
             // empty, and anything else is a function the linker does not
             // provide, so the component fails to instantiate on it by itself.
-            if !name.starts_with("spool:extension/host") {
+            if !name.starts_with("peakmail:extension/host") {
                 continue;
             }
             let ComponentItem::ComponentInstance(instance) = item.ty else {
@@ -318,7 +318,7 @@ impl Ticker {
         let clock = shared.clone();
 
         thread::Builder::new()
-            .name("spool-extension-epoch".into())
+            .name("peakmail-extension-epoch".into())
             .spawn(move || {
                 loop {
                     {
@@ -483,9 +483,9 @@ impl Instance {
 /// What the user had in front of them when a command was run.
 #[derive(Debug, Clone, Default)]
 pub struct CommandContext {
-    pub selection: Vec<spool_core::MessageId>,
-    pub mailbox: Option<spool_core::MailboxId>,
-    pub account: Option<spool_core::AccountId>,
+    pub selection: Vec<peakmail_core::MessageId>,
+    pub mailbox: Option<peakmail_core::MailboxId>,
+    pub account: Option<peakmail_core::AccountId>,
     pub search: String,
 }
 

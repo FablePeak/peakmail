@@ -1,4 +1,4 @@
-# Builds a signed, notarized Spool disk image on GitHub's macOS machines, and
+# Builds a signed, notarized PeakMail disk image on GitHub's macOS machines, and
 # with `publish` on, posts it as a release of this repository with the
 # CHANGELOG.md section for its version as the notes.
 #
@@ -44,7 +44,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      # gpui compiles its shaders at build time. On Xcode 16 the Metal
+      # From the earlier interface, which compiled its shaders at build time. On Xcode 16 the Metal
       # compiler is a separate component, and whether a runner image has
       # already downloaded it is not something to find out on a tag.
       - name: Ensure the Metal toolchain is present
@@ -95,27 +95,27 @@ jobs:
 
       - name: Build, sign, notarize
         env:
-          SPOOL_IDENTITY: ${{ secrets.SPOOL_IDENTITY }}
+          PEAKMAIL_IDENTITY: ${{ secrets.PEAKMAIL_IDENTITY }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          SPOOL_GOOGLE_CLIENT_ID: ${{ secrets.SPOOL_GOOGLE_CLIENT_ID }}
-          SPOOL_GOOGLE_CLIENT_SECRET: ${{ secrets.SPOOL_GOOGLE_CLIENT_SECRET }}
+          PEAKMAIL_GOOGLE_CLIENT_ID: ${{ secrets.PEAKMAIL_GOOGLE_CLIENT_ID }}
+          PEAKMAIL_GOOGLE_CLIENT_SECRET: ${{ secrets.PEAKMAIL_GOOGLE_CLIENT_SECRET }}
         run: scripts/package.sh
 
       - name: Name the artifact
         id: artifact
         run: |
           set -euo pipefail
-          dmg=$(ls target/Spool-*.dmg)
+          dmg=$(ls target/PeakMail-*.dmg)
           echo "path=$dmg" >> "$GITHUB_OUTPUT"
-          echo "version=$(basename "$dmg" .dmg | sed 's/^Spool-//')" >> "$GITHUB_OUTPUT"
+          echo "version=$(basename "$dmg" .dmg | sed 's/^PeakMail-//')" >> "$GITHUB_OUTPUT"
 
       # Kept for a fortnight whatever happens, so a failed publish or a bad
       # release is not also a lost build.
       - uses: actions/upload-artifact@v4
         with:
-          name: Spool-dmg
+          name: PeakMail-dmg
           path: ${{ steps.artifact.outputs.path }}
           retention-days: 14
 
@@ -147,12 +147,12 @@ jobs:
           set -euo pipefail
           version="${{ steps.artifact.outputs.version }}"
           # A second copy under a fixed name, for the
-          # releases/latest/download/Spool.dmg link (see scripts/release.sh).
-          cp "${{ steps.artifact.outputs.path }}" target/Spool.dmg
-          gh release create "v$version" "${{ steps.artifact.outputs.path }}" target/Spool.dmg \
+          # releases/latest/download/PeakMail.dmg link (see scripts/release.sh).
+          cp "${{ steps.artifact.outputs.path }}" target/PeakMail.dmg
+          gh release create "v$version" "${{ steps.artifact.outputs.path }}" target/PeakMail.dmg \
             --repo "${{ github.repository }}" \
             --target "${{ github.sha }}" \
-            --title "Spool $version" \
+            --title "PeakMail $version" \
             --notes-file "$RUNNER_TEMP/notes.md" \
             --latest
 

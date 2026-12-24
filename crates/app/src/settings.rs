@@ -71,7 +71,7 @@ pub struct Settings {
     /// Which AI the AI features ask: the writing tools, the Priority sort and
     /// quick replies. ChatGPT unless changed, since that was the only one
     /// there was.
-    pub ai_provider: spool_net::ai::Provider,
+    pub ai_provider: peakmail_net::ai::Provider,
     /// The Claude model, by its id. `None` is `claude::DEFAULT_MODEL`.
     pub claude_model: Option<String>,
     /// Whether new inbox mail is sorted by whether it needs you, which sends
@@ -97,7 +97,7 @@ pub struct Settings {
     /// exactly what it was before there was one.
     pub clients: bool,
     /// Whether "No Thanks" was the answer to the sidebar's offer to make
-    /// Spool the app that opens email links.
+    /// PeakMail the app that opens email links.
     ///
     /// Asked once. Somebody who keeps Mail for links has answered, and an
     /// offer that comes back every launch is a nag; Settings → Accounts keeps
@@ -146,7 +146,7 @@ impl Default for Settings {
             image_domains: Vec::new(),
             compose_text_size: Self::COMPOSE_TEXT,
             writing_model: None,
-            ai_provider: spool_net::ai::Provider::default(),
+            ai_provider: peakmail_net::ai::Provider::default(),
             claude_model: None,
             priority: false,
             quick_replies: true,
@@ -659,7 +659,7 @@ pub struct Bounds {
 
 impl Settings {
     pub fn path() -> PathBuf {
-        spool_core::paths::config_dir().join("settings.toml")
+        peakmail_core::paths::config_dir().join("settings.toml")
     }
 
     /// Loads preferences, falling back to defaults for anything unreadable.
@@ -697,7 +697,7 @@ impl Settings {
         }
 
         let text = format!(
-            "# Written by Spool. Edit it or delete it; both are fine.\n{}",
+            "# Written by PeakMail. Edit it or delete it; both are fine.\n{}",
             toml::to_string_pretty(self).context("serializing settings")?
         );
 
@@ -719,7 +719,7 @@ mod tests {
 
     fn temp_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir()
-            .join(format!("spool-settings-{}-{label}", std::process::id()));
+            .join(format!("peakmail-settings-{}-{label}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -1158,7 +1158,7 @@ mod tests {
 
         // The AI choices, which a file from before they existed has none of.
         let settings = Settings {
-            ai_provider: spool_net::ai::Provider::Claude,
+            ai_provider: peakmail_net::ai::Provider::Claude,
             claude_model: Some("claude-haiku-5-5".into()),
             priority: true,
             quick_replies: false,

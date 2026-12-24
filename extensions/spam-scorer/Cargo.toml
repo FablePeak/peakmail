@@ -10,7 +10,7 @@ license = "MIT"
 crate-type = ["cdylib"]
 
 [dependencies]
-spool-extension = { path = "../sdk" }
+peakmail-extension = { path = "../sdk" }
 
 # Jev speaks JSON, and the one thing worth not hand-rolling inside a sandbox is
 # a parser for somebody else's data.

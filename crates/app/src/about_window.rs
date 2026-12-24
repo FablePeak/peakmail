@@ -1,4 +1,4 @@
-//! About Spool, in a window of its own.
+//! About PeakMail, in a window of its own.
 //!
 //! The one every Mac app has: small, fixed in size, opened from the app menu,
 //! and brought forward rather than opened twice. The icon, the name, the
@@ -21,9 +21,9 @@ use crate::{
 };
 
 /// Where the releases, and what changed in each, are published.
-const RELEASES_URL: &str = "https://github.com/wes/spool/releases";
+const RELEASES_URL: &str = "https://github.com/FablePeak/peakmail/releases";
 /// Where problems are reported: the public repository's tracker.
-const ISSUES_URL: &str = "https://github.com/wes/spool/issues";
+const ISSUES_URL: &str = "https://github.com/FablePeak/peakmail/issues";
 
 pub struct AboutWindow {
     workspace: Entity<Workspace>,
@@ -103,7 +103,7 @@ impl Render for AboutWindow {
             .text_size(theme.text_size)
             .text_color(theme.text)
             .child(img(crate::icons::app_icon()).size(px(96.)).mb_2())
-            .child(div().text_size(px(tokens::TITLE)).font_weight(FontWeight::SEMIBOLD).child("Spool"))
+            .child(div().text_size(px(tokens::TITLE)).font_weight(FontWeight::SEMIBOLD).child("PeakMail"))
             .child(
                 div()
                     .text_size(theme.small_text_size)
@@ -175,7 +175,7 @@ impl Render for AboutWindow {
                     .child("Copyright (c) 2026 Wes Edling"),
             );
 
-        window.set_window_title(tr("About Spool"));
+        window.set_window_title(tr("About PeakMail"));
         content
     }
 }
@@ -194,7 +194,7 @@ pub fn open(workspace: Entity<Workspace>, cx: &mut App) {
     }
 
     let spec = WindowSpec {
-        title: tr("About Spool").to_string(),
+        title: tr("About PeakMail").to_string(),
         context: "About",
         size: (320., 440.),
         min_size: None,

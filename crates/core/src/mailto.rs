@@ -1,7 +1,7 @@
 //! `mailto:` links (RFC 6068), read as a message to start writing.
 //!
 //! What a browser, a PDF or another app hands over when somebody clicks an
-//! email address and Spool is the app that opens them. Everything in it was
+//! email address and PeakMail is the app that opens them. Everything in it was
 //! written by whoever made the page, so it is read the way a header from a
 //! stranger is read: nothing in it may start a second header line.
 

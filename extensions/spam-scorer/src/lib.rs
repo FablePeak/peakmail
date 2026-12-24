@@ -1,4 +1,4 @@
-//! Spam scoring and classification for Spool, decided by Jev.
+//! Spam scoring and classification for PeakMail, decided by Jev.
 //!
 //! The shape of this extension is set by one sentence in the contract:
 //! `decorate` must be a pure function of its argument, and it has the shortest
@@ -26,7 +26,7 @@ mod verdict;
 
 use std::sync::OnceLock;
 
-use spool_extension::{
+use peakmail_extension::{
     Badge, CommandContext, Decorations, Effect, Emphasis, Envelope, Extension, Filter, MailboxRole,
     MoveTo, Query, Scope, export_extension, host, ui,
 };
@@ -342,7 +342,7 @@ fn junk_mailbox(context: &CommandContext) -> Option<u64> {
             .map(|m| m.account),
     };
 
-    let junk: Vec<&spool_extension::Mailbox> = mailboxes
+    let junk: Vec<&peakmail_extension::Mailbox> = mailboxes
         .iter()
         .filter(|m| matches!(m.role, MailboxRole::Junk))
         .filter(|m| account.is_none_or(|a| m.account == a))

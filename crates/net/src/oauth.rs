@@ -49,10 +49,10 @@ const CONSENT_TIMEOUT: Duration = Duration::from_secs(300);
 /// sync that starts just under the wire does not fail mid-flight.
 const EXPIRY_MARGIN: Duration = Duration::from_secs(60);
 
-/// The OAuth client this build of Spool is, as registered in Google Cloud.
+/// The OAuth client this build of PeakMail is, as registered in Google Cloud.
 ///
 /// Empty in the source. Released builds get theirs from
-/// `SPOOL_GOOGLE_CLIENT_ID` and `SPOOL_GOOGLE_CLIENT_SECRET` at compile time
+/// `PEAKMAIL_GOOGLE_CLIENT_ID` and `PEAKMAIL_GOOGLE_CLIENT_SECRET` at compile time
 /// (`scripts/package.sh` refuses to build a release without them), so the
 /// official client is not something every fork inherits.
 ///
@@ -150,8 +150,8 @@ impl ClientCredentials {
     /// someone use their own Google project without rebuilding; the build-time
     /// ones let a release pipeline inject credentials without committing them.
     pub fn bundled() -> Result<Self> {
-        let client_id = resolve("SPOOL_GOOGLE_CLIENT_ID", BUILT_IN_CLIENT_ID);
-        let client_secret = resolve("SPOOL_GOOGLE_CLIENT_SECRET", BUILT_IN_CLIENT_SECRET);
+        let client_id = resolve("PEAKMAIL_GOOGLE_CLIENT_ID", BUILT_IN_CLIENT_ID);
+        let client_secret = resolve("PEAKMAIL_GOOGLE_CLIENT_SECRET", BUILT_IN_CLIENT_SECRET);
 
         match (client_id, client_secret) {
             (Some(client_id), Some(client_secret)) => Ok(Self { client_id, client_secret }),
@@ -161,7 +161,7 @@ impl ClientCredentials {
             _ => bail!(
                 "this build has no Google OAuth client — set BUILT_IN_CLIENT_ID and \
                  BUILT_IN_CLIENT_SECRET in crates/net/src/oauth.rs, or set \
-                 SPOOL_GOOGLE_CLIENT_ID and SPOOL_GOOGLE_CLIENT_SECRET"
+                 PEAKMAIL_GOOGLE_CLIENT_ID and PEAKMAIL_GOOGLE_CLIENT_SECRET"
             ),
         }
     }
@@ -185,8 +185,8 @@ fn resolve(variable: &str, built_in: &str) -> Option<String> {
 
     std::env::var(variable).ok().as_deref().and_then(non_empty)
         .or_else(|| match variable {
-            "SPOOL_GOOGLE_CLIENT_ID" => option_env!("SPOOL_GOOGLE_CLIENT_ID"),
-            "SPOOL_GOOGLE_CLIENT_SECRET" => option_env!("SPOOL_GOOGLE_CLIENT_SECRET"),
+            "PEAKMAIL_GOOGLE_CLIENT_ID" => option_env!("PEAKMAIL_GOOGLE_CLIENT_ID"),
+            "PEAKMAIL_GOOGLE_CLIENT_SECRET" => option_env!("PEAKMAIL_GOOGLE_CLIENT_SECRET"),
             _ => None,
         }
         .and_then(non_empty))
@@ -487,8 +487,8 @@ pub(crate) async fn wait_for_redirect(
             respond(
                 &mut stream,
                 match &outcome {
-                    Ok(_) => "Signed in. You can close this tab and go back to Spool.",
-                    Err(_) => "Sign-in failed. Go back to Spool for the details.",
+                    Ok(_) => "Signed in. You can close this tab and go back to PeakMail.",
+                    Err(_) => "Sign-in failed. Go back to PeakMail for the details.",
                 },
             )
             .await;
@@ -530,7 +530,7 @@ async fn read_request_target(stream: &mut smol::net::TcpStream) -> Result<Option
 /// on the browser receiving it.
 async fn respond(stream: &mut smol::net::TcpStream, message: &str) {
     let body = format!(
-        "<!doctype html><meta charset=utf-8><title>Spool</title>\
+        "<!doctype html><meta charset=utf-8><title>PeakMail</title>\
          <body style=\"font:16px system-ui;display:grid;place-items:center;height:90vh\">\
          <p>{message}</p>"
     );
@@ -656,7 +656,7 @@ mod tests {
         }
         let error = ClientCredentials::bundled().unwrap_err().to_string();
         assert!(error.contains("oauth.rs"), "{error}");
-        assert!(error.contains("SPOOL_GOOGLE_CLIENT_ID"), "{error}");
+        assert!(error.contains("PEAKMAIL_GOOGLE_CLIENT_ID"), "{error}");
         assert!(!ClientCredentials::is_available());
     }
 
@@ -665,8 +665,8 @@ mod tests {
         // An empty constant is the default state of the source file, and an
         // empty environment variable is what an unset shell variable expands
         // to in a launcher script. Neither is a client.
-        assert_eq!(resolve("SPOOL_TEST_UNSET_VARIABLE", "   "), None);
-        assert_eq!(resolve("SPOOL_TEST_UNSET_VARIABLE", " baked "), Some("baked".into()));
+        assert_eq!(resolve("PEAKMAIL_TEST_UNSET_VARIABLE", "   "), None);
+        assert_eq!(resolve("PEAKMAIL_TEST_UNSET_VARIABLE", " baked "), Some("baked".into()));
     }
 
     #[test]
@@ -702,7 +702,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_client_is_remembered_per_address_and_forgotten_with_it() {
-        let account = format!("spool-oauth-test-{}@example.invalid", std::process::id());
+        let account = format!("peakmail-oauth-test-{}@example.invalid", std::process::id());
         let client = ClientCredentials::own("1234-abc.apps.googleusercontent.com", "s").unwrap();
 
         assert_eq!(ClientCredentials::stored(&account).unwrap(), None, "starts on the built-in");

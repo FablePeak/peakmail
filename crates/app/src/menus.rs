@@ -22,7 +22,7 @@ crate::actions!(
         Minimize,
         Zoom,
         ToggleFullScreen,
-        /// Hides Spool. macOS binds this to ⌘H whether or not an app asks.
+        /// Hides PeakMail. macOS binds this to ⌘H whether or not an app asks.
         Hide,
         HideOthers,
         ShowAll,
@@ -147,10 +147,10 @@ fn menus(clients: bool) -> Vec<Menu> {
 
 fn app_menu() -> Menu {
     Menu {
-        name: "Spool".into(),
+        name: "PeakMail".into(),
         items: vec![
             // First, as in every Mac app.
-            MenuItem::action("About Spool", AboutSpool),
+            MenuItem::action("About PeakMail", AboutPeakMail),
             MenuItem::separator(),
             // Above Settings, which is where macOS apps put it: it is about
             // the app itself rather than about how it behaves.
@@ -160,11 +160,11 @@ fn app_menu() -> Menu {
             MenuItem::separator(),
             MenuItem::Services,
             MenuItem::separator(),
-            MenuItem::action("Hide Spool", Hide),
+            MenuItem::action("Hide PeakMail", Hide),
             MenuItem::action("Hide Others", HideOthers),
             MenuItem::action("Show All", ShowAll),
             MenuItem::separator(),
-            MenuItem::action("Quit Spool", Quit),
+            MenuItem::action("Quit PeakMail", Quit),
         ],
     }
 }
@@ -177,7 +177,7 @@ fn file_menu() -> Menu {
             MenuItem::action("Resume Draft", ResumeDraft),
             MenuItem::separator(),
             // Folder management sits in File rather than in a menu of its own:
-            // it is rare, and a top-level "Spool" menu next to the app menu
+            // it is rare, and a top-level "PeakMail" menu next to the app menu
             // of the same name would be one word meaning two things.
             MenuItem::action("New Folder\u{2026}", NewMailbox),
             MenuItem::action("Rename Folder\u{2026}", RenameMailbox),
@@ -362,15 +362,15 @@ mod tests {
     #[test]
     fn the_expected_top_level_menus_are_present() {
         let names: Vec<String> = menus(false).iter().map(|m| m.name.to_string()).collect();
-        assert_eq!(names, ["Spool", "File", "Edit", "View", "Message", "Window"]);
+        assert_eq!(names, ["PeakMail", "File", "Edit", "View", "Message", "Window"]);
     }
 
     #[test]
     fn the_items_macos_users_reach_for_exist() {
         let names = item_names(&menus(false));
         for expected in [
-            "Quit Spool",
-            "Hide Spool",
+            "Quit PeakMail",
+            "Hide PeakMail",
             "Close Window",
             "Minimize",
             "Zoom",

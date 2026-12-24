@@ -19,7 +19,7 @@ use crate::ui::prelude::*;
 use crate::ui::{
     AnyElement, Context, MouseButton, Position, SharedString, Window, div, px,
 };
-use spool_core::{AccountId, MailboxId, MailboxRole};
+use peakmail_core::{AccountId, MailboxId, MailboxRole};
 
 use crate::{
     folder_ui::FolderAction,

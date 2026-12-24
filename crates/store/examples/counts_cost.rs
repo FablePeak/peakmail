@@ -1,13 +1,13 @@
 //! How long counting every folder takes, which is what the sidebar needs
 //! after every archive, delete and flag.
 //!
-//!     cargo run --release -p spool-store --example counts_cost
+//!     cargo run --release -p peakmail-store --example counts_cost
 
 use anyhow::Result;
-use spool_store::Store;
+use peakmail_store::Store;
 
 fn main() -> Result<()> {
-    let store = Store::open(spool_core::paths::data_dir().join("mail.db"))?;
+    let store = Store::open(peakmail_core::paths::data_dir().join("mail.db"))?;
 
     for round in 1..=5 {
         let started = std::time::Instant::now();

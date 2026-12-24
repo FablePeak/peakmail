@@ -1,0 +1,19 @@
+<!-- PeakMail's icon: an open envelope whose flap is a snow-capped peak.
+     This file is the artwork. app-icon.png and peakmail.ico are rendered from
+     it; render them again after changing it (see RELEASING.md). -->
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="ground" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1F7FD1"/>
+      <stop offset="1" stop-color="#0A447A"/>
+    </linearGradient>
+    <linearGradient id="rock" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#A9D4FB"/>
+      <stop offset="1" stop-color="#5FA9EC"/>
+    </linearGradient>
+  </defs>
+  <rect x="48" y="48" width="928" height="928" rx="212" fill="url(#ground)"/>
+  <path d="M512 184 L800 520 L800 730 L224 730 L224 520 Z" fill="url(#rock)" stroke="url(#rock)" stroke-width="28" stroke-linejoin="round"/>
+  <path d="M512 184 L624 315 L566 372 L512 322 L458 372 L400 315 Z" fill="#FFFFFF" stroke="#FFFFFF" stroke-width="28" stroke-linejoin="round"/>
+  <path d="M212 500 L512 690 L812 500 L812 772 Q812 816 768 816 L256 816 Q212 816 212 772 Z" fill="#FFFFFF" stroke="#FFFFFF" stroke-width="24" stroke-linejoin="round"/>
+</svg>

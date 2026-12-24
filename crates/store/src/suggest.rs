@@ -9,7 +9,7 @@
 //! that will be wrong in ways that are hard to explain.
 
 use anyhow::Result;
-use spool_core::{Address, address};
+use peakmail_core::{Address, address};
 
 use crate::Store;
 
@@ -257,7 +257,7 @@ mod tests {
     #[test]
     fn suggestions_come_back_from_a_real_mailbox() {
         use crate::IncomingMessage;
-        use spool_core::MailboxRole;
+        use peakmail_core::MailboxRole;
 
         let store = Store::in_memory().unwrap();
         let account = store.add_account("Test", "me@example.com", 0).unwrap();

@@ -117,7 +117,7 @@ pub struct AccountConfig {
     pub auth: Auth,
 
     /// Shell command whose stdout is the password:
-    /// `security find-generic-password -s spool -a me@example.com -w`
+    /// `security find-generic-password -s peakmail -a me@example.com -w`
     #[serde(default)]
     pub password_command: Option<String>,
     /// Environment variable holding the password.
@@ -214,9 +214,9 @@ impl Default for AccountConfig {
 }
 
 impl Config {
-    /// `~/.config/spool/accounts.toml`, or the platform equivalent.
+    /// `~/.config/peakmail/accounts.toml`, or the platform equivalent.
     pub fn default_path() -> PathBuf {
-        spool_core::paths::config_dir().join("accounts.toml")
+        peakmail_core::paths::config_dir().join("accounts.toml")
     }
 
     /// Loads the config, treating a missing file as "no accounts yet" rather
@@ -248,7 +248,7 @@ impl Config {
         }
 
         let text = format!(
-            "# Spool accounts.\n\
+            "# PeakMail accounts.\n\
              #\n\
              # Editable by hand, but the settings pane rewrites this file when\n\
              # you change an account, and rewriting drops comments. Passwords\n\
@@ -293,7 +293,7 @@ impl Config {
 
     /// Written out when the user asks how to configure an account.
     pub fn example() -> &'static str {
-        r#"# ~/.config/spool/accounts.toml
+        r#"# ~/.config/peakmail/accounts.toml
 #
 # One [[accounts]] block per mailbox. Most people should use the settings pane
 # (cmd-,) instead of this file; it writes the same thing and puts the password
@@ -306,7 +306,7 @@ impl Config {
 #   4. password, which puts a secret in a plaintext file
 #
 # On macOS, to fill the keychain by hand:
-#   security add-generic-password -s spool -a me@example.com -w
+#   security add-generic-password -s peakmail -a me@example.com -w
 #
 # Most providers reject your normal login password over IMAP and want an
 # app-specific password instead. Gmail is the exception worth knowing: set
@@ -326,9 +326,9 @@ smtp_host = "smtp.example.com"
 smtp_port = 465
 smtp_security = "tls"
 
-password_command = "security find-generic-password -s spool -a me@example.com -w"
+password_command = "security find-generic-password -s peakmail -a me@example.com -w"
 # Or, for a quick test:
-# password_env = "SPOOL_PASSWORD"
+# password_env = "PEAKMAIL_PASSWORD"
 
 # Sync everything the server lists, or name folders explicitly:
 # folders = ["INBOX", "Sent", "Archive"]
@@ -589,7 +589,7 @@ pub const PROVIDERS: &[Provider] = &[
         smtp_port: 465,
         smtp_security: Security::Tls,
         auth: Auth::GoogleOauth,
-        note: "Signing in opens your browser. Spool never sees your Google password, and \
+        note: "Signing in opens your browser. PeakMail never sees your Google password, and \
                you can revoke its access at any time from your Google account.",
         password_note: "Gmail rejects your Google password. Turn on 2-Step Verification, then \
                         generate an app password at myaccount.google.com/apppasswords \u{2014} \
@@ -637,7 +637,7 @@ pub const PROVIDERS: &[Provider] = &[
     //     smtp_host: "smtp.office365.com",     smtp_port: 587, Starttls,
     //     Personal accounts need an app password, and many Microsoft 365
     //     tenants disable password IMAP entirely — those need OAuth, which
-    //     Spool only implements for Google so far.
+    //     PeakMail only implements for Google so far.
     // },
     // Provider {
     //     id: ProviderId::Fastmail,
@@ -796,7 +796,7 @@ mod tests {
 
     #[test]
     fn a_multi_line_signature_survives_a_round_trip_through_the_file() {
-        let dir = std::env::temp_dir().join(format!("spool-signature-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("peakmail-signature-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("accounts.toml");
 
@@ -854,7 +854,7 @@ mod tests {
 
     #[test]
     fn missing_file_is_not_an_error() {
-        let config = Config::load("/nonexistent/spool/accounts.toml").unwrap();
+        let config = Config::load("/nonexistent/peakmail/accounts.toml").unwrap();
         assert!(config.accounts.is_empty());
     }
 
@@ -985,7 +985,7 @@ mod tests {
 
         // SAFETY: the variable name is unique to this test, so no other test
         // in the binary observes or races on it.
-        const VAR: &str = "SPOOL_TEST_PASSWORD_PRECEDENCE";
+        const VAR: &str = "PEAKMAIL_TEST_PASSWORD_PRECEDENCE";
         unsafe { std::env::set_var(VAR, "from-env") };
         let from_env = AccountConfig { password_env: Some(VAR.into()), ..literal.clone() };
         assert_eq!(from_env.resolve_password().unwrap(), "from-env", "env beats literal");
@@ -1235,7 +1235,7 @@ mod tests {
 
     #[test]
     fn accounts_round_trip_through_disk() {
-        let dir = std::env::temp_dir().join(format!("spool-config-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("peakmail-config-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("accounts.toml");
 

@@ -23,7 +23,7 @@
 //! is the widget that already handles text. What is added around it is a list
 //! of addresses, a selection, and the two keys that cross between them.
 
-use spool_core::{Address, address};
+use peakmail_core::{Address, address};
 
 use crate::ui::prelude::*;
 use crate::ui::{

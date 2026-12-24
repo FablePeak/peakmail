@@ -9,10 +9,10 @@
 # An extension is a WebAssembly component plus its manifest, in a directory
 # named after its id:
 #
-#   target/extensions/inbox-stats/spool.toml
+#   target/extensions/inbox-stats/peakmail.toml
 #   target/extensions/inbox-stats/extension.wasm
 #
-# Copy one of those directories into ~/.local/share/spool/extensions to install
+# Copy one of those directories into ~/.local/share/peakmail/extensions to install
 # it. That is the whole install process — there is no registry yet, and a
 # directory is a thing you can inspect before you trust it.
 set -euo pipefail
@@ -56,10 +56,10 @@ fi
 # has the target.
 build_one() {
     local dir="$1"
-    local manifest="$dir/spool.toml"
+    local manifest="$dir/peakmail.toml"
 
     if [ ! -f "$manifest" ]; then
-        echo "skipping $(basename "$dir"): no spool.toml" >&2
+        echo "skipping $(basename "$dir"): no peakmail.toml" >&2
         return 0
     fi
 
@@ -68,7 +68,7 @@ build_one() {
     local id
     id="$(sed -n 's/^[[:space:]]*id[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$manifest" | head -1)"
     if [ -z "$id" ]; then
-        echo "skipping $(basename "$dir"): its spool.toml declares no id" >&2
+        echo "skipping $(basename "$dir"): its peakmail.toml declares no id" >&2
         return 1
     fi
 
@@ -89,7 +89,7 @@ build_one() {
 
     mkdir -p "$OUT/$id"
     cp "$wasm" "$OUT/$id/extension.wasm"
-    cp "$manifest" "$OUT/$id/spool.toml"
+    cp "$manifest" "$OUT/$id/peakmail.toml"
 
     echo "  -> $OUT/$id ($(wc -c < "$OUT/$id/extension.wasm" | tr -d ' ') bytes)"
 }

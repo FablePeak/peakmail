@@ -1,14 +1,14 @@
-spool — an email client drawn with Longbridge's Native Shell
+peakmail — an email client drawn with Longbridge's Native Shell
 
 USAGE
-    spool [options] [mailto:...]
+    peakmail [options] [mailto:...]
 
     A mailto: link opens a new message to it.
 
 OPTIONS
-    --db <path>       open a specific store (default: ~/.local/share/spool/mail.db)
+    --db <path>       open a specific store (default: ~/.local/share/peakmail/mail.db)
     --demo <count>    generate a synthetic mailbox of <count> messages and open it
-    --write-config    create an example ~/.config/spool/accounts.toml
+    --write-config    create an example ~/.config/peakmail/accounts.toml
                       (or just press cmd-, and use Settings > Accounts)
     --clients         open Clients beside the mailbox
     --board           open Clients on the board
@@ -25,7 +25,7 @@ KEYS
     cmd-alt-shift-n   sync everything (every folder, and the folder list)
     cmd-,             settings (accounts, theme)
     cmd-alt-b         show / hide the status bar (sync progress lives there)
-    cmd-alt-p         web view / plain-text body
+    cmd-alt-p         formatted / plain-text body
     cmd-alt-d         slim / detail message list
     backspace         move to trash                escape   back out one layer
     cmd-a             select all                   shift-up/down extend selection
@@ -52,7 +52,7 @@ COMPOSING
     attachments with it.
 
 CRASHES
-    A panic is appended to ~/.local/share/spool/panic.log with a backtrace,
+    A panic is appended to ~/.local/share/peakmail/panic.log with a backtrace,
     because most of this app runs inside Cocoa callbacks where a panic aborts
     the process and the message is otherwise lost. Send that file along with
     any crash report.

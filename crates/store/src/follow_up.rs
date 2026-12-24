@@ -10,7 +10,7 @@
 
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
-use spool_core::{AccountId, MessageId};
+use peakmail_core::{AccountId, MessageId};
 
 use crate::Store;
 
@@ -171,7 +171,7 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
-    use spool_core::{Address, MailboxRole};
+    use peakmail_core::{Address, MailboxRole};
 
     use super::*;
     use crate::IncomingMessage;
@@ -182,7 +182,7 @@ mod tests {
     struct Fixture {
         store: Store,
         account: AccountId,
-        inbox: spool_core::MailboxId,
+        inbox: peakmail_core::MailboxId,
     }
 
     /// A store holding one sent message, `<sent-1@example.com>`, watched.
@@ -297,7 +297,7 @@ mod tests {
 
     #[test]
     fn a_reply_without_threading_headers_is_known_by_its_subject() {
-        // Spool's threading files a headerless "Re: Pricing" with "Pricing",
+        // PeakMail's threading files a headerless "Re: Pricing" with "Pricing",
         // and so does this.
         let f = fixture();
         arrives(&f, "<r3@example.com>", "Re: Pricing", SENT_AT + DAY, "", vec![]);

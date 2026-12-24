@@ -4,7 +4,6 @@ use std::cell::Cell;
 use std::ops::Range;
 
 use nsh_core::color::Hsla;
-use nsh_core::element::Signal;
 
 use super::window::{self, WindowId};
 use super::{App, FocusHandle, app};
@@ -51,9 +50,22 @@ pub fn field_colors() -> FieldColors {
     })
 }
 
-/// A signal that lives as long as the app.
-pub fn signal_for_app<T: PartialEq + 'static>(value: T) -> Signal<T> {
-    app::app_signal(value)
+/// Puts `text` in the field `focus` names in place of all it holds. Nothing
+/// happens before the field is on screen: it starts with what it is given
+/// then.
+///
+/// The field keeps its own text, and only this changes it. Binding the text to
+/// what was last typed would hand each letter back to the field, and NSH takes
+/// a value for as new as the moment it arrives: with keys coming in faster than
+/// the app draws, the one before last would undo the last. An input method such
+/// as UniKey sends several at once.
+pub fn replace_text(focus: &FocusHandle, text: &str) {
+    let element = focus.element();
+    if element.node().is_some() {
+        element.commit_composition();
+        element.set_selection(0, i32::MAX as u32);
+        element.insert_text(text);
+    }
 }
 
 /// Lends the app to `f`, now or on the next turn.

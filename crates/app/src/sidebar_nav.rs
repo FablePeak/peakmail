@@ -13,8 +13,8 @@
 //! are not there to be walked into.
 
 use crate::ui::{Context, Window};
-use spool_core::AccountId;
-use spool_store::Scope;
+use peakmail_core::AccountId;
+use peakmail_store::Scope;
 
 use crate::{
     actions::{FocusMessageList, FocusSidebar, SidebarCollapse, SidebarExpand, SidebarNext, SidebarPrev},

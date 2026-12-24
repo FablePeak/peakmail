@@ -297,7 +297,7 @@ impl SmtpSession {
                 self.auth_login(account.smtp_login(), password).await?
             }
             Credentials::Password(_) => bail!(
-                "the server offers no password mechanism Spool can use{}",
+                "the server offers no password mechanism PeakMail can use{}",
                 describe_offered(&mechanisms)
             ),
         };

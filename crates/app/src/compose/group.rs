@@ -12,7 +12,7 @@
 
 use crate::ui::prelude::*;
 use crate::ui::{AnyElement, App, Context, FontWeight, SharedString, Window, div, px};
-use spool_core::{
+use peakmail_core::{
     draft::{Draft, Format},
     markup,
 };
@@ -65,7 +65,7 @@ impl Composer {
         let count = group.recipients.iter().filter(|r| r.included).count();
         let area = self.body.read(cx);
         let body = area.text();
-        let written = &body[spool_core::assist::written_part(body)];
+        let written = &body[peakmail_core::assist::written_part(body)];
         match () {
             _ if count == 0 => Some(tr("nobody is ticked").into()),
             _ if count > MOST => Some(trf(
@@ -75,7 +75,7 @@ impl Composer {
             // Asked now rather than once it has begun, when the only thing
             // left to say is that none of it went.
             _ if !clients_mail::can_send_as(&self.from.addr) => {
-                Some(trf("{address} cannot send from this copy of Spool", &[("address", &self.from.addr)]))
+                Some(trf("{address} cannot send from this copy of PeakMail", &[("address", &self.from.addr)]))
             }
             _ if self.subject.read(cx).text().trim().is_empty() => Some(tr("it needs a subject").into()),
             _ if written.trim().is_empty() => Some(tr("it needs something to say").into()),
@@ -138,7 +138,7 @@ impl Composer {
             return false;
         }
         group.closing = true;
-        self.error = Some(tr("This message is not saved anywhere \u{2014} press Escape again to throw it away").into());
+        self.error = Some(tr("This message is not saved anywhere \u{2014} close it again to throw it away").into());
         cx.notify();
         true
     }

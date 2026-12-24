@@ -1,12 +1,12 @@
 //! What is installed, and what is switched on.
 //!
-//! One directory per extension, under `~/.local/share/spool/extensions`:
+//! One directory per extension, under `~/.local/share/peakmail/extensions`:
 //!
 //! ```text
 //! extensions/
 //!   state.toml              which ones are switched off
 //!   unsubscribe/
-//!     spool.toml
+//!     peakmail.toml
 //!     config.toml           what you told it, if it asked for anything
 //!     extension.wasm
 //! ```
@@ -310,7 +310,7 @@ mod tests {
     /// the pid alone would have them writing over each other.
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir()
-            .join(format!("spool-ext-{}-{name}", std::process::id()));
+            .join(format!("peakmail-ext-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -342,7 +342,7 @@ mod tests {
 
     #[test]
     fn a_machine_with_no_extensions_directory_has_no_extensions() {
-        let registry = Registry::load(std::env::temp_dir().join("spool-ext-does-not-exist"));
+        let registry = Registry::load(std::env::temp_dir().join("peakmail-ext-does-not-exist"));
         assert!(registry.all().is_empty());
         assert!(registry.problems().is_empty(), "a missing directory is not a problem to report");
     }

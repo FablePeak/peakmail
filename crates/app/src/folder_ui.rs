@@ -13,9 +13,9 @@ use crate::ui::prelude::*;
 use crate::ui::{
     AnyElement, Context, Entity, FontWeight, SharedString, Subscription, Window, div, px,
 };
-use spool_core::{AccountId, MailboxId, MailboxRole};
-use spool_net::{Config, FolderOp};
-use spool_store::Scope;
+use peakmail_core::{AccountId, MailboxId, MailboxRole};
+use peakmail_net::{Config, FolderOp};
+use peakmail_store::Scope;
 
 use crate::{
     activity::ActivityKind,
@@ -488,7 +488,7 @@ async fn run(email: &str, op: &FolderOp) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("no server configured for {email}"))?;
 
     let credentials = account.credentials().await?;
-    spool_net::folder_op(&account, &credentials, op).await
+    peakmail_net::folder_op(&account, &credentials, op).await
 }
 
 /// Checks a typed folder path, and says what is wrong with it if anything is.

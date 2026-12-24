@@ -83,17 +83,17 @@ is and genuinely split on whether that is a level 2 or a level 3.
 
 ```
 scripts/build-extension.sh spam-scorer
-cp -r target/extensions/spam-scorer ~/.local/share/spool/extensions/
+cp -r target/extensions/spam-scorer ~/.local/share/peakmail/extensions/
 cp extensions/spam-scorer/config.example.toml \
-   ~/.local/share/spool/extensions/spam-scorer/config.toml
-$EDITOR ~/.local/share/spool/extensions/spam-scorer/config.toml
+   ~/.local/share/peakmail/extensions/spam-scorer/config.toml
+$EDITOR ~/.local/share/peakmail/extensions/spam-scorer/config.toml
 ```
 
 The key goes in `config.toml`, beside the manifest, because there is nowhere
 else it could go: WASI is linked empty, so the sandbox has no environment and no
 filesystem, and the UI vocabulary an extension describes itself in has a button
 and a line of text and nothing that accepts typing. The host reads the file,
-checks it against the `[[config]]` table in `spool.toml`, and seeds the values
+checks it against the `[[config]]` table in `peakmail.toml`, and seeds the values
 into the extension's own key/value store before `init` runs — under keys it may
 read and may not write.
 
@@ -159,5 +159,5 @@ and the refusal to start without a key are all checked without a key and without
 a network.
 
 ```
-cargo test -p spool-ext --test spam_scorer
+cargo test -p peakmail-ext --test spam_scorer
 ```

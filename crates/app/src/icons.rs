@@ -5,7 +5,7 @@
 //! run, and a mail client that has to find its installation directory before
 //! it can draw a paperclip has acquired a way to fail that it did not need.
 //!
-//! The same reasoning as the app icon in `scripts/make_icon.py` — the artwork
+//! The same reasoning as the app icon in `icons/app-icon.svg` — the artwork
 //! is a source file, and what ships is derived from it. Each drawing is in one
 //! colour, which is the text colour of wherever it is put.
 
@@ -35,8 +35,8 @@ pub const FOLDER: &str = "folder";
 pub const FOLDER_ALL: &str = "folder-all";
 
 /// The mark for a folder, by what it is for.
-pub fn folder(role: spool_core::MailboxRole) -> &'static str {
-    use spool_core::MailboxRole;
+pub fn folder(role: peakmail_core::MailboxRole) -> &'static str {
+    use peakmail_core::MailboxRole;
     match role {
         MailboxRole::Inbox => FOLDER_INBOX,
         MailboxRole::Sent => FOLDER_SENT,
@@ -73,50 +73,36 @@ pub const SEND: &str = "send";
 pub const SPARKLE: &str = "sparkle";
 pub const PUZZLE: &str = "puzzle";
 
-/// The app's own icon, for the About window and the window frame: a PNG drawn by
-/// `scripts/make_icon.py`, the same script the bundle's icon comes from, so
-/// the two cannot drift apart. Regenerate it with:
-///
-///     python3 scripts/make_icon.py /tmp/icon.png
-///     sips -z 256 256 /tmp/icon.png --out crates/app/icons/spool.png
-const APP_ICON_PNG: &[u8] = include_bytes!("../icons/spool.png");
+/// The app's own icon, for the About window and the window frame. The artwork is
+/// `icons/app-icon.svg`; the PNG and the `.ico` are rendered from it.
+const APP_ICON_PNG: &[u8] = include_bytes!("../icons/peakmail.png");
 
 /// The app icon, as an image element is given it.
 pub fn app_icon() -> ImageSrc {
     ImageSrc::from(crate::ui::data_uri("image/png", APP_ICON_PNG))
 }
 
-/// The app icon as a `.ico` file, which is what a window on Windows is given:
-/// a directory of one entry around the PNG.
-fn ico(png: &[u8]) -> Vec<u8> {
-    let mut ico = Vec::with_capacity(png.len() + 22);
-    // Reserved, type (icon), count; then width, height (0 is 256), colours,
-    // reserved, planes, bits per pixel, length and offset.
-    for word in [0u16, 1, 1] {
-        ico.extend(word.to_le_bytes());
-    }
-    ico.extend([0u8, 0, 0, 0]);
-    for word in [1u16, 32] {
-        ico.extend(word.to_le_bytes());
-    }
-    ico.extend((png.len() as u32).to_le_bytes());
-    ico.extend(22u32.to_le_bytes());
-    ico.extend_from_slice(png);
-    ico
-}
+/// The same icon as a `.ico` with every size Windows asks for, which is what a
+/// window there is given. The executable carries it too; see `build.rs`.
+#[cfg(windows)]
+const APP_ICO: &[u8] = include_bytes!("../icons/peakmail.ico");
 
-/// Where the window's icon is, writing it there first if it is not. `None`
-/// means the system's plain one, which is no reason not to start.
+/// Where the window's icon is, writing it there first if it is missing or from
+/// a version with a different one. `None` means the system's plain one, which
+/// is no reason not to start.
+#[cfg(windows)]
 pub fn app_icon_path() -> Option<PathBuf> {
-    if !cfg!(windows) {
-        return None;
-    }
-    let path = spool_core::paths::data_dir().join("spool.ico");
-    if !path.exists() {
+    let path = peakmail_core::paths::data_dir().join("peakmail.ico");
+    if std::fs::read(&path).ok().as_deref() != Some(APP_ICO) {
         std::fs::create_dir_all(path.parent()?).ok()?;
-        std::fs::write(&path, ico(APP_ICON_PNG)).ok()?;
+        std::fs::write(&path, APP_ICO).ok()?;
     }
     Some(path)
+}
+
+#[cfg(not(windows))]
+pub fn app_icon_path() -> Option<PathBuf> {
+    None
 }
 
 /// Every icon, by the name [`crate::ui::svg`] asks for.
@@ -186,12 +172,21 @@ mod tests {
         assert!(APP_ICON_PNG.starts_with(b"\x89PNG"), "not a PNG");
     }
 
+    #[cfg(windows)]
     #[test]
-    fn the_window_icon_is_the_png_in_an_icon_file() {
-        let ico = ico(APP_ICON_PNG);
-        assert_eq!(&ico[..6], [0, 0, 1, 0, 1, 0]);
-        assert_eq!(&ico[18..22], 22u32.to_le_bytes());
-        assert_eq!(&ico[22..], APP_ICON_PNG);
+    fn the_window_icon_has_every_size_windows_asks_for() {
+        assert_eq!(&APP_ICO[..4], [0, 0, 1, 0]);
+        let count = u16::from_le_bytes([APP_ICO[4], APP_ICO[5]]) as usize;
+        let mut widths = Vec::new();
+        for entry in APP_ICO[6..].chunks(16).take(count) {
+            let number = |at: usize| u32::from_le_bytes(entry[at..at + 4].try_into().unwrap()) as usize;
+            let (length, offset) = (number(8), number(12));
+            assert!(APP_ICO[offset..offset + length].starts_with(b"\x89PNG"));
+            widths.push(if entry[0] == 0 { 256 } else { entry[0] as usize });
+        }
+        for wanted in [16, 24, 32, 48, 256] {
+            assert!(widths.contains(&wanted), "no {wanted}px icon");
+        }
     }
 
     #[test]

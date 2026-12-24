@@ -18,10 +18,10 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
-spool-core = { path = "crates/core" }
-spool-store = { path = "crates/store" }
-spool-net = { path = "crates/net" }
-spool-ext = { path = "crates/ext" }
+peakmail-core = { path = "crates/core" }
+peakmail-store = { path = "crates/store" }
+peakmail-net = { path = "crates/net" }
+peakmail-ext = { path = "crates/ext" }
 
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }

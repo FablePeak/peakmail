@@ -6,10 +6,10 @@
 //! can be declared or misdeclared. This module is only the translation layer
 //! between its types and ours.
 
-use spool_core::{
+use peakmail_core::{
     AccountId, Address, Attachment, Flags, InlineImage, MailboxId, unsubscribe::ListUnsubscribe,
 };
-use spool_store::IncomingMessage;
+use peakmail_store::IncomingMessage;
 use mail_parser::{Addr, Message, MessageParser, MimeHeaders};
 
 /// Parses one message. Returns `None` only if the bytes are not a message at
@@ -46,7 +46,7 @@ pub fn parse_message(
                 .unwrap_or_else(|| "attachment".into()),
             mime: mime_of(part),
             size: part.len() as u32,
-            content_id: part.content_id().map(spool_core::normalize_content_id),
+            content_id: part.content_id().map(peakmail_core::normalize_content_id),
             // A part with a Content-ID is made to be pointed at, whether or
             // not the sender said so — plenty of clients omit the disposition
             // header entirely. Whether anything does point at it is for the
@@ -129,7 +129,7 @@ fn collect_inline_images(parsed: &Message<'_>, html: &str) -> Vec<InlineImage> {
 
     let mut images = Vec::new();
     for part in parsed.attachments() {
-        let Some(content_id) = part.content_id().map(spool_core::normalize_content_id) else {
+        let Some(content_id) = part.content_id().map(peakmail_core::normalize_content_id) else {
             continue;
         };
 
@@ -167,7 +167,7 @@ fn references_cid(html: &str, content_id: &str) -> bool {
         let end = rest
             .find(['"', '\'', '>', ' ', ')'])
             .unwrap_or(rest.len());
-        if spool_core::normalize_content_id(&rest[..end]) == content_id {
+        if peakmail_core::normalize_content_id(&rest[..end]) == content_id {
             return true;
         }
         from = start;
@@ -270,12 +270,12 @@ mod tests {
         )
     }
 
-    fn parse_raw(raw: &str) -> spool_store::IncomingMessage {
+    fn parse_raw(raw: &str) -> peakmail_store::IncomingMessage {
         parse_message(raw.as_bytes(), AccountId(1), MailboxId(1), Some(1), Flags::default())
             .expect("the message should parse")
     }
 
-    fn parse_related(html: &str, cid: &str, disposition: &str) -> spool_store::IncomingMessage {
+    fn parse_related(html: &str, cid: &str, disposition: &str) -> peakmail_store::IncomingMessage {
         parse_raw(&related(html, cid, disposition))
     }
 
@@ -310,8 +310,8 @@ mod tests {
     }
 
     /// What the reader is given for a parsed message, as far as the files go.
-    fn body_of(msg: &spool_store::IncomingMessage) -> spool_core::Body {
-        spool_core::Body {
+    fn body_of(msg: &peakmail_store::IncomingMessage) -> peakmail_core::Body {
+        peakmail_core::Body {
             html: msg.html.clone(),
             attachments: msg.attachments.clone(),
             inline_images: msg.inline_images.clone(),

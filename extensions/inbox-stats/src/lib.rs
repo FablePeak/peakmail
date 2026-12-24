@@ -10,7 +10,7 @@
 //! ever drifts into wanting it. That check is worth having on purpose: an
 //! extension's manifest is the only thing a user reads before trusting it.
 
-use spool_extension::{
+use peakmail_extension::{
     CommandContext, Decorations, Effect, Emphasis, Envelope, Extension, Filter, Notification,
     Query, Scope, Tree, export_extension, host, ui,
 };

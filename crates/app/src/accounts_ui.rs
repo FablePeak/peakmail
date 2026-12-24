@@ -16,11 +16,11 @@ use crate::ui::{
     AnyElement, Context, Div, ElementId, Entity, FontWeight, Pixels, SharedString,
     Stateful, Window, div, px, transparent_black,
 };
-use spool_net::{
+use peakmail_net::{
     AccountConfig, Auth, Config, Probe, Provider, ProviderId, Security, Slot, oauth, probe,
     secrets,
 };
-use spool_store::Scope;
+use peakmail_store::Scope;
 
 use crate::{
     i18n::{tr, trf, trn},
@@ -333,7 +333,7 @@ pub struct AccountsState {
     /// thing being confirmed is the button you are already looking at.
     pub confirming_removal: Option<usize>,
     /// The orphan whose Remove button has been pressed once.
-    pub confirming_orphan: Option<spool_core::AccountId>,
+    pub confirming_orphan: Option<peakmail_core::AccountId>,
     loaded: bool,
 }
 
@@ -751,7 +751,7 @@ impl Workspace {
                             // next launch: on a first run, an empty window
                             // after pressing Save reads as a failure.
                             this.asked_for_sync = true;
-                            this.start_sync(spool_net::SyncMode::Everything, cx);
+                            this.start_sync(peakmail_net::SyncMode::Everything, cx);
                         }
                     }
                     Err(e) => {
@@ -874,7 +874,7 @@ impl Workspace {
     /// store is what the sidebar draws from, so an account that is only in the
     /// store is an account you can see, search and click on, with no way to
     /// get rid of it. Listing them here is that way.
-    fn orphaned_accounts(&self) -> Vec<(spool_core::AccountId, String, u32)> {
+    fn orphaned_accounts(&self) -> Vec<(peakmail_core::AccountId, String, u32)> {
         let Some(state) = self.settings_ui.as_ref() else { return Vec::new() };
 
         self.accounts
@@ -900,7 +900,7 @@ impl Workspace {
     /// reason: this is somebody's archive.
     pub fn remove_orphaned_account(
         &mut self,
-        account: spool_core::AccountId,
+        account: peakmail_core::AccountId,
         cx: &mut Context<Self>,
     ) {
         if self.accounts_mut().is_some_and(|state| state.confirming_orphan != Some(account)) {
@@ -952,7 +952,7 @@ impl Workspace {
     }
 
     /// Whether the view is currently inside this account.
-    fn scope_belongs_to(&self, account: spool_core::AccountId) -> bool {
+    fn scope_belongs_to(&self, account: peakmail_core::AccountId) -> bool {
         match self.scope {
             Scope::Account(id) => id == account,
             Scope::Mailbox(id) => {
@@ -1248,7 +1248,7 @@ impl Workspace {
                     trf(
                         "Mail is synced from every account listed here. Passwords and sign-ins \
                          are kept in {store}, not in the config file.",
-                        &[("store", &tr(spool_net::secrets::kept_in()))],
+                        &[("store", &tr(peakmail_net::secrets::kept_in()))],
                     ),
                 )
                 .child(
@@ -1280,7 +1280,7 @@ impl Workspace {
             })
             .child(div().flex().flex_col().gap_2().children(rows))
             .children(self.render_orphaned_accounts(theme, cx))
-            // Not on Windows, where Spool has no way to claim them.
+            // Not on Windows, where PeakMail has no way to claim them.
             .children((!cfg!(windows)).then(|| self.render_default_mail_setting(theme, cx)))
             .child(
                 div()
@@ -1307,16 +1307,16 @@ impl Workspace {
         let status: SharedString = match (&self.default_mail, claiming) {
             (_, true) if mac => tr("Waiting for macOS\u{2026}").into(),
             (_, true) => tr("Waiting for the system\u{2026}").into(),
-            (Handler::Spool, _) => tr("Spool opens them.").into(),
+            (Handler::PeakMail, _) => tr("PeakMail opens them.").into(),
             (Handler::Other(Some(name)), _) => trf("{name} opens them now.", &[("name", &name)]).into(),
             (Handler::Other(None), _) => tr("Another app opens them now.").into(),
             (Handler::Unbundled, _) if mac => {
-                tr("Only Spool.app can open them \u{2014} not a build run from cargo.").into()
+                tr("Only PeakMail.app can open them \u{2014} not a build run from cargo.").into()
             }
             (Handler::Unbundled, _) => {
-                tr("Only an installed Spool can open them \u{2014} see scripts/install-linux.sh.").into()
+                tr("Only an installed PeakMail can open them \u{2014} see scripts/install-linux.sh.").into()
             }
-            (Handler::System, _) => tr("Choose Spool for email under Default Apps in your system settings.").into(),
+            (Handler::System, _) => tr("Choose PeakMail for email under Default Apps in your system settings.").into(),
             (Handler::Unknown, _) => "".into(),
         };
 
@@ -1336,7 +1336,7 @@ impl Workspace {
                     this.child(
                         button("default-mail", theme, ButtonKind::Secondary)
                             .on_click(cx.listener(|this, _, _, cx| this.make_default_mail_app(cx)))
-                            .child(tr("Make Spool the default")),
+                            .child(tr("Make PeakMail the default")),
                     )
                 }),
             )
@@ -1578,7 +1578,7 @@ impl Workspace {
             .child(
                 group(theme, tr("Provider")).child(
                     div().flex().flex_wrap().gap_1p5().children(
-                        spool_net::config::PROVIDERS.iter().map(|option| {
+                        peakmail_net::config::PROVIDERS.iter().map(|option| {
                             let id = option.id;
                             chip(("provider", id as usize), theme, id == editor.provider)
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1820,7 +1820,7 @@ impl Workspace {
                     false => trf(
                         "Stored in {place}, never in the config file. Most providers want an \
                          app-specific password rather than your login password.",
-                        &[("place", &spool_net::secrets::kept_in())],
+                        &[("place", &tr(peakmail_net::secrets::kept_in()))],
                     ),
                 },
             ))
@@ -1867,9 +1867,9 @@ impl Workspace {
         let fields_hint = match (available, stored_own) {
             (false, _) => tr("This build has no Google client of its own, so signing in needs one \
                            from your own Google Cloud project: a Desktop app client, with the \
-                           Gmail API turned on. Spool\u{2019}s README walks through making one."),
+                           Gmail API turned on. PeakMail\u{2019}s README walks through making one."),
             (true, false) => tr("A Desktop app client from your own Google Cloud project, with the \
-                              Gmail API turned on. Spool\u{2019}s README walks through making \
+                              Gmail API turned on. PeakMail\u{2019}s README walks through making \
                               one."),
             (true, true) => tr("Leave the secret blank to keep the one already stored. Changing \
                              the client means signing in again."),
@@ -1877,7 +1877,7 @@ impl Workspace {
 
         group(theme, tr("Google account"))
             // No hint when it works: the heading above already says the
-            // browser opens and that Spool never sees the password, and
+            // browser opens and that PeakMail never sees the password, and
             // saying it twice on one short form is the redundancy this pane
             // is trying to shed.
             .when(own, |this| {
@@ -1921,7 +1921,7 @@ impl Workspace {
                                     this.use_own_google_client(!own, cx)
                                 }))
                                 .child(match own {
-                                    true => tr("Use Spool\u{2019}s client instead"),
+                                    true => tr("Use PeakMail\u{2019}s client instead"),
                                     false => tr("Use your own Google Cloud client"),
                                 }),
                         )
@@ -1955,9 +1955,9 @@ impl Workspace {
                 .border_color(if probe.passed() { theme.border } else { theme.red })
                 .children(probe.steps.iter().map(|step| {
                     let (glyph, color) = match step.outcome {
-                        spool_net::Outcome::Passed => ("\u{2713}", theme.green),
-                        spool_net::Outcome::Failed => ("\u{2717}", theme.red),
-                        spool_net::Outcome::Skipped => ("\u{2013}", theme.text_faint),
+                        peakmail_net::Outcome::Passed => ("\u{2713}", theme.green),
+                        peakmail_net::Outcome::Failed => ("\u{2717}", theme.red),
+                        peakmail_net::Outcome::Skipped => ("\u{2013}", theme.text_faint),
                     };
 
                     div()

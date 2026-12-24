@@ -1,6 +1,6 @@
 //! What the host does on an extension's behalf.
 //!
-//! A trait rather than a direct call into [`spool_store::Store`], for two
+//! A trait rather than a direct call into [`peakmail_store::Store`], for two
 //! reasons that turned out to be the same reason. The obvious one is testing:
 //! the whole extension system can be exercised against a few messages held in a
 //! `Vec`, with no database and no window. The less obvious one is that some of
@@ -12,8 +12,8 @@
 //! blocked waiting on it, so an implementation that takes a second is a second
 //! of an extension's deadline. None of them may touch the UI.
 
-use spool_core::{Account, Body, Envelope, Mailbox, MessageId};
-use spool_store::{Query, Scope};
+use peakmail_core::{Account, Body, Envelope, Mailbox, MessageId};
+use peakmail_store::{Query, Scope};
 
 /// A request for messages, in the store's own vocabulary.
 #[derive(Debug, Clone)]

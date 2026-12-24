@@ -1,11 +1,11 @@
 [package]
-name = "spool-store"
+name = "peakmail-store"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-spool-core.workspace = true
+peakmail-core.workspace = true
 anyhow.workspace = true
 log.workspace = true
 rusqlite = { version = "0.40", features = ["bundled"] }

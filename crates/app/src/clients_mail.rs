@@ -36,12 +36,12 @@ use std::{
 
 use crate::ui::prelude::*;
 use crate::ui::{AnyElement, App, Context, Div, FontWeight, SharedString, div, px, relative};
-use spool_core::{
+use peakmail_core::{
     Address, address,
     draft::{Draft, Format},
     markup,
 };
-use spool_store::Store;
+use peakmail_store::Store;
 
 use crate::{
     clients::{ClientBook, Entry},
@@ -222,7 +222,7 @@ pub struct Mailing {
     pub body: String,
     /// The message as HTML, when it went as HTML.
     pub html: Option<String>,
-    pub attachments: Vec<spool_core::draft::Attached>,
+    pub attachments: Vec<peakmail_core::draft::Attached>,
     pub from: String,
     pub group: String,
     /// Everybody it was sent to, in order.
@@ -298,7 +298,7 @@ pub(crate) struct Job {
     pub body: String,
     /// Sent as HTML, with `body` as its text version, when set.
     pub html: Option<String>,
-    pub attachments: Vec<spool_core::draft::Attached>,
+    pub attachments: Vec<peakmail_core::draft::Attached>,
     pub recipients: Vec<Recipient>,
 }
 
@@ -363,10 +363,10 @@ pub(crate) fn start(job: Job, group: String, store: Store, cx: &mut App) -> Resu
     Ok(())
 }
 
-/// Whether an address is one of the accounts this copy of Spool sends as —
+/// Whether an address is one of the accounts this copy of PeakMail sends as —
 /// the same question the run asks of the same file before it logs in.
 pub(crate) fn can_send_as(addr: &str) -> bool {
-    spool_net::Config::load(spool_net::Config::default_path())
+    peakmail_net::Config::load(peakmail_net::Config::default_path())
         .is_ok_and(|config| config.accounts.iter().any(|a| a.email.eq_ignore_ascii_case(addr)))
 }
 
@@ -396,7 +396,7 @@ async fn run(job: Job, store: Store, tx: smol::channel::Sender<Step>, stop: Arc<
         let _ = tx.try_send(step);
     };
 
-    let account = spool_net::Config::load(spool_net::Config::default_path()).ok().and_then(|config| {
+    let account = peakmail_net::Config::load(peakmail_net::Config::default_path()).ok().and_then(|config| {
         config.accounts.into_iter().find(|a| a.email.eq_ignore_ascii_case(&job.from.addr))
     });
     let Some(account) = account else {
@@ -412,7 +412,7 @@ async fn run(job: Job, store: Store, tx: smol::channel::Sender<Step>, stop: Arc<
             return;
         }
     };
-    let mut session = match spool_net::smtp::Session::open(&account, &credentials).await {
+    let mut session = match peakmail_net::smtp::Session::open(&account, &credentials).await {
         Ok(session) => Some(session),
         Err(e) => {
             say(Step::Stopped(trf("Could not log in to send: {error}", &[("error", &format!("{e:#}"))])));
@@ -438,7 +438,7 @@ async fn run(job: Job, store: Store, tx: smol::channel::Sender<Step>, stop: Arc<
         // The connection dropped on the one before: a fresh one for the rest.
         let open = match session.as_mut() {
             Some(open) => open,
-            None => match spool_net::smtp::Session::open(&account, &credentials).await {
+            None => match peakmail_net::smtp::Session::open(&account, &credentials).await {
                 Ok(fresh) => session.insert(fresh),
                 Err(e) => {
                     say(Step::Stopped(trf("Lost the connection and could not log in again: {error}", &[("error", &format!("{e:#}"))])));
@@ -449,16 +449,16 @@ async fn run(job: Job, store: Store, tx: smol::channel::Sender<Step>, stop: Arc<
 
         let draft = copy_for(&job, recipient);
         let now = crate::clock::now_seconds();
-        let message_id = spool_net::compose::message_id(&job.from, &format!("{unique:x}.{}.{i}", std::process::id()));
-        use spool_net::compose::Copy;
-        let message = spool_net::compose::render_with(&draft, &message_id, now, Copy::Sent);
+        let message_id = peakmail_net::compose::message_id(&job.from, &format!("{unique:x}.{}.{i}", std::process::id()));
+        use peakmail_net::compose::Copy;
+        let message = peakmail_net::compose::render_with(&draft, &message_id, now, Copy::Sent);
 
         match open.send(&job.from.addr, std::slice::from_ref(&recipient.addr), &message).await {
             Ok(()) => {
-                filed.push((spool_net::compose::render_with(&draft, &message_id, now, Copy::Filed), now));
+                filed.push((peakmail_net::compose::render_with(&draft, &message_id, now, Copy::Filed), now));
                 say(Step::Sent);
             }
-            Err(e @ spool_net::smtp::SendError::Broken(_)) => {
+            Err(e @ peakmail_net::smtp::SendError::Broken(_)) => {
                 // Not sent again: the connection went somewhere between
                 // handing it over and hearing back, and a second copy is
                 // worse than a question.
@@ -513,7 +513,7 @@ impl ClientsWindow {
         // From the book being looked at, or else the account most of them
         // have mail in: the address they know you by.
         let from = self.book_filter.as_ref().map(|b| b.email.clone()).or_else(|| {
-            let mut counts: std::collections::HashMap<spool_core::AccountId, usize> = Default::default();
+            let mut counts: std::collections::HashMap<peakmail_core::AccountId, usize> = Default::default();
             for account in entries.iter().flat_map(|e| e.accounts.iter()) {
                 *counts.entry(*account).or_default() += 1;
             }
@@ -535,7 +535,7 @@ impl ClientsWindow {
             true => "Ch\u{e0}o {first_name|b\u{1ea1}n},",
             false => "Hi {first_name|there},",
         };
-        draft.body = format!("{greeting}\n\n{}", spool_core::draft::sign("", &signature));
+        draft.body = format!("{greeting}\n\n{}", peakmail_core::draft::sign("", &signature));
         self.open_group_composer(crate::compose::Group::new(group, recipients), draft, cx);
     }
 
@@ -604,7 +604,7 @@ impl ClientsWindow {
             .children((!finished).then(|| {
                 div().text_size(theme.small_text_size).text_color(theme.text_faint).child(
                     tr("A little apart, so the server does not take it for a flood. \
-                     Closing this window does not stop it; quitting Spool does."),
+                     Closing this window does not stop it; quitting PeakMail does."),
                 )
             }))
             .children(stopped.map(|why| div().text_size(theme.small_text_size).text_color(theme.red).child(SharedString::from(why))))
@@ -740,7 +740,7 @@ mod tests {
 
     fn entry(name: &str, addr: Option<&str>, automated: bool) -> Entry {
         let people = match addr {
-            Some(addr) => vec![spool_store::people::Correspondent {
+            Some(addr) => vec![peakmail_store::people::Correspondent {
                 id: 1,
                 addr: addr.into(),
                 name: name.into(),
@@ -801,11 +801,11 @@ mod tests {
             subject: "For {company}".into(),
             body: String::new(),
             html: Some(
-                "<div id=\"spool-writing\"><p>Hi <b>{first_name}</b>,</p></div>\
-                 <div class=\"spool-signature\">-- <br>\nWes<br>\nJoe Designs</div>"
+                "<div id=\"peakmail-writing\"><p>Hi <b>{first_name}</b>,</p></div>\
+                 <div class=\"peakmail-signature\">-- <br>\nWes<br>\nJoe Designs</div>"
                     .into(),
             ),
-            attachments: vec![spool_core::draft::Attached::new("terms.pdf", b"%PDF".to_vec())],
+            attachments: vec![peakmail_core::draft::Attached::new("terms.pdf", b"%PDF".to_vec())],
             recipients: vec![ana()],
         };
         let copy = copy_for(&job, &ana());

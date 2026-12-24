@@ -3,7 +3,7 @@
 //! The keymaps are written once, the way a Mac has them, and everything that
 //! binds or shows a keystroke goes through here. On a Mac that changes
 //! nothing. Elsewhere `cmd` becomes `ctrl`, which is most of the answer but
-//! not all of it: a Mac has both keys and Spool uses both, so a few `ctrl`
+//! not all of it: a Mac has both keys and PeakMail uses both, so a few `ctrl`
 //! chords would land on top of a `cmd` one. Those move, and the list of them
 //! is [`elsewhere`].
 //!
@@ -37,6 +37,8 @@ fn elsewhere(mac: &str) -> String {
         "cmd-alt-t" => "ctrl-shift-t".into(),
         "cmd-alt-d" => "ctrl-shift-l".into(),
         "ctrl-cmd-f" => "f11".into(),
+        // Windows quits with alt-f4 and hands ctrl-q to nobody.
+        "cmd-q" if cfg!(windows) => "alt-f4".into(),
         _ => mac.replace("cmd-", "ctrl-"),
     }
 }

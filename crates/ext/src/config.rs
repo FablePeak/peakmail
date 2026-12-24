@@ -7,7 +7,7 @@
 //! the inside of a sandbox — not a bad path, none.
 //!
 //! So the host carries it. Each extension may declare settings in its manifest;
-//! the values live in `config.toml` beside `spool.toml`, and the host seeds them
+//! the values live in `config.toml` beside `peakmail.toml`, and the host seeds them
 //! into the extension's own key/value store, under keys the extension may read
 //! and may not write. Three things follow from doing it this way rather than
 //! adding a host function:

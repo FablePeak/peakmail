@@ -13,7 +13,7 @@ license = "MIT"
 crate-type = ["cdylib"]
 
 [dependencies]
-spool-extension = { path = "../../../../../extensions/sdk" }
+peakmail-extension = { path = "../../../../../extensions/sdk" }
 
 [profile.release]
 opt-level = "s"

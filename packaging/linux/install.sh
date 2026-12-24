@@ -1,18 +1,18 @@
 #!/bin/sh
-# Installs the newest Linux build of Spool, for this user alone:
+# Installs the newest Linux build of PeakMail, for this user alone:
 #
 #   curl -fsSL <this file> | sh
 #   curl -fsSL <this file> | sh -s -- --uninstall
 #
-# No root. It writes ~/.local/bin/spool, an icon and a desktop entry, and runs
+# No root. It writes ~/.local/bin/peakmail, an icon and a desktop entry, and runs
 # nothing it downloads before checking it against the release's checksums. Run
 # it again to update. Mail and accounts are never touched.
 set -eu
 
-repo=wes/spool
-id=com.joedesigns.spool
+repo=FablePeak/peakmail
+id=com.fablepeak.peakmail
 
-fail() { echo "Spool: $*" >&2; exit 1; }
+fail() { echo "PeakMail: $*" >&2; exit 1; }
 
 refresh() {
 	if command -v update-desktop-database >/dev/null; then update-desktop-database "$share/applications" 2>/dev/null || true; fi
@@ -29,9 +29,9 @@ main() {
 	case "${1:-}" in
 		"") ;;
 		--uninstall)
-			rm -f "$bin/spool" "$entry" "$icon"
+			rm -f "$bin/peakmail" "$entry" "$icon"
 			refresh
-			echo "Spool is uninstalled. Your mail and accounts are where they were."
+			echo "PeakMail is uninstalled. Your mail and accounts are where they were."
 			return ;;
 		*) fail "unknown option $1" ;;
 	esac
@@ -45,9 +45,9 @@ main() {
 	command -v curl >/dev/null || fail "curl is needed"
 	command -v sha256sum >/dev/null || fail "sha256sum is needed"
 
-	file=spool-linux-$arch.tar.gz
-	# SPOOL_URL installs a particular release: the address its files are under.
-	base=${SPOOL_URL:-}
+	file=peakmail-linux-$arch.tar.gz
+	# PEAKMAIL_URL installs a particular release: the address its files are under.
+	base=${PEAKMAIL_URL:-}
 	if [ -z "$base" ]; then
 		found=$(curl -fsSL "https://api.github.com/repos/$repo/releases?per_page=30") || fail "could not reach GitHub"
 		# Newest first, which is the order GitHub lists them in.
@@ -63,24 +63,24 @@ main() {
 	curl -fsSL -o "$tmp/SHA256SUMS" "$base/SHA256SUMS"
 	(cd "$tmp" && grep " $file\$" SHA256SUMS | sha256sum -c - >/dev/null) || fail "the download does not match its checksum"
 	tar -C "$tmp" -xzf "$tmp/$file"
-	from=$tmp/spool-linux-$arch
+	from=$tmp/peakmail-linux-$arch
 
-	missing=$(ldd "$from/spool" 2>&1 | grep 'not found' || true)
+	missing=$(ldd "$from/peakmail" 2>&1 | grep 'not found' || true)
 	if [ -n "$missing" ]; then
 		echo "$missing" >&2
 		fail "this system is missing the libraries above, or is too old (it needs glibc 2.35). Nothing was installed."
 	fi
 
 	mkdir -p "$bin" "${entry%/*}" "${icon%/*}"
-	# Moved into place, so a Spool that is running keeps the file it started from.
-	cp "$from/spool" "$bin/spool.new"
-	chmod 755 "$bin/spool.new"
-	mv -f "$bin/spool.new" "$bin/spool"
+	# Moved into place, so a PeakMail that is running keeps the file it started from.
+	cp "$from/peakmail" "$bin/peakmail.new"
+	chmod 755 "$bin/peakmail.new"
+	mv -f "$bin/peakmail.new" "$bin/peakmail"
 	cp "$from/$id.png" "$icon"
-	sed "s|^Exec=spool |Exec=$bin/spool |" "$from/$id.desktop" > "$entry"
+	sed "s|^Exec=peakmail |Exec=$bin/peakmail |" "$from/$id.desktop" > "$entry"
 	refresh
 
-	echo "Installed. Spool is in your app menu, or run $bin/spool"
+	echo "Installed. PeakMail is in your app menu, or run $bin/peakmail"
 }
 
 main "$@"

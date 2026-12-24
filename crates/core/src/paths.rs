@@ -1,4 +1,4 @@
-//! Where Spool keeps its files.
+//! Where PeakMail keeps its files.
 //!
 //! Shared by the config loader and the settings store so there is one answer
 //! to "where does this live", and one place to fix it per platform.
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 /// else does, and the same mailbox has to be found from either.
 const HOME_VAR: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
 
-/// `~/.config/spool`, or the platform equivalent: `%APPDATA%\spool` on Windows.
+/// `~/.config/peakmail`, or the platform equivalent: `%APPDATA%\peakmail` on Windows.
 pub fn config_dir() -> PathBuf {
     resolve(
         "XDG_CONFIG_HOME",
@@ -19,10 +19,10 @@ pub fn config_dir() -> PathBuf {
         ".config",
         |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from),
     )
-    .join("spool")
+    .join("peakmail")
 }
 
-/// `~/.local/share/spool`, or the platform equivalent: `%LOCALAPPDATA%\spool`
+/// `~/.local/share/peakmail`, or the platform equivalent: `%LOCALAPPDATA%\peakmail`
 /// on Windows, because a mail store is too big to roam with a profile.
 pub fn data_dir() -> PathBuf {
     resolve(
@@ -31,7 +31,7 @@ pub fn data_dir() -> PathBuf {
         ".local/share",
         |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from),
     )
-    .join("spool")
+    .join("peakmail")
 }
 
 /// Where saved attachments go, or `None` with no home directory at all.

@@ -144,6 +144,8 @@ pub struct Div {
     element: Option<ElementRef>,
     focus: Option<FocusHandle>,
     context: Option<&'static str>,
+    /// The fields the actions given from here on answer for; see [`Div::form`].
+    fields: Rc<[u64]>,
     tooltip: Option<SharedString>,
     scrolls: Scrolls,
     selectable: bool,
@@ -162,6 +164,7 @@ pub fn div() -> Div {
         element: None,
         focus: None,
         context: None,
+        fields: Rc::new([]),
         tooltip: None,
         scrolls: Scrolls::No,
         selectable: false,
@@ -314,6 +317,23 @@ impl Div {
         self
     }
 
+    /// Gives the text fields of a form keys of their own: `context` applies
+    /// while the keyboard is in one of them, and the actions given to this
+    /// element after it answer for those fields only.
+    pub fn form(mut self, context: &'static str, fields: impl IntoIterator<Item = FocusHandle>) -> Self {
+        let id = window::drawing_window();
+        self.fields = fields
+            .into_iter()
+            .map(|field| {
+                if field.set_context(context) {
+                    window::rebind_keys(id, &field);
+                }
+                field.id()
+            })
+            .collect();
+        self
+    }
+
     pub fn track_focus(mut self, handle: &FocusHandle) -> Self {
         self.focus = Some(handle.clone());
         self
@@ -388,6 +408,7 @@ impl Div {
         f: impl Fn(&A, &mut Window, &mut App) + 'static,
     ) -> Self {
         window::record_action(Entry {
+            fields: self.fields.clone(),
             action: std::any::TypeId::of::<A>(),
             call: Rc::new(move |action, window, app| {
                 if let Some(action) = action.as_any().downcast_ref::<A>() {
@@ -669,7 +690,9 @@ impl IntoElement for Div {
                 if let Some(tooltip) = tooltip {
                     native = native.tooltip(tooltip_box(tooltip));
                 }
-                native = wire(native, listen, id);
+                if !listen.is_empty() {
+                    native = app::hearing(|| wire(native, listen, id));
+                }
                 if pointer_only {
                     native = native.focusable(false);
                 }
@@ -681,14 +704,12 @@ impl IntoElement for Div {
                 }
                 if let Some(focus) = focus {
                     let lost = focus.clone();
-                    native = native
-                        .focusable(true)
-                        .on_focus(move || window::set_focused(id, Some(focus.clone())))
-                        .on_blur(move || {
-                            if window::focused(id).is_some_and(|f| f.id() == lost.id()) {
-                                window::set_focused(id, None);
-                            }
-                        });
+                    native = app::hearing(|| {
+                        native
+                            .focusable(true)
+                            .on_focus(move || window::set_focused(id, Some(focus.clone())))
+                            .on_blur(move || super::blurred(id, &lost))
+                    });
                 }
                 native.children(children).into_element()
             }};

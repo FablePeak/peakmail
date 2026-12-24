@@ -2,7 +2,7 @@
 //!
 //! macOS keeps one handler per URL scheme, and whichever app holds `mailto:`
 //! is the one a click on an address in a browser, a PDF or a calendar invite
-//! opens. Spool declares the scheme in its Info.plist, which makes it a
+//! opens. PeakMail declares the scheme in its Info.plist, which makes it a
 //! candidate; this is what makes it the choice, and what answers the link when
 //! it is.
 //!
@@ -15,7 +15,7 @@
 use crate::i18n::{tr, trf};
 use crate::ui::prelude::*;
 use crate::ui::{AnyElement, Context, FontWeight, SharedString, div, px};
-use spool_core::mailto::Mailto;
+use peakmail_core::mailto::Mailto;
 
 use crate::{theme::Theme, workspace::Workspace};
 
@@ -27,13 +27,13 @@ pub enum Handler {
     /// Not asked yet. The question is put once the window is up, so a
     /// LaunchServices lookup is never part of what start-up waits on.
     Unknown,
-    /// Spool does.
-    Spool,
+    /// PeakMail does.
+    PeakMail,
     /// Another app, by the name it shows in Finder, when there is one.
     Other(Option<String>),
     /// The question has no answer from here: this process is not running as
-    /// Spool.app — `cargo run`, say — so there is no app for macOS to point
-    /// the scheme at. On Linux, the same for a Spool with no desktop entry.
+    /// PeakMail.app — `cargo run`, say — so there is no app for macOS to point
+    /// the scheme at. On Linux, the same for a PeakMail with no desktop entry.
     Unbundled,
     /// Chosen in the system's own settings, and not something an app can
     /// change: inside a Flatpak.
@@ -42,7 +42,7 @@ pub enum Handler {
 }
 
 impl Handler {
-    /// Whether making Spool the default is something that can be offered.
+    /// Whether making PeakMail the default is something that can be offered.
     pub fn can_claim(&self) -> bool {
         matches!(self, Handler::Other(_))
     }
@@ -69,7 +69,7 @@ pub fn current() -> Handler {
     // `target/` and the one in Applications count as the same app.
     let theirs = NSBundle::bundleWithURL(&app).and_then(|bundle| bundle.bundleIdentifier());
     if theirs.is_some_and(|theirs| theirs.to_string() == ours.to_string()) {
-        return Handler::Spool;
+        return Handler::PeakMail;
     }
     let name = app.path().and_then(|path| {
         std::path::Path::new(&path.to_string()).file_stem().map(|stem| stem.to_string_lossy().into_owned())
@@ -139,8 +139,8 @@ mod linux {
 
     use super::Handler;
 
-    /// Spool's desktop entry: the app's id, as the windows carry it.
-    const ENTRY: &str = "com.joedesigns.spool.desktop";
+    /// PeakMail's desktop entry: the app's id, as the windows carry it.
+    const ENTRY: &str = "com.fablepeak.peakmail.desktop";
     const SCHEME: &str = "x-scheme-handler/mailto";
 
     pub fn current() -> Handler {
@@ -158,7 +158,7 @@ mod linux {
         };
         let theirs = String::from_utf8_lossy(&output.stdout).trim().to_string();
         if theirs == ENTRY {
-            return Handler::Spool;
+            return Handler::PeakMail;
         }
         if theirs.is_empty() {
             return Handler::Other(None);
@@ -233,7 +233,7 @@ impl Workspace {
     ///
     /// Cheap — LaunchServices answers from memory — so it is asked whenever
     /// the window comes forward, which is how a change made in Mail's own
-    /// settings while Spool was running shows up here.
+    /// settings while PeakMail was running shows up here.
     pub(crate) fn refresh_default_mail(&mut self, cx: &mut Context<Self>) {
         if self.claiming_default_mail {
             return;
@@ -245,24 +245,24 @@ impl Workspace {
         }
     }
 
-    /// Makes Spool the app that opens email links.
+    /// Makes PeakMail the app that opens email links.
     pub(crate) fn make_default_mail_app(&mut self, cx: &mut Context<Self>) {
         self.refresh_default_mail(cx);
         match &self.default_mail {
-            Handler::Spool => {
-                self.say(tr("Spool already opens email links"), cx);
+            Handler::PeakMail => {
+                self.say(tr("PeakMail already opens email links"), cx);
                 return;
             }
             Handler::Unbundled if cfg!(target_os = "macos") => {
-                self.say(tr("Only Spool.app can be the default email app, not a build run from cargo"), cx);
+                self.say(tr("Only PeakMail.app can be the default email app, not a build run from cargo"), cx);
                 return;
             }
             Handler::Unbundled => {
-                self.say(tr("Only an installed Spool can be the default email app; see scripts/install-linux.sh"), cx);
+                self.say(tr("Only an installed PeakMail can be the default email app; see scripts/install-linux.sh"), cx);
                 return;
             }
             Handler::System => {
-                self.say(tr("Choose Spool for email under Default Apps in your system settings"), cx);
+                self.say(tr("Choose PeakMail for email under Default Apps in your system settings"), cx);
                 return;
             }
             Handler::Unknown | Handler::Other(_) => {}
@@ -280,14 +280,14 @@ impl Workspace {
                 this.claiming_default_mail = false;
                 this.default_mail = current();
                 match (&this.default_mail, result) {
-                    (Handler::Spool, _) => this.say(tr("Email links now open in Spool"), cx),
+                    (Handler::PeakMail, _) => this.say(tr("Email links now open in PeakMail"), cx),
                     // On Linux the reason is usually worth reading: a missing
                     // tool, rather than somebody saying no to a prompt.
                     (_, Err(why)) if !cfg!(target_os = "macos") => {
-                        this.say(trf("Could not make Spool the default email app: {why}", &[("why", &why)]), cx);
+                        this.say(trf("Could not make PeakMail the default email app: {why}", &[("why", &why)]), cx);
                     }
                     (_, Err(why)) => {
-                        log::info!("macOS did not make Spool the default email app: {why}");
+                        log::info!("macOS did not make PeakMail the default email app: {why}");
                         this.say(tr("Email links still open in another app"), cx);
                     }
                     (_, Ok(())) => this.say(tr("Email links still open in another app"), cx),
@@ -312,7 +312,7 @@ impl Workspace {
     /// composer with nothing to send it from is worse than the app it took
     /// the job from.
     pub(crate) fn offers_default_mail(&self) -> bool {
-        // Not from the demo: somebody trying Spool out has not decided to
+        // Not from the demo: somebody trying PeakMail out has not decided to
         // keep it yet, and their links should not start opening in it.
         self.default_mail.can_claim()
             && !self.settings.default_mail_declined
@@ -372,7 +372,7 @@ impl Workspace {
                     div()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.text)
-                        .child(tr("Open email links in Spool?")),
+                        .child(tr("Open email links in PeakMail?")),
                 )
                 .child(div().text_color(theme.text_faint).child(SharedString::from(now)))
                 .child(
@@ -399,7 +399,7 @@ impl Workspace {
     }
 
     /// Answers a URL macOS handed over — a `mailto:` link somebody clicked
-    /// elsewhere, now that Spool is the app that opens them.
+    /// elsewhere, now that PeakMail is the app that opens them.
     pub(crate) fn open_link(&mut self, url: &str, cx: &mut Context<Self>) {
         match Mailto::parse(url) {
             Some(mail) => self.compose_mailto(mail, cx),

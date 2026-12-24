@@ -3,12 +3,12 @@
 //! This exists to make the performance claim falsifiable. "Fast" is easy to
 //! assert against forty messages; the interesting question is what the list,
 //! the search box and the scrollbar do at a hundred thousand. Running
-//! `spool --demo 100000` builds exactly that, deterministically, so a
+//! `peakmail --demo 100000` builds exactly that, deterministically, so a
 //! regression shows up as a number rather than as a feeling.
 
 use crate::{IncomingMessage, Store};
 use anyhow::Result;
-use spool_core::{
+use peakmail_core::{
     AccountId, Address, Attachment, Flags, InlineImage, MailboxId, MailboxRole,
     unsubscribe::ListUnsubscribe,
 };
@@ -96,7 +96,7 @@ pub const SEED: u64 = 0x5EED;
 /// Builds a complete demo mailbox at `path`: the messages, the people index,
 /// and a client book beside it, replacing whatever was there.
 ///
-/// One function for both ways in — `spool --demo` and the welcome screen's
+/// One function for both ways in — `peakmail --demo` and the welcome screen's
 /// button — so the two cannot drift into different demos. `progress` hears
 /// how many messages are written so far, a batch at a time.
 ///
@@ -405,7 +405,7 @@ fn now_seconds() -> i64 {
 const DEMO_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR42mPI\
                         W/GPJMQwqmFUw/DVAABCwhQfcoen6wAAAABJRU5ErkJggg==";
 
-const DEMO_CID: &str = "demo-logo@spool.invalid";
+const DEMO_CID: &str = "demo-logo@peakmail.invalid";
 
 /// Builds an HTML body in one of the shapes mail actually arrives in.
 ///
@@ -652,10 +652,10 @@ mod tests {
             }
         };
 
-        let blocks = spool_core::html::html_to_blocks(&html);
+        let blocks = peakmail_core::html::html_to_blocks(&html);
         let tables = blocks
             .iter()
-            .filter(|b| matches!(b, spool_core::html::Block::Table(_)))
+            .filter(|b| matches!(b, peakmail_core::html::Block::Table(_)))
             .count();
         assert_eq!(tables, 1, "the wrapper unwraps, the receipt does not");
 
@@ -663,14 +663,14 @@ mod tests {
         let inline: Vec<_> = blocks
             .iter()
             .filter_map(|b| match b {
-                spool_core::html::Block::Image(image) => Some(image),
+                peakmail_core::html::Block::Image(image) => Some(image),
                 _ => None,
             })
             .collect();
         assert_eq!(inline.len(), 1, "the 1x1 pixel is not an image");
         assert_eq!(
             inline[0].source,
-            spool_core::html::ImageSource::Cid(DEMO_CID.into())
+            peakmail_core::html::ImageSource::Cid(DEMO_CID.into())
         );
         assert_eq!(images[0].content_id, DEMO_CID);
     }
@@ -731,7 +731,7 @@ mod tests {
 
     #[test]
     fn create_replaces_what_was_there_and_writes_a_book_beside_it() {
-        let dir = std::env::temp_dir().join(format!("spool-demo-create-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("peakmail-demo-create-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("mail.db");
 

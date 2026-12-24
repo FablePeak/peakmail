@@ -26,6 +26,8 @@ pub trait Render: Sized + 'static {
 
 /// The handler an element gives an action.
 pub(super) struct Entry {
+    /// The fields it answers for, or none for the whole window.
+    pub(super) fields: Rc<[u64]>,
     pub(super) action: TypeId,
     pub(super) call: Rc<dyn Fn(&dyn Action, &mut Window, &mut App)>,
 }
@@ -556,7 +558,7 @@ fn open(id: WindowId, spec: WindowSpec, changed: Signal<u64>) {
     attributes.minimizable = spec.fixed.then_some(false);
     attributes.maximizable = spec.fixed.then_some(false);
     let mut win = window()
-        .id(format!("spool-{}", id.0))
+        .id(format!("peakmail-{}", id.0))
         .title(spec.title.clone())
         .default_size(nsh_core::geometry::size(
             nsh_core::geometry::px(spec.size.0),

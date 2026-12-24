@@ -17,8 +17,8 @@ use std::path::PathBuf;
 
 use crate::ui::prelude::*;
 use crate::ui::{AnyElement, Context, Div, Entity, FontWeight, SharedString, Window, div, px};
-use spool_core::contacts::{self, Column, Contact, Table};
-use spool_store::book::{Kind, Source, SourceFormat};
+use peakmail_core::contacts::{self, Column, Contact, Table};
+use peakmail_store::book::{Kind, Source, SourceFormat};
 
 use crate::{
     actions::Confirm,
@@ -450,8 +450,9 @@ impl ClientsWindow {
         let book = form.book.clone();
         let accounts = self.accounts.clone();
 
+        let fields = [&form.name, &form.email].map(|input| input.read(cx).focus_handle.clone());
         div()
-            .key_context("ClientField")
+            .form("ClientField", fields)
             .on_action(cx.listener(|this, _: &Confirm, _, cx| this.create_client(cx)))
             .flex()
             .flex_col()
@@ -800,18 +801,20 @@ impl ClientsWindow {
         let token_hint = match form.has_token {
             true => trf(
                 "A token is saved in {store}. Leave this empty to keep it.",
-                &[("store", &tr(spool_net::secrets::kept_in()))],
+                &[("store", &tr(peakmail_net::secrets::kept_in()))],
             ),
             false => trf(
                 "Kept in {store}, never in the book.",
-                &[("store", &tr(spool_net::secrets::kept_in()))],
+                &[("store", &tr(peakmail_net::secrets::kept_in()))],
             ),
         };
 
+        let fields = [&form.name, &form.url, &form.token, &form.tags]
+            .map(|input| input.read(cx).focus_handle.clone());
         column
             .child(
                 div()
-                    .key_context("ClientField")
+                    .form("ClientField", fields)
                     .on_action(cx.listener(|this, _: &Confirm, _, cx| this.save_source(cx)))
                     .flex()
                     .flex_col()

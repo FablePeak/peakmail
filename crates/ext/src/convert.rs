@@ -12,8 +12,8 @@
 //! reduced to a host here rather than pattern-matched as a string somewhere it
 //! could be fooled.
 
-use spool_core::{Account, Address, Attachment, Body, Envelope, Flags, Mailbox, MailboxRole};
-use spool_store::{Query as StoreQuery, Scope};
+use peakmail_core::{Account, Address, Attachment, Body, Envelope, Flags, Mailbox, MailboxRole};
+use peakmail_store::{Query as StoreQuery, Scope};
 
 use crate::{
     api,
@@ -23,7 +23,7 @@ use crate::{
 
 /// The generated types, under one short name.
 pub(crate) mod wit {
-    pub(crate) use crate::bindings::spool::extension::{effects, host, types, ui};
+    pub(crate) use crate::bindings::peakmail::extension::{effects, host, types, ui};
     pub(crate) use crate::bindings::{CommandContext, Decorations};
 }
 
@@ -146,8 +146,8 @@ pub(crate) fn query_from_wit(query: wit::types::Query) -> MailQuery {
     MailQuery {
         scope: match query.scope {
             wit::types::Scope::Everything => Scope::Everything,
-            wit::types::Scope::Account(id) => Scope::Account(spool_core::AccountId(id as i64)),
-            wit::types::Scope::Mailbox(id) => Scope::Mailbox(spool_core::MailboxId(id as i64)),
+            wit::types::Scope::Account(id) => Scope::Account(peakmail_core::AccountId(id as i64)),
+            wit::types::Scope::Mailbox(id) => Scope::Mailbox(peakmail_core::MailboxId(id as i64)),
         },
         filter: match query.filter {
             wit::types::Filter::All => StoreQuery::All,
@@ -221,7 +221,7 @@ pub(crate) fn effects_from_wit(grants: &Grants, raw: Vec<wit::effects::Effect>) 
             },
             wit::effects::Effect::MoveTo(move_to) => api::Effect::MoveTo {
                 message: message_id(move_to.message),
-                mailbox: spool_core::MailboxId(move_to.mailbox as i64),
+                mailbox: peakmail_core::MailboxId(move_to.mailbox as i64),
             },
             wit::effects::Effect::Archive(id) => api::Effect::Archive(message_id(id)),
             wit::effects::Effect::Trash(id) => api::Effect::Trash(message_id(id)),
@@ -241,8 +241,8 @@ pub(crate) fn effects_from_wit(grants: &Grants, raw: Vec<wit::effects::Effect>) 
     outcome
 }
 
-fn message_id(id: u64) -> spool_core::MessageId {
-    spool_core::MessageId(id as i64)
+fn message_id(id: u64) -> peakmail_core::MessageId {
+    peakmail_core::MessageId(id as i64)
 }
 
 pub(crate) fn decorations_from_wit(raw: wit::Decorations) -> api::Decorations {

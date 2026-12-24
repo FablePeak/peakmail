@@ -8,9 +8,9 @@
 //! moment the person signs in from Settings.
 //!
 //! Two providers can be connected — ChatGPT, through the sign-in the Codex
-//! CLI uses (see `spool_net::chatgpt`), and Claude, through an Anthropic API
-//! key (see `spool_net::claude`) — and one of them is chosen. Everything that
-//! asks a model goes through `spool_net::ai::respond`, which asks the chosen
+//! CLI uses (see `peakmail_net::chatgpt`), and Claude, through an Anthropic API
+//! key (see `peakmail_net::claude`) — and one of them is chosen. Everything that
+//! asks a model goes through `peakmail_net::ai::respond`, which asks the chosen
 //! one.
 
 use anyhow::Result;
@@ -18,12 +18,12 @@ use crate::ui::prelude::*;
 use crate::ui::{
     AnyElement, App, Context, FontWeight, Global, SharedString, WeakEntity, Window, div, px,
 };
-use spool_core::assist::{
+use peakmail_core::assist::{
     Answering, Request, Write, clean, read_suggestions, read_written, restore_layout,
     suggestion_instructions, suggestion_prompt,
 };
-use spool_net::ai::{self, Offered, Provider};
-use spool_net::{chatgpt, claude};
+use peakmail_net::ai::{self, Offered, Provider};
+use peakmail_net::{chatgpt, claude};
 
 use crate::{
     i18n::{tr, trf},
@@ -554,7 +554,7 @@ impl Workspace {
                     "Make a key in the Anthropic Console, at console.anthropic.com. Requests are \
                      billed to that account. Anthropic doesn\u{2019}t let other apps use a Claude.ai \
                      plan, so a key is the way in. It is kept in {place}.",
-                    &[("place", &spool_net::secrets::kept_in())],
+                    &[("place", &tr(peakmail_net::secrets::kept_in()))],
                 )),
             )
             .into_any_element()
@@ -562,7 +562,7 @@ impl Workspace {
 
     /// The model a provider is asked with: its default, or one picked from
     /// the list it offers, read live so a new model shows up here without an
-    /// update to Spool.
+    /// update to PeakMail.
     fn render_model_picker(&self, provider: Provider, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let assistant = cx.global::<Assistant>();
         let models = match provider {

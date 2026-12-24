@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
-use spool_core::{AccountId, Address, Envelope, MailboxId, MailboxRole, address};
+use peakmail_core::{AccountId, Address, Envelope, MailboxId, MailboxRole, address};
 
 use crate::Store;
 
@@ -733,7 +733,7 @@ fn worth(role: MailboxRole) -> u8 {
 mod tests {
     use super::*;
     use crate::IncomingMessage;
-    use spool_core::{AccountId, MailboxId};
+    use peakmail_core::{AccountId, MailboxId};
 
     fn mail(account: AccountId, mailbox: MailboxId, uid: u32, from: Address, to: &[Address]) -> IncomingMessage {
         IncomingMessage {

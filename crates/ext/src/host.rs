@@ -138,14 +138,14 @@ impl wit::host::Host for HostState {
         self.require_mail()?;
         Ok(self
             .services
-            .body(spool_core::MessageId(id as i64))
+            .body(peakmail_core::MessageId(id as i64))
             .as_ref()
             .map(convert::body_to_wit))
     }
 
     fn header(&mut self, id: u64, name: String) -> wasmtime::Result<Option<String>> {
         self.require_mail()?;
-        Ok(self.services.header(spool_core::MessageId(id as i64), &name))
+        Ok(self.services.header(peakmail_core::MessageId(id as i64), &name))
     }
 
     fn mailboxes(&mut self) -> wasmtime::Result<Vec<wit::types::Mailbox>> {

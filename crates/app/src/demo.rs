@@ -1,8 +1,8 @@
-//! The demo mailbox: made-up mail to try Spool on before trusting it with
+//! The demo mailbox: made-up mail to try PeakMail on before trusting it with
 //! real mail.
 //!
 //! A new install used to open on an empty window, and the only way to see the
-//! app with mail in it was `spool --demo`, a flag nobody who installed from the
+//! app with mail in it was `peakmail --demo`, a flag nobody who installed from the
 //! disk image would ever read. The welcome screen now offers the same corpus
 //! behind a button.
 //!
@@ -41,7 +41,7 @@ use crate::{
 ///
 /// Enough that the list, the search and the scrollbar are doing the work the
 /// app is built for, and few enough to be written in a few seconds on a
-/// laptop. `spool --demo 250000` is there for anyone who wants the big one.
+/// laptop. `peakmail --demo 250000` is there for anyone who wants the big one.
 pub const MESSAGES: usize = 50_000;
 
 /// Held while the demo's directory is being written or deleted, so a build
@@ -53,7 +53,7 @@ static DIRECTORY: Mutex<()> = Mutex::new(());
 static WANTED: AtomicBool = AtomicBool::new(false);
 
 pub fn directory() -> PathBuf {
-    spool_core::paths::data_dir().join("demo")
+    peakmail_core::paths::data_dir().join("demo")
 }
 
 pub fn store_path() -> PathBuf {
@@ -67,7 +67,7 @@ fn build(progress: impl FnMut(usize)) -> Result<()> {
 
     let dir = directory();
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let (_store, clients) = spool_store::demo::create(&store_path(), MESSAGES, progress)?;
+    let (_store, clients) = peakmail_store::demo::create(&store_path(), MESSAGES, progress)?;
     log::info!("built a demo mailbox of {MESSAGES} messages and {clients} clients");
     Ok(())
 }
@@ -96,7 +96,7 @@ pub fn clear_away_later() {
     });
 }
 
-/// Starts another copy of Spool, for this one to hand over to.
+/// Starts another copy of PeakMail, for this one to hand over to.
 fn start_another() -> Result<()> {
     match crate::update::installed_bundle() {
         // `-n`, as for an update: without it `open` brings forward the copy
@@ -106,9 +106,9 @@ fn start_another() -> Result<()> {
                 .arg("-n")
                 .arg(&app)
                 .status()
-                .context("starting Spool again")?;
+                .context("starting PeakMail again")?;
             if !status.success() {
-                bail!("could not start Spool again ({status})");
+                bail!("could not start PeakMail again ({status})");
             }
         }
         // A development build, run straight out of `target/`. Its environment
@@ -116,7 +116,7 @@ fn start_another() -> Result<()> {
         // pointed at them.
         Err(_) => {
             let exe = std::env::current_exe().context("finding the running executable")?;
-            Command::new(exe).spawn().context("starting Spool again")?;
+            Command::new(exe).spawn().context("starting PeakMail again")?;
         }
     }
     Ok(())
@@ -301,7 +301,7 @@ impl Workspace {
                             .text_size(px(20.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.text)
-                            .child(tr("Welcome to Spool")),
+                            .child(tr("Welcome to PeakMail")),
                     )
                     .child(paragraph(tr("Add an email account to start reading your mail here.").into()))
                     .child(paragraph(trf(
@@ -357,7 +357,7 @@ impl Workspace {
     /// way back out.
     ///
     /// Only for a demo chosen on the welcome screen. One opened with
-    /// `spool --demo` was asked for by name, and quitting is the way out.
+    /// `peakmail --demo` was asked for by name, and quitting is the way out.
     pub(crate) fn render_demo_card(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !(self.demo && self.settings.demo) {
             return None;

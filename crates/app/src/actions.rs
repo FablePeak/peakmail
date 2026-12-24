@@ -67,7 +67,7 @@ crate::actions!(
         MarkAllRead,
         NextMailbox,
         /// Opens the About window.
-        AboutSpool,
+        AboutPeakMail,
         /// Hands the keyboard to the sidebar, on the mailbox being shown.
         FocusSidebar,
         /// Hands the keyboard back to the message list.
@@ -108,9 +108,9 @@ crate::actions!(
         ToggleUnifiedInbox,
         /// Opens the settings pane.
         OpenSettings,
-        /// Looks for a newer version of Spool.
+        /// Looks for a newer version of PeakMail.
         CheckForUpdates,
-        /// Makes Spool the app that opens `mailto:` links.
+        /// Makes PeakMail the app that opens `mailto:` links.
         MakeDefaultMailApp,
         /// Copies the selected message's sender to the clipboard.
         CopySender,
@@ -182,7 +182,7 @@ crate::actions!(
 
 /// The default keymap.
 ///
-/// Two contexts: `Spool` is the whole window, `MessageList` is the list when
+/// Two contexts: `PeakMail` is the whole window, `MessageList` is the list when
 /// it holds focus. Single-letter bindings live only in `MessageList` so that
 /// typing `f` into the search field searches for an `f` instead of flagging
 /// something.
@@ -192,20 +192,20 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("ctrl-q", Quit, None),
-        KeyBinding::new("cmd-k", ToggleCommandPalette, Some("Spool")),
-        KeyBinding::new("cmd-shift-p", ToggleCommandPalette, Some("Spool")),
-        KeyBinding::new("cmd-f", FocusSearch, Some("Spool")),
+        KeyBinding::new("cmd-k", ToggleCommandPalette, Some("PeakMail")),
+        KeyBinding::new("cmd-shift-p", ToggleCommandPalette, Some("PeakMail")),
+        KeyBinding::new("cmd-f", FocusSearch, Some("PeakMail")),
         // The everyday one. A full sync is a deliberate act and gets the
         // longer chord.
-        KeyBinding::new("cmd-shift-n", GetNewMail, Some("Spool")),
-        KeyBinding::new("cmd-alt-shift-n", Sync, Some("Spool")),
-        KeyBinding::new("cmd-n", Compose, Some("Spool")),
-        KeyBinding::new("cmd-shift-d", ResumeDraft, Some("Spool")),
-        KeyBinding::new("cmd-r", Reply, Some("Spool")),
-        KeyBinding::new("cmd-shift-r", ReplyAll, Some("Spool")),
-        KeyBinding::new("cmd-shift-f", Forward, Some("Spool")),
+        KeyBinding::new("cmd-shift-n", GetNewMail, Some("PeakMail")),
+        KeyBinding::new("cmd-alt-shift-n", Sync, Some("PeakMail")),
+        KeyBinding::new("cmd-n", Compose, Some("PeakMail")),
+        KeyBinding::new("cmd-shift-d", ResumeDraft, Some("PeakMail")),
+        KeyBinding::new("cmd-r", Reply, Some("PeakMail")),
+        KeyBinding::new("cmd-shift-r", ReplyAll, Some("PeakMail")),
+        KeyBinding::new("cmd-shift-f", Forward, Some("PeakMail")),
         // The composer is a window of its own, so its keys are bound in its
-        // own context. `Spool` bindings never reach it and its never reach
+        // own context. `PeakMail` bindings never reach it and its never reach
         // the mailbox.
         KeyBinding::new("cmd-enter", SendMessage, Some("Compose")),
         KeyBinding::new("cmd-shift-backspace", DiscardDraft, Some("Compose")),
@@ -234,35 +234,35 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("v", MoveToFolder, Some("MessageList")),
         // ⌘⇧S is Save As everywhere else, and ⌘Y is what Finder uses for
         // Quick Look, which is what this opens.
-        KeyBinding::new("cmd-shift-s", SaveAttachments, Some("Spool")),
-        KeyBinding::new("cmd-y", PreviewAttachment, Some("Spool")),
-        KeyBinding::new("cmd-b", ToggleSidebar, Some("Spool")),
+        KeyBinding::new("cmd-shift-s", SaveAttachments, Some("PeakMail")),
+        KeyBinding::new("cmd-y", PreviewAttachment, Some("PeakMail")),
+        KeyBinding::new("cmd-b", ToggleSidebar, Some("PeakMail")),
         // The other bar. `cmd-b` hides the sidebar, `cmd-alt-b` the status
         // bar — and the status bar is where a sync's progress now lives, so
         // this is the key you reach for to watch one and then put it away
         // again.
-        KeyBinding::new("cmd-alt-b", ToggleStatusBar, Some("Spool")),
-        KeyBinding::new("cmd-alt-p", ToggleBodySource, Some("Spool")),
-        KeyBinding::new("cmd-alt-d", ToggleDensity, Some("Spool")),
-        KeyBinding::new("cmd-alt-t", ToggleConversations, Some("Spool")),
+        KeyBinding::new("cmd-alt-b", ToggleStatusBar, Some("PeakMail")),
+        KeyBinding::new("cmd-alt-p", ToggleBodySource, Some("PeakMail")),
+        KeyBinding::new("cmd-alt-d", ToggleDensity, Some("PeakMail")),
+        KeyBinding::new("cmd-alt-t", ToggleConversations, Some("PeakMail")),
         // Bound globally: ⌘, is expected to work whichever window is in
         // front, and only the mailbox knows how to open it.
         KeyBinding::new("cmd-,", OpenSettings, None),
-        KeyBinding::new("escape", Cancel, Some("Spool")),
+        KeyBinding::new("escape", Cancel, Some("PeakMail")),
         // `enter` reaches this only when the list does not have focus — that
         // is, while the palette is open.
-        KeyBinding::new("enter", Confirm, Some("Spool")),
+        KeyBinding::new("enter", Confirm, Some("PeakMail")),
         // Vim-style motion, plus the arrow keys for everyone else.
         KeyBinding::new("j", SelectNext, Some("MessageList")),
         KeyBinding::new("k", SelectPrev, Some("MessageList")),
-        KeyBinding::new("down", SelectNext, Some("Spool")),
-        KeyBinding::new("up", SelectPrev, Some("Spool")),
+        KeyBinding::new("down", SelectNext, Some("PeakMail")),
+        KeyBinding::new("up", SelectPrev, Some("PeakMail")),
         KeyBinding::new("g g", SelectFirst, Some("MessageList")),
         KeyBinding::new("shift-g", SelectLast, Some("MessageList")),
-        KeyBinding::new("home", SelectFirst, Some("Spool")),
-        KeyBinding::new("end", SelectLast, Some("Spool")),
-        KeyBinding::new("pagedown", PageDown, Some("Spool")),
-        KeyBinding::new("pageup", PageUp, Some("Spool")),
+        KeyBinding::new("home", SelectFirst, Some("PeakMail")),
+        KeyBinding::new("end", SelectLast, Some("PeakMail")),
+        KeyBinding::new("pagedown", PageDown, Some("PeakMail")),
+        KeyBinding::new("pageup", PageUp, Some("PeakMail")),
         KeyBinding::new("ctrl-d", PageDown, Some("MessageList")),
         KeyBinding::new("ctrl-u", PageUp, Some("MessageList")),
         KeyBinding::new("enter", OpenSelected, Some("MessageList")),
@@ -293,9 +293,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-up", ExtendPrev, Some("MessageList")),
         KeyBinding::new("shift-j", ExtendNext, Some("MessageList")),
         KeyBinding::new("shift-k", ExtendPrev, Some("MessageList")),
-        KeyBinding::new("cmd-shift-a", MarkAllRead, Some("Spool")),
-        KeyBinding::new("cmd-shift-m", NewMailbox, Some("Spool")),
-        KeyBinding::new("ctrl-n", NextMailbox, Some("Spool")),
+        KeyBinding::new("cmd-shift-a", MarkAllRead, Some("PeakMail")),
+        KeyBinding::new("cmd-shift-m", NewMailbox, Some("PeakMail")),
+        KeyBinding::new("ctrl-n", NextMailbox, Some("PeakMail")),
         // Finder's list view, in the sidebar: up and down walk the rows,
         // right unfolds or steps in, left folds or steps out. Left from the
         // list and return from the sidebar pass the keyboard between the two.
@@ -308,7 +308,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("left", SidebarCollapse, Some("Sidebar")),
         KeyBinding::new("enter", FocusMessageList, Some("Sidebar")),
         KeyBinding::new("escape", FocusMessageList, Some("Sidebar")),
-        KeyBinding::new("ctrl-p", PrevMailbox, Some("Spool")),
+        KeyBinding::new("ctrl-p", PrevMailbox, Some("PeakMail")),
         // Clients is a window of its own, opened from any window — the
         // mailbox passes it the sender of the message being read.
         KeyBinding::new("cmd-shift-c", OpenClients, None),
@@ -471,17 +471,17 @@ pub fn commands() -> Vec<Command> {
         cmd("Go to newest", "g g", SelectFirst),
         cmd("Go to oldest", "shift-g", SelectLast),
         cmd("Check for updates\u{2026}", "", CheckForUpdates),
-        cmd("Make Spool the default email app", "", MakeDefaultMailApp),
+        cmd("Make PeakMail the default email app", "", MakeDefaultMailApp),
         cmd("Quit", "cmd-q", Quit),
     ];
-    // Windows gives Spool no way to claim email links, so it offers none.
+    // Windows gives PeakMail no way to claim email links, so it offers none.
     if cfg!(windows) {
-        commands.retain(|command| command.name != "Make Spool the default email app");
+        commands.retain(|command| command.name != tr("Make PeakMail the default email app"));
     }
     // The Mac has it in the app menu. Nowhere else has a menu bar, and this is
     // the only thing in one that has no key and no other way in.
     if !cfg!(target_os = "macos") {
-        commands.insert(commands.len() - 1, cmd("About Spool", "", AboutSpool));
+        commands.insert(commands.len() - 1, cmd("About PeakMail", "", AboutPeakMail));
     }
     commands
 }

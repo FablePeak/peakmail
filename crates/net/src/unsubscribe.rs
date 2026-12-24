@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use anyhow::{Result, bail};
-use spool_core::{
+use peakmail_core::{
     Address,
     draft::Draft,
     unsubscribe::{Method, ONE_CLICK_BODY},

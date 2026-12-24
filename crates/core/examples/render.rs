@@ -1,8 +1,8 @@
 //! Dumps how a message body parses, for looking at real mail that renders wrong.
 //!
-//! Usage: cargo run -p spool-core --example render -- <file.html> [--plain]
+//! Usage: cargo run -p peakmail-core --example render -- <file.html> [--plain]
 
-use spool_core::html::{Block, Source, body_to_blocks};
+use peakmail_core::html::{Block, Source, body_to_blocks};
 
 fn main() {
     let mut args = std::env::args().skip(1);

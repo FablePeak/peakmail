@@ -1,7 +1,7 @@
 #!/bin/sh
-# Builds Spool and packs it for other people's Linux machines:
+# Builds PeakMail and packs it for other people's Linux machines:
 #
-#   target/spool-linux-<x86_64|aarch64>.tar.gz
+#   target/peakmail-linux-<x86_64|aarch64>.tar.gz
 #
 # Run by .github/workflows/release-linux.yml. Where it is built matters: the
 # binary needs at least the glibc it was linked against, so a release is built
@@ -9,18 +9,18 @@
 set -eu
 
 cd "$(dirname "$0")/.."
-id=com.joedesigns.spool
-name=spool-linux-$(uname -m)
+id=com.fablepeak.peakmail
+name=peakmail-linux-$(uname -m)
 out=target/$name
 
 # With its own OpenSSL: Arch is on 4 while Debian and Fedora are on 3, and a
 # binary linked to one does not start beside the other.
-cargo build --release --locked -p spool --features static-openssl
+cargo build --release --locked -p peakmail --features static-openssl
 
 rm -rf "$out"
 mkdir -p "$out"
-strip -o "$out/spool" target/release/spool
-cp crates/app/icons/spool.png "$out/$id.png"
+strip -o "$out/peakmail" target/release/peakmail
+cp crates/app/icons/peakmail.png "$out/$id.png"
 cp "packaging/linux/$id.desktop" LICENSE "$out/"
 tar -C target -czf "target/$name.tar.gz" "$name"
 echo "target/$name.tar.gz"

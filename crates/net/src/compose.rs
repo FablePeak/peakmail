@@ -6,7 +6,7 @@
 //! applied only when they are needed, so a plain ASCII message stays readable
 //! in a raw dump — which is what makes this layer debuggable at all.
 
-use spool_core::{
+use peakmail_core::{
     Address,
     draft::{Draft, html_body, sends_html},
     format_rfc5322_date,
@@ -286,7 +286,7 @@ fn write_related(out: &mut String, html: &str, pictures: &[Inline], message_id: 
 /// base64 or quoted-printable, so neither can contain this line.
 fn boundary_for(message_id: &str) -> String {
     let unique = message_id.split('@').next().unwrap_or(message_id);
-    format!("=_spool_{unique}")
+    format!("=_peakmail_{unique}")
 }
 
 /// `Content-Disposition`, with the file name encoded if it needs it.
@@ -504,7 +504,7 @@ fn quoted_printable(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spool_core::{
+    use peakmail_core::{
         Address,
         draft::{Attached, Format},
     };
@@ -548,7 +548,7 @@ mod tests {
             0,
         );
 
-        assert!(rendered.contains("Content-Type: multipart/mixed; boundary=\"=_spool_unique\""));
+        assert!(rendered.contains("Content-Type: multipart/mixed; boundary=\"=_peakmail_unique\""));
         // The note is still the first part, and still readable.
         assert!(rendered.contains("Content-Type: text/plain; charset=utf-8"));
         assert!(rendered.contains("Looks good."));
@@ -556,12 +556,12 @@ mod tests {
         assert!(rendered.contains("Content-Type: application/pdf; name=\"q3.pdf\""));
         assert!(rendered.contains("Content-Transfer-Encoding: base64"));
         assert!(rendered.contains("Content-Disposition: attachment; filename=\"q3.pdf\""));
-        assert!(rendered.trim_end().ends_with("--=_spool_unique--"), "closing boundary");
+        assert!(rendered.trim_end().ends_with("--=_peakmail_unique--"), "closing boundary");
 
         // The bytes come back out of it, which is the only thing that
         // ultimately matters.
         let part = rendered
-            .split("--=_spool_unique")
+            .split("--=_peakmail_unique")
             .find(|part| part.contains("q3.pdf"))
             .expect("the attachment part");
         let encoded: String = part
@@ -878,20 +878,20 @@ mod tests {
         d.body = "Hello **Ana**".into();
         let rendered = render(&d, "abc@example.com", 0);
 
-        assert!(rendered.contains("Content-Type: multipart/alternative; boundary=\"=_spool_abc_alt\""), "{rendered}");
+        assert!(rendered.contains("Content-Type: multipart/alternative; boundary=\"=_peakmail_abc_alt\""), "{rendered}");
         let text = rendered.find("Content-Type: text/plain").expect("a text version");
         let html = rendered.find("Content-Type: text/html").expect("an HTML version");
         assert!(text < html, "text first, so a client that reads HTML shows the HTML");
         assert!(rendered.contains("Hello **Ana**"), "the text version is what was typed");
         assert!(rendered.contains("<strong>Ana</strong>"), "{rendered}");
-        assert!(rendered.contains("--=_spool_abc_alt--"), "the alternative is closed");
+        assert!(rendered.contains("--=_peakmail_abc_alt--"), "the alternative is closed");
     }
 
     #[test]
     fn a_text_message_signed_in_html_carries_both_versions() {
         let signature = "<div style=\"color: #a684ff;\"><b>Luna Seemann</b></div>";
         let mut d = draft();
-        d.body = spool_core::draft::sign("Hello", signature);
+        d.body = peakmail_core::draft::sign("Hello", signature);
         d.signature_html = Some(signature.into());
         let rendered = render(&d, "abc@example.com", 0);
 

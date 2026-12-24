@@ -1,13 +1,13 @@
 [Desktop Entry]
 Type=Application
-Name=Spool
+Name=PeakMail
 GenericName=Mail Client
 Comment=Mail, from the keyboard
-Icon=com.joedesigns.spool
-Exec=spool %u
+Icon=com.fablepeak.peakmail
+Exec=peakmail %u
 Terminal=false
 Categories=Network;Email;
 Keywords=email;mail;imap;gmail;
 MimeType=x-scheme-handler/mailto;
 StartupNotify=true
-StartupWMClass=com.joedesigns.spool
+StartupWMClass=com.fablepeak.peakmail

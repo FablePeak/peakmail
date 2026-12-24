@@ -5,6 +5,41 @@ A section here for a version, if there is one, is its release notes;
 notes are the commit subjects since the last tag. Write for someone who has the
 app and not the source: what changed for them, not which files moved.
 
+## Unreleased
+
+**PeakMail.** This is the first version under a new name. It is based on
+[wes/spool](https://github.com/wes/spool); everything from 0.1.20 down is
+Spool's own history, kept as it was written.
+
+**It runs on Windows.** Passwords and sign-ins are encrypted to your Windows
+account, and your mail and settings live in the usual Windows folders.
+
+**A new look.** A command bar across the top, folders on the left, messages
+with the sender's badge and a preview, and a reading pane made of cards, in a
+light and a dark theme. It is drawn by Longbridge's Native Shell instead of
+gpui.
+
+**English and Vietnamese.** Choose in Settings → General → Appearance; the
+change shows at once.
+
+**Fixed:**
+
+- Answers written between the quoted lines of an HTML message, and cuts made to
+  the quote, now reach everybody. Before, most readers saw the original whole.
+- A saved draft that was opened and closed again unchanged is no longer deleted,
+  and a message sent as it came, such as a quick reply, is kept if sending fails.
+- Undoing a move of a conversation brings all of it back, not only its newest
+  message.
+- Starring a conversation or marking it read leaves the other flags of its
+  messages alone.
+- A message to a group is not thrown away without asking when its window or
+  PeakMail is closed.
+- Saved attachments get names Windows accepts and are marked as coming from the
+  internet, so Windows warns before running one.
+
+**Gone:** the web view reader and rich HTML editor on macOS, the animation when
+a message is sent, dragging attachments out of the window, and `--bench`.
+
 ## 0.1.20
 
 **Clients moves to the foot of the sidebar.** The Clients button now sits next

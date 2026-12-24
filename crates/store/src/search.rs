@@ -9,7 +9,7 @@
 //! So an operator this file does not recognise is not rejected; it falls
 //! through and becomes ordinary search text. `chore:` searches for "chore".
 
-use spool_core::{Flags, unix_from_civil};
+use peakmail_core::{Flags, unix_from_civil};
 use rusqlite::types::Value;
 
 /// A parsed search box: the free text, and everything used to narrow it.

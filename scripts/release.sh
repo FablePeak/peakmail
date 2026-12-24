@@ -1,6 +1,6 @@
 #!/bin/bash
 # Cuts a release from this Mac: the version, the notes, a signed and notarized
-# disk image, the tag, and the release on this repository, wes/spool.
+# disk image, the tag, and the release on this repository, FablePeak/peakmail.
 #
 #   scripts/release.sh
 #
@@ -12,12 +12,12 @@
 # Needs, once per machine (see RELEASING.md):
 #   - the Developer ID certificate in the keychain,
 #   - notarization credentials saved as a keychain profile:
-#       xcrun notarytool store-credentials spool \
+#       xcrun notarytool store-credentials peakmail \
 #           --apple-id <your-apple-id> --team-id ULMVR3KWCR
 #   - the Google OAuth client, in the keychain (see scripts/package.sh),
-#   - gh, logged in as someone who can write to wes/spool.
+#   - gh, logged in as someone who can write to FablePeak/peakmail.
 #
-# SPOOL_IDENTITY and NOTARY_PROFILE override the identity and profile.
+# PEAKMAIL_IDENTITY and NOTARY_PROFILE override the identity and profile.
 #
 # The version lives in three places and they have to agree — Cargo.toml (the
 # DMG's name and what the updater compares), Info.plist (what the Finder
@@ -30,7 +30,7 @@ cd "$(dirname "$0")/.."
 
 PLIST=crates/app/bundle/Info.plist
 BRANCH=master
-RELEASES_REPO=wes/spool
+RELEASES_REPO=FablePeak/peakmail
 TEAM=ULMVR3KWCR
 
 bold() { printf '\033[1m%s\033[0m\n' "$*"; }
@@ -51,19 +51,19 @@ export PATH="$HOME/.cargo/bin:$PATH"
 # The team is pinned, not just "a Developer ID": installed copies refuse an
 # update signed by anyone else, so a release signed with the wrong one of
 # several certificates is a release nobody can install.
-IDENTITY=${SPOOL_IDENTITY:-$(security find-identity -v -p codesigning \
+IDENTITY=${PEAKMAIL_IDENTITY:-$(security find-identity -v -p codesigning \
     | grep -o "\"Developer ID Application: [^\"]*($TEAM)\"" | head -1 | tr -d '"' || true)}
 [ -n "$IDENTITY" ] || fail "No \"Developer ID Application: … ($TEAM)\" certificate in the keychain."
 
-PROFILE=${NOTARY_PROFILE:-spool}
+PROFILE=${NOTARY_PROFILE:-peakmail}
 xcrun notarytool history --keychain-profile "$PROFILE" >/dev/null 2>&1 ||
     fail "No working notarization profile called \"$PROFILE\". Save one with:
   xcrun notarytool store-credentials $PROFILE --apple-id <your-apple-id> --team-id $TEAM"
 
 # Checked here as well as in package.sh, so a missing client is found before
 # the questions rather than after them.
-if [ -z "${SPOOL_GOOGLE_CLIENT_ID:-}" ] &&
-    ! security find-generic-password -s spool-release -a google-client-id >/dev/null 2>&1; then
+if [ -z "${PEAKMAIL_GOOGLE_CLIENT_ID:-}" ] &&
+    ! security find-generic-password -s peakmail-release -a google-client-id >/dev/null 2>&1; then
     fail "No Google OAuth client for the build. Save it in the keychain — see the top of scripts/package.sh."
 fi
 
@@ -94,7 +94,7 @@ published() { gh release view "v$1" --repo "$RELEASES_REPO" >/dev/null 2>&1; }
 
 # --- which version ----------------------------------------------------------
 
-bold "Spool is at $current."
+bold "PeakMail is at $current."
 options=()
 if tagged "$current" && ! published "$current"; then
     # Tagged, and the build or the publish after it never finished. Built
@@ -150,7 +150,7 @@ notes=$(awk -v v="## $next" '$0 == v { on = 1; next } on && /^## / { exit } on' 
 if [ -z "$(printf '%s' "$notes" | tr -d '[:space:]')" ]; then
     last=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)
     notes=$(git log --no-merges --format='- %s' ${last:+"$last..HEAD"} | grep -v '^- Release [0-9]' || true)
-    [ -n "$notes" ] || notes="Spool $next."
+    [ -n "$notes" ] || notes="PeakMail $next."
 fi
 
 # --- what is about to happen ------------------------------------------------
@@ -163,9 +163,9 @@ bold "About to:"
 [ "$next" = "$current" ] || echo "  • set the version to $next in Cargo.toml, Cargo.lock and Info.plist"
 echo "  • build both architectures, sign as $IDENTITY, and notarize (about 10–15 minutes)"
 tagged "$next" || echo "  • commit \"Release $next\" (if anything changed), tag v$next, push both"
-echo "  • publish Spool-$next.dmg (and a copy as Spool.dmg) to $RELEASES_REPO — installed copies are offered it"
+echo "  • publish PeakMail-$next.dmg (and a copy as PeakMail.dmg) to $RELEASES_REPO — installed copies are offered it"
 if [ -n "$linux_tag" ]; then
-    echo "  • tag $linux_tag, which builds and publishes Spool for Linux as a prerelease, and wait for it"
+    echo "  • tag $linux_tag, which builds and publishes PeakMail for Linux as a prerelease, and wait for it"
 else
     echo "  • no Linux release: nothing Linux builds from has changed since $last_linux"
 fi
@@ -195,9 +195,9 @@ if [ "$next" != "$current" ]; then
     cargo metadata --format-version 1 >/dev/null
 fi
 
-bold "Building and notarizing Spool ${next}…"
-SPOOL_IDENTITY="$IDENTITY" NOTARY_PROFILE="$PROFILE" scripts/package.sh
-dmg=target/Spool-$next.dmg
+bold "Building and notarizing PeakMail ${next}…"
+PEAKMAIL_IDENTITY="$IDENTITY" NOTARY_PROFILE="$PROFILE" scripts/package.sh
+dmg=target/PeakMail-$next.dmg
 [ -f "$dmg" ] || fail "The build finished without $dmg."
 
 # What an installed copy checks before it will update to this, checked here
@@ -211,7 +211,7 @@ if ! tagged "$next"; then
     git add Cargo.toml Cargo.lock "$PLIST" CHANGELOG.md
     git diff --cached --quiet || git commit -q -m "Release $next"
     committed=1
-    git tag -a "v$next" -m "Spool $next"
+    git tag -a "v$next" -m "PeakMail $next"
     git push -q origin "$BRANCH"
     git push -q origin "v$next"
     bold "Pushed v$next."
@@ -224,20 +224,20 @@ fi
 notes_file=$(mktemp)
 printf '%s\n' "$notes" >"$notes_file"
 # The same disk image a second time under a name that never changes, so
-# https://github.com/$RELEASES_REPO/releases/latest/download/Spool.dmg is always
+# https://github.com/$RELEASES_REPO/releases/latest/download/PeakMail.dmg is always
 # the newest build. The versioned one goes first: it is the one the updater
 # finds.
-latest=target/Spool.dmg
+latest=target/PeakMail.dmg
 cp "$dmg" "$latest"
 gh release create "v$next" "$dmg" "$latest" \
     --repo "$RELEASES_REPO" \
-    --title "Spool $next" \
+    --title "PeakMail $next" \
     --notes-file "$notes_file" \
     --latest
 rm -f "$notes_file"
 
-bold "Spool $next is out: https://github.com/$RELEASES_REPO/releases/tag/v$next"
-echo "Latest download: https://github.com/$RELEASES_REPO/releases/latest/download/Spool.dmg"
+bold "PeakMail $next is out: https://github.com/$RELEASES_REPO/releases/tag/v$next"
+echo "Latest download: https://github.com/$RELEASES_REPO/releases/latest/download/PeakMail.dmg"
 
 # --- Linux ------------------------------------------------------------------
 
@@ -245,9 +245,9 @@ echo "Latest download: https://github.com/$RELEASES_REPO/releases/latest/downloa
 # copies are offered, and a Linux build that fails should not hold it back.
 # The workflow publishes the CHANGELOG section for this version as its notes.
 if [ -n "$linux_tag" ]; then
-    git tag -a "$linux_tag" -m "Spool for Linux $next beta $beta"
+    git tag -a "$linux_tag" -m "PeakMail for Linux $next beta $beta"
     git push -q origin "$linux_tag"
-    bold "Pushed $linux_tag. Building Spool for Linux…"
+    bold "Pushed $linux_tag. Building PeakMail for Linux…"
 
     run=
     for _ in $(seq 1 30); do
@@ -262,7 +262,7 @@ if [ -n "$linux_tag" ]; then
         exit 1
     fi
     if gh run watch "$run" --repo "$RELEASES_REPO" --exit-status --interval 30 >/dev/null; then
-        bold "Spool for Linux is out: https://github.com/$RELEASES_REPO/releases/tag/$linux_tag"
+        bold "PeakMail for Linux is out: https://github.com/$RELEASES_REPO/releases/tag/$linux_tag"
     else
         # The Mac release stands. The tag can be deleted and pushed again
         # once whatever broke is fixed.

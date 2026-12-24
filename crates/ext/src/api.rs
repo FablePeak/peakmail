@@ -15,7 +15,7 @@
 
 use std::fmt;
 
-use spool_core::{Flags, MailboxId, MessageId};
+use peakmail_core::{Flags, MailboxId, MessageId};
 
 /// The longest any single string from an extension may be.
 ///

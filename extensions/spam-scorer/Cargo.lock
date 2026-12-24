@@ -95,6 +95,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "peakmail-extension"
+version = "0.1.0"
+dependencies = [
+ "wit-bindgen",
+]
+
+[[package]]
 name = "prettyplease"
 version = "0.2.37"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -175,16 +182,9 @@ dependencies = [
 name = "spam-scorer"
 version = "0.1.0"
 dependencies = [
+ "peakmail-extension",
  "serde",
  "serde_json",
- "spool-extension",
-]
-
-[[package]]
-name = "spool-extension"
-version = "0.1.0"
-dependencies = [
- "wit-bindgen",
 ]
 
 [[package]]

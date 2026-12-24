@@ -1,5 +1,5 @@
 [package]
-name = "spool-net"
+name = "peakmail-net"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,8 +10,8 @@ license.workspace = true
 static-openssl = ["async-native-tls/vendored"]
 
 [dependencies]
-spool-core.workspace = true
-spool-store.workspace = true
+peakmail-core.workspace = true
+peakmail-store.workspace = true
 anyhow.workspace = true
 log.workspace = true
 serde.workspace = true
@@ -29,8 +29,8 @@ mail-parser = "0.11"
 version = "0.61"
 features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Threading"]
 
-# The desktop keyring, through the Secret Service. The features are gpui's own,
-# so this is the copy it already builds rather than a second one.
+# The desktop keyring, through the Secret Service. Only what
+# reading and writing a password needs.
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.oo7]
 version = "0.5"
 default-features = false

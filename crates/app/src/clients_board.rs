@@ -19,7 +19,7 @@ use std::collections::HashMap;
 
 use crate::ui::prelude::*;
 use crate::ui::{AnyElement, Context, Div, Entity, FontWeight, Hsla, SharedString, Stateful, Window, div, px};
-use spool_store::book::{Client, Stage, StageKind};
+use peakmail_store::book::{Client, Stage, StageKind};
 
 use crate::{
     actions::Confirm,
@@ -239,7 +239,7 @@ impl ClientsWindow {
 
     /// The name over one of the stacked boards, and the way into editing it.
     fn render_section_heading(&mut self, book: &str, cards: usize, theme: &Theme, cx: &mut Context<Self>) -> Div {
-        let account = self.accounts.iter().find(|a| spool_core::address::normalize(&a.email) == book).cloned();
+        let account = self.accounts.iter().find(|a| peakmail_core::address::normalize(&a.email) == book).cloned();
         let label: SharedString = match book {
             "" => tr("Shared stages").into(),
             book => book.to_string().into(),
@@ -582,6 +582,10 @@ impl ClientsWindow {
         let sharing = sheet.sharing;
         let new_name = sheet.new_name.clone();
         let new_focused = new_name.read(cx).focus_handle.is_focused(window);
+        let fields: Vec<_> = std::iter::once(&new_name)
+            .chain(renaming.as_ref().map(|(_, input)| input))
+            .map(|input| input.read(cx).focus_handle.clone())
+            .collect();
 
         let mut on_stage: HashMap<i64, usize> = HashMap::new();
         for client in self.snapshot.clients.iter().filter(|c| !c.hidden) {
@@ -595,7 +599,7 @@ impl ClientsWindow {
             .accounts
             .iter()
             .filter(|a| !hidden.contains(&a.id))
-            .map(|a| spool_core::address::normalize(&a.email))
+            .map(|a| peakmail_core::address::normalize(&a.email))
             .filter(|email| clients::pipeline_key(&self.snapshot, email).is_empty())
             .collect();
 
@@ -768,7 +772,7 @@ impl ClientsWindow {
                         let filter = this
                             .accounts
                             .iter()
-                            .find(|a| spool_core::address::normalize(&a.email) == book)
+                            .find(|a| peakmail_core::address::normalize(&a.email) == book)
                             .map(|a| clients::BookFilter { email: book.clone(), account: Some(a.id) });
                         let on_board: Vec<i64> = this
                             .entries
@@ -814,7 +818,7 @@ impl ClientsWindow {
         });
 
         div()
-            .key_context("ClientField")
+            .form("ClientField", fields)
             .on_action(cx.listener(|this, _: &Confirm, window, cx| this.stages_confirm(window, cx)))
             .flex()
             .flex_col()

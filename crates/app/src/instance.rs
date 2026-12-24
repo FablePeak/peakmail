@@ -1,4 +1,4 @@
-//! One Spool per mailbox, on the desktops that do not see to it themselves.
+//! One PeakMail per mailbox, on the desktops that do not see to it themselves.
 //!
 //! The Mac starts an app once: opening it again, or clicking an email link
 //! while it runs, is a message to the copy already running. Linux starts a
@@ -42,7 +42,7 @@ fn claim_at(path: &Path, links: &[String]) -> Start {
             Ok(()) => return Start::HandedOver,
             // Listening but not answering is a copy on its way out. Better
             // two copies for a moment than a click that does nothing.
-            Err(e) => log::warn!("another Spool did not take the links: {e}"),
+            Err(e) => log::warn!("another PeakMail did not take the links: {e}"),
         }
     }
 
@@ -61,7 +61,7 @@ fn claim_at(path: &Path, links: &[String]) -> Start {
 
     let (sender, receiver) = smol::channel::unbounded();
     std::thread::Builder::new()
-        .name("spool-instance".into())
+        .name("peakmail-instance".into())
         .spawn(move || {
             for stream in listener.incoming().flatten() {
                 let links: Vec<String> = BufReader::new(stream)
@@ -90,20 +90,20 @@ fn hand_over(mut stream: UnixStream, links: &[String]) -> std::io::Result<()> {
 ///
 /// In the runtime directory, which is private to this user and emptied at
 /// log out, and named for the store by a hash of its path, which every
-/// version of Spool works out the same way.
+/// version of PeakMail works out the same way.
 fn socket_path(store: &Path) -> PathBuf {
-    // `--db mail.db` and `--db ~/.local/share/spool/mail.db` are one store.
+    // `--db mail.db` and `--db ~/.local/share/peakmail/mail.db` are one store.
     // A store that is not there yet has only the one name anyway.
     let store = std::fs::canonicalize(store).unwrap_or_else(|_| store.to_path_buf());
     let dir = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| spool_core::paths::data_dir());
-    dir.join(format!("spool-{:016x}.sock", fnv1a(store.as_os_str().as_encoded_bytes())))
+        .unwrap_or_else(|| peakmail_core::paths::data_dir());
+    dir.join(format!("peakmail-{:016x}.sock", fnv1a(store.as_os_str().as_encoded_bytes())))
 }
 
 /// FNV-1a: stable across Rust versions, unlike the standard library's hasher,
-/// so two different builds of Spool agree on where to find each other.
+/// so two different builds of PeakMail agree on where to find each other.
 fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3))
 }
@@ -114,7 +114,7 @@ mod tests {
 
     /// A directory of its own for each test, so they can run side by side.
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("spool-instance-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("peakmail-instance-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -123,7 +123,7 @@ mod tests {
     #[test]
     fn a_second_copy_hands_its_links_to_the_first() {
         let dir = scratch("handover");
-        let socket = dir.join("spool.sock");
+        let socket = dir.join("peakmail.sock");
 
         let Start::First(arrived) = claim_at(&socket, &[]) else { panic!("the first copy was told to hand over") };
 
@@ -144,7 +144,7 @@ mod tests {
     #[test]
     fn a_socket_left_behind_by_a_copy_that_has_gone_is_taken_over() {
         let dir = scratch("stale");
-        let socket = dir.join("spool.sock");
+        let socket = dir.join("peakmail.sock");
         // What a copy that crashed leaves: the file, and nobody listening.
         drop(UnixListener::bind(&socket).unwrap());
         assert!(socket.exists());

@@ -22,7 +22,7 @@ pub mod triage;
 use search::Search;
 
 use anyhow::{Context as _, Result};
-use spool_core::{
+use peakmail_core::{
     Account, AccountId, Address, Attachment, Body, Envelope, Flags, Group, InlineImage, Mailbox,
     MailboxId, MailboxRole, MessageId, ThreadId, address,
     draft::{Attached, Draft},
@@ -1125,7 +1125,7 @@ impl Store {
     ///
     /// Answers for the parsed headers that have a column and for nothing else.
     /// A name it does not know is `None`, which means "never kept" and which a
-    /// caller cannot tell from "was not there" — Spool stores parsed mail
+    /// caller cannot tell from "was not there" — PeakMail stores parsed mail
     /// rather than raw source, and that is the honest extent of it.
     ///
     /// Separate from [`Store::body`] because the common question — is this a
@@ -1292,6 +1292,38 @@ impl Store {
         tx.execute("UPDATE messages SET flags = ?2 WHERE id = ?1", params![id.0, flags.0])?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Turns flags on and off on one message, leaving its others as they are,
+    /// and queues the result for IMAP.
+    ///
+    /// What a change to a whole conversation needs: its messages do not share
+    /// one set of flags, and writing the newest one's over the rest would
+    /// drop a star from one and claim an answer to another.
+    pub fn change_flags(&self, id: MessageId, set: u32, clear: u32) -> Result<()> {
+        let mut this = self.lock();
+        let tx = this.conn.transaction()?;
+        let Some(flags) = tx
+            .query_row("SELECT flags FROM messages WHERE id = ?1", [id.0], |r| r.get::<_, u32>(0))
+            .optional()?
+        else {
+            return Ok(());
+        };
+        let flags = Flags((flags | set) & !clear);
+        Store::queue_flags(&tx, id, flags)?;
+        tx.execute("UPDATE messages SET flags = ?2 WHERE id = ?1", params![id.0, flags.0])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The folder a message is in, if it is still here.
+    pub fn mailbox_of(&self, id: MessageId) -> Result<Option<MailboxId>> {
+        let this = self.lock();
+        Ok(this
+            .conn
+            .query_row("SELECT mailbox_id FROM messages WHERE id = ?1", [id.0], |r| r.get(0))
+            .optional()?
+            .map(MailboxId))
     }
 
     /// Writes flags down without telling the server.
@@ -1522,7 +1554,7 @@ impl Store {
                             .collect::<Vec<_>>(),
                         replying_to: replying_to.map(MessageId),
                         forwarding: forwarding.map(MessageId),
-                        format: spool_core::draft::Format::parse(&format),
+                        format: peakmail_core::draft::Format::parse(&format),
                         quoted_html,
                         html,
                         signature_html: None,
@@ -2824,13 +2856,13 @@ fn same_folder(a: &str, b: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use spool_core::unix_from_civil;
+    use peakmail_core::unix_from_civil;
 
     use super::*;
 
     #[test]
     fn a_draft_survives_reopening_the_database() {
-        let dir = std::env::temp_dir().join(format!("spool-draft-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("peakmail-draft-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("drafts.db");
         let _ = std::fs::remove_file(&path);
@@ -2850,9 +2882,9 @@ mod tests {
             forwarding: Some(MessageId(9)),
             // Sent as HTML, with the original's formatting to go under it —
             // both of which a reopened draft has to remember.
-            format: spool_core::draft::Format::Html,
+            format: peakmail_core::draft::Format::Html,
             quoted_html: Some("<div>On Monday, Ana wrote:</div><blockquote><p>Hi</p></blockquote>".into()),
-            html: Some("<div id=\"spool-writing\"><p><b>Yes</b></p></div>".into()),
+            html: Some("<div id=\"peakmail-writing\"><p><b>Yes</b></p></div>".into()),
             signature_html: None,
             attachments: vec![
                 Attached::new("q3.pdf", vec![1, 2, 3, 4, 5]),
@@ -2992,7 +3024,7 @@ mod tests {
 
     #[test]
     fn an_older_database_migrates_forward_without_losing_its_mail() {
-        let dir = std::env::temp_dir().join(format!("spool-migrate-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("peakmail-migrate-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("old.db");
         let _ = std::fs::remove_file(&path);
@@ -3833,7 +3865,7 @@ mod tests {
 
         let mut local = message(sent, account, 1, "Re: the proposal");
         local.uid = None;
-        local.rfc_message_id = "<ours@spool.local>".into();
+        local.rfc_message_id = "<ours@peakmail.local>".into();
         local.to = vec![Address::new("Bo Chen", "bo@example.com")];
         local.date = 1_700_000_500;
         store.ingest(&[local.clone()]).unwrap();
@@ -4254,7 +4286,7 @@ mod tests {
 
     #[test]
     fn the_list_reader_sees_what_the_store_writes() {
-        let dir = std::env::temp_dir().join(format!("spool-reader-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("peakmail-reader-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("reader.db");
         for suffix in ["", "-wal", "-shm"] {
@@ -4324,7 +4356,7 @@ mod tests {
 
     #[test]
     fn threads_survive_reopening_the_database() {
-        let dir = std::env::temp_dir().join(format!("spool-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("peakmail-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("threads.db");
         let _ = std::fs::remove_file(&path);

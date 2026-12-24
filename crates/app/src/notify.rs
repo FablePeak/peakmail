@@ -10,7 +10,7 @@
 //! is *filed* into are not the folder it arrives in, and a first sync of two
 //! thousand messages must not become two thousand banners.
 
-use spool_net::Arrival;
+use peakmail_net::Arrival;
 
 /// What one banner says.
 ///
@@ -180,7 +180,7 @@ async fn post_over_dbus(banners: &[Banner]) -> zbus::Result<()> {
             Some("org.freedesktop.Notifications"),
             "Notify",
             &(
-                "Spool",
+                "PeakMail",
                 // Nothing to replace: each message is a banner of its own.
                 0u32,
                 crate::frame::APP_ID,
@@ -280,12 +280,12 @@ mod tests {
         assert_eq!(escape_markup("Q&A: <b>not bold</b>"), "Q&amp;A: &lt;b&gt;not bold&lt;/b&gt;");
     }
 
-    /// Posts a real one. Only with `SPOOL_TEST_NOTIFY=1`, and a desktop to
+    /// Posts a real one. Only with `PEAKMAIL_TEST_NOTIFY=1`, and a desktop to
     /// show it, since it lands on somebody's screen.
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     #[test]
     fn a_banner_reaches_the_desktop() {
-        if std::env::var_os("SPOOL_TEST_NOTIFY").is_none() {
+        if std::env::var_os("PEAKMAIL_TEST_NOTIFY").is_none() {
             return;
         }
         let banner = Banner { title: "Ana Ruiz".into(), body: "Q&A <tomorrow>".into() };

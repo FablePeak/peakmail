@@ -4,7 +4,7 @@
 //! which loops forever is interrupted rather than waited for. This is what that
 //! promise is tested against.
 
-use spool_extension::{CommandContext, Effect, Extension, export_extension};
+use peakmail_extension::{CommandContext, Effect, Extension, export_extension};
 
 struct Runaway;
 

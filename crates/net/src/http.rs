@@ -53,7 +53,7 @@ pub async fn post_form(host: &str, path: &str, fields: &[(&str, &str)]) -> Resul
     let request = format!(
         "POST {path} HTTP/1.1\r\n\
          Host: {host}\r\n\
-         User-Agent: spool/{version}\r\n\
+         User-Agent: peakmail/{version}\r\n\
          Content-Type: application/x-www-form-urlencoded\r\n\
          Content-Length: {length}\r\n\
          Accept: application/json\r\n\
@@ -94,7 +94,7 @@ pub async fn post_form_to(url: &str, fields: &[(&str, &str)]) -> Result<u16> {
     let request = format!(
         "POST {target} HTTP/1.1\r\n\
          Host: {host}\r\n\
-         User-Agent: spool/{version}\r\n\
+         User-Agent: peakmail/{version}\r\n\
          Content-Type: application/x-www-form-urlencoded\r\n\
          Content-Length: {length}\r\n\
          Accept-Encoding: identity\r\n\
@@ -259,7 +259,7 @@ async fn get_once(url: &Url, accept: &str, max_bytes: usize) -> Result<RawRespon
     let request = format!(
         "GET {target} HTTP/1.1\r\n\
          Host: {host}\r\n\
-         User-Agent: spool/{version}\r\n\
+         User-Agent: peakmail/{version}\r\n\
          Accept: {accept}\r\n\
          Accept-Encoding: identity\r\n\
          Connection: close\r\n\
@@ -336,7 +336,7 @@ fn build_head(
     let mut head = format!(
         "{method} {target} HTTP/1.1\r\n\
          Host: {host}\r\n\
-         User-Agent: spool/{version}\r\n\
+         User-Agent: peakmail/{version}\r\n\
          Accept-Encoding: identity\r\n\
          Connection: close\r\n",
         target = url.target,
@@ -791,7 +791,7 @@ mod tests {
     /// Ignored by default because it needs the network. Fetching an image is
     /// the one path with no fixture that proves anything: redirects, chunked
     /// bodies and content sniffing all only show up against a live server.
-    /// Run with `cargo test -p spool-net -- --ignored`.
+    /// Run with `cargo test -p peakmail-net -- --ignored`.
     #[test]
     #[ignore = "requires network access"]
     fn a_real_image_url_comes_back_as_image_bytes() {
@@ -814,7 +814,7 @@ mod tests {
     /// test that would have caught the bug it exists for: the endpoint chunks
     /// its response even when asked to close the connection, and no amount of
     /// hand-written fixture bytes proves what a live server actually sends.
-    /// Run with `cargo test -p spool-net -- --ignored`.
+    /// Run with `cargo test -p peakmail-net -- --ignored`.
     #[test]
     #[ignore = "requires network access"]
     fn google_token_endpoint_returns_parseable_json() {

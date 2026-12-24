@@ -1,14 +1,16 @@
 //! A multi-line text field: NSH's native input, holding the message body, a
 //! signature or a note.
 
+use std::cell::RefCell;
 use std::ops::Range;
+use std::rc::Rc;
 
-use nsh_core::element::{self, Element as _, Interactive as _, IntoElement as _, Signal, Styled as _};
+use nsh_core::element::{self, Element as _, Interactive as _, IntoElement as _, Styled as _};
 
 use crate::ui::{
     AnyElement, App, Context, Embed, EventEmitter, FocusHandle, Focusable, Hsla, Image,
     ImageFormat, Pixels, SharedString, WeakEntity, byte_offset, field_colors, px, set_focused,
-    signal_for_app, spawn_local, utf16_range, with_app_soon,
+    spawn_local, utf16_range, with_app_soon,
 };
 
 /// Emitted on every content change, so an owner can react without polling.
@@ -48,12 +50,13 @@ pub struct TextArea {
     pub focus_handle: FocusHandle,
     content: SharedString,
     placeholder: SharedString,
-    value: Signal<String>,
     /// In bytes of `content`, as the field last reported it.
     selected: Range<usize>,
     style: AreaStyle,
     /// The height the field never goes under.
     min_height: f32,
+    /// Typed, and not yet in `content`: see `TextInput::typed`.
+    typed: Rc<RefCell<Option<String>>>,
     this: WeakEntity<TextArea>,
 }
 
@@ -69,10 +72,10 @@ impl TextArea {
             focus_handle,
             content: SharedString::default(),
             placeholder: placeholder.into(),
-            value: signal_for_app(String::new()),
             selected: 0..0,
             style: AreaStyle::default(),
             min_height: 80.,
+            typed: Rc::default(),
             this: cx.weak_entity(),
         }
     }
@@ -98,9 +101,10 @@ impl TextArea {
 
     /// Replaces the whole text.
     pub fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.typed.take();
         self.content = text.into();
         self.selected = self.content.len()..self.content.len();
-        self.value.set(self.content.to_string());
+        crate::ui::replace_text(&self.focus_handle, &self.content);
         cx.emit(AreaChanged);
         cx.notify();
     }
@@ -108,7 +112,11 @@ impl TextArea {
     /// What is selected, as byte offsets into [`Self::text`]. Empty when
     /// there is only a caret.
     pub fn selection(&self) -> Range<usize> {
-        self.selected.clone()
+        // The text can have changed since the field last said where its caret
+        // is, and an offset inside a letter is not one to cut at.
+        let start = crate::text_input::floor_boundary(&self.content, self.selected.start);
+        let end = crate::text_input::floor_boundary(&self.content, self.selected.end).max(start);
+        start..end
     }
 
     /// Selects a range, for an owner that has just put something there and
@@ -143,9 +151,11 @@ impl TextArea {
         let moved = self.this.clone();
         let pasted = self.this.clone();
 
+        let typed = self.typed.clone();
+
         let mut field = element::input()
             .multiline(true)
-            .value(self.value)
+            .default_value(self.content.to_string())
             .placeholder(self.placeholder.to_string())
             .placeholder_color(colors.placeholder)
             .caret_color(self.style.caret.unwrap_or(colors.caret))
@@ -155,15 +165,14 @@ impl TextArea {
             .flex_grow(1.)
             .min_h(px(self.min_height))
             .on_change(move |text: &str| {
-                let text = text.to_owned();
-                let changed = changed.clone();
+                typed.replace(Some(text.to_owned()));
+                let (changed, typed) = (changed.clone(), typed.clone());
                 with_app_soon(move |app: &mut App| {
                     let _ = changed.update(app, |area, cx| {
-                        if area.content.as_ref() == text {
+                        let Some(text) = typed.take().filter(|t| area.content.as_ref() != t) else {
                             return;
-                        }
-                        area.content = text.clone().into();
-                        area.value.set(text);
+                        };
+                        area.content = text.into();
                         cx.emit(AreaChanged);
                         cx.notify();
                     });
@@ -213,7 +222,7 @@ impl TextArea {
 
 impl Embed for TextArea {
     fn embed(&self) -> AnyElement {
-        self.field()
+        crate::ui::hearing(|| self.field())
     }
 }
 

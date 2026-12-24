@@ -1,4 +1,4 @@
-//! Which AI Spool asks, and asking it.
+//! Which AI PeakMail asks, and asking it.
 //!
 //! Two can be connected: ChatGPT, through the sign-in OpenAI's Codex app uses
 //! (`chatgpt`), and Claude, through an Anthropic API key (`claude`). Every
@@ -17,7 +17,7 @@ use crate::{chatgpt, claude};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
-    /// The first one Spool had, and what an install from before there was a
+    /// The first one PeakMail had, and what an install from before there was a
     /// choice was already using.
     #[default]
     ChatGpt,

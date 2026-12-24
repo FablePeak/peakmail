@@ -16,9 +16,9 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ui::{Context, Entity, Window};
-use spool_core::{Envelope, Flags, MailboxId, MailboxRole, MessageId};
-use spool_ext::{api::Effect, manifest::span_seconds, runtime::CommandContext};
-use spool_store::{Query, Scope};
+use peakmail_core::{Envelope, MailboxId, MailboxRole, MessageId};
+use peakmail_ext::{api::Effect, manifest::span_seconds, runtime::CommandContext};
+use peakmail_store::{Query, Scope};
 
 use crate::{
     actions::{Command, RunExtensionCommand, commands},
@@ -184,7 +184,7 @@ impl Workspace {
 
             if claimed.contains(&crate::keys::native(key)) {
                 log::info!(
-                    "`{}` asked for `{key}`, which Spool binds already — it is in the palette",
+                    "`{}` asked for `{key}`, which PeakMail binds already — it is in the palette",
                     contributed.qualified,
                 );
                 continue;
@@ -196,7 +196,7 @@ impl Workspace {
                 // The mailbox window only. A keystroke that reached the
                 // composer would fire an extension command over a half-written
                 // message.
-                Some("Spool"),
+                Some("PeakMail"),
             ));
         }
 
@@ -636,9 +636,8 @@ impl Workspace {
                 let envelope = self.envelopes.iter().find(|e| e.id == message)?;
                 // A flag in both is turned off, which is the more conservative
                 // reading and the one the contract promises.
-                let next = Flags((envelope.flags.0 | add.0) & !remove.0);
                 let ids = envelope.message_ids();
-                self.update_flags(message, &ids, next, cx);
+                self.update_flags(message, &ids, add.0 & !remove.0, remove.0, cx);
                 None
             }
             Effect::MoveTo { message, mailbox } => {
@@ -904,7 +903,7 @@ fn now() -> i64 {
 
 /// The fields for one row of a list setting, filled from `row`.
 fn list_row(
-    decl: &spool_ext::manifest::ConfigDecl,
+    decl: &peakmail_ext::manifest::ConfigDecl,
     row: &std::collections::BTreeMap<String, String>,
     cx: &mut Context<Workspace>,
 ) -> std::collections::BTreeMap<String, Entity<crate::text_input::TextInput>> {

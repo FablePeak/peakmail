@@ -1,6 +1,6 @@
-# Writing a Spool extension
+# Writing a PeakMail extension
 
-An extension is a WebAssembly component plus a manifest. Spool loads it in a
+An extension is a WebAssembly component plus a manifest. PeakMail loads it in a
 sandbox, calls it off the UI thread, and draws what it describes.
 
 `inbox-stats/` is a working example that uses every surface there is. It is
@@ -22,12 +22,12 @@ cargo new --lib my-extension
 crate-type = ["cdylib"]
 
 [dependencies]
-spool-extension = { path = "../sdk" }
+peakmail-extension = { path = "../sdk" }
 ```
 
 ```rust
 // src/lib.rs
-use spool_extension::{CommandContext, Effect, Extension, export_extension, host};
+use peakmail_extension::{CommandContext, Effect, Extension, export_extension, host};
 
 struct Mine;
 
@@ -42,7 +42,7 @@ export_extension!(Mine);
 ```
 
 ```toml
-# spool.toml
+# peakmail.toml
 [extension]
 id = "my-extension"
 name = "My Extension"
@@ -58,10 +58,10 @@ Then:
 
 ```
 scripts/build-extension.sh my-extension
-cp -r target/extensions/my-extension ~/.local/share/spool/extensions/
+cp -r target/extensions/my-extension ~/.local/share/peakmail/extensions/
 ```
 
-The directory name has to match the manifest's `id`. Spool checks, and refuses
+The directory name has to match the manifest's `id`. PeakMail checks, and refuses
 a directory that disagrees with the manifest inside it — two directories both
 calling themselves `my-extension` would share a storage namespace.
 
@@ -96,9 +96,9 @@ Each costs a capability. Calling one you did not declare is not an empty
 answer — the host refuses to start the extension at all, naming the function and
 the capability it needs. That check happens before any of your code runs.
 
-`host::header` answers only for the headers Spool keeps a column for
+`host::header` answers only for the headers PeakMail keeps a column for
 (`message-id`, `in-reply-to`, `references`, `from`, `to`, `cc`, `reply-to`,
-`subject`, `date`). Spool stores parsed mail, not raw source, so anything else
+`subject`, `date`). PeakMail stores parsed mail, not raw source, so anything else
 is `None` — and `None` means "never kept", which you cannot tell from "was not
 there".
 
@@ -112,7 +112,7 @@ the host has to carry it.
 Declare what you need:
 
 ```toml
-# spool.toml
+# peakmail.toml
 capabilities = ["storage"]      # required: settings arrive through your store
 
 [[config]]
@@ -128,7 +128,7 @@ title = "Model"
 default = "jev-latest"
 ```
 
-The values go in `config.toml`, beside `spool.toml` in the installed directory:
+The values go in `config.toml`, beside `peakmail.toml` in the installed directory:
 
 ```toml
 api-key = "sk-..."
@@ -237,7 +237,7 @@ matched against your own badges only — never another extension's.
 You do not. You return effects, and the host applies them:
 
 ```rust
-use spool_extension::{flags, Effect, MessageFlags};
+use peakmail_extension::{flags, Effect, MessageFlags};
 
 vec![
     flags::add(message_id, MessageFlags::FLAGGED),
@@ -257,7 +257,7 @@ children by index — because WIT has no recursive types. `ui::Builder` does the
 bookkeeping:
 
 ```rust
-use spool_extension::{ui, Emphasis, Tree};
+use peakmail_extension::{ui, Emphasis, Tree};
 
 fn render_panel(_: String) -> Tree {
     let mut panel = ui::Builder::new();
@@ -295,7 +295,7 @@ is https only, to hosts named in the manifest, and the host is resolved from the
 URL rather than matched as a string, so `https://declared.example@evil.example/`
 is a request to `evil.example` and is refused as one.
 
-On macOS, a signed Spool needs the
+On macOS, a signed PeakMail needs the
 `com.apple.security.cs.allow-unsigned-executable-memory` entitlement for any of
 this to run: compiling a component produces native code, and the hardened
 runtime kills a process that executes code nobody signed. `scripts/bundle.sh`
@@ -308,7 +308,7 @@ to switch off.
 
 ## The contract
 
-`crates/ext/wit/spool.wit` is the API, versioned as `spool:extension@0.2.0`. It
+`crates/ext/wit/peakmail.wit` is the API, versioned as `peakmail:extension@0.2.0`. It
 is commented and it is the file to read when this one is not enough.
 
 Before 1.0, a minor bump is a breaking change — the rule cargo applies to a

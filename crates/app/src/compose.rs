@@ -1,7 +1,7 @@
 //! The composer: writing and sending a message.
 //!
-//! The rules for *what* to send live in `spool_core::draft` and the rules for
-//! how to encode it live in `spool_net::compose`, both already tested without
+//! The rules for *what* to send live in `peakmail_core::draft` and the rules for
+//! how to encode it live in `peakmail_net::compose`, both already tested without
 //! a UI. This file is the part that needs a window: fields, focus, and the
 //! send, which is the only irreversible thing the app does.
 //!
@@ -26,12 +26,12 @@ use crate::ui::{
     AnyElement, App, Context, Entity, FocusHandle, Focusable, Hsla, MouseButton, Render, SharedString,
     Subscription, Task, WeakEntity, Window, WindowHandle, WindowSpec, div, open_window, px, svg,
 };
-use spool_core::{
+use peakmail_core::{
     Address, MessageId, assist, format_size,
     draft::{self, Attached, Draft, Format, Original, ReplyKind},
     format_date_long,
 };
-use spool_store::{Store, suggest::Suggestion};
+use peakmail_store::{Store, suggest::Suggestion};
 
 use crate::settings::Settings;
 
@@ -104,6 +104,9 @@ pub struct Composer {
     /// The HTML of what is being answered or passed on; see
     /// [`Draft::quoted_html`].
     quoted_html: Option<String>,
+    /// Opened from a draft that was already stored. Untouched then means
+    /// "as it was saved", not "never written", and it is kept.
+    resumed: bool,
     /// The body as edited in the HTML editor; see [`Draft::html`].
     html: Option<String>,
     /// The sending account's signature, when it is written in HTML; see
@@ -124,7 +127,7 @@ pub struct Composer {
     /// Tracked so an autosave can say so. Attachments are the largest thing on
     /// a draft and the autosave fires every few seconds while somebody types;
     /// rewriting them because a word changed is a stall in the one place this
-    /// app must not have one. See `spool_store::DraftFiles`.
+    /// app must not have one. See `peakmail_store::DraftFiles`.
     attachments_changed: bool,
 
     /// Whether Cc is showing. Hidden until asked for, because most messages
@@ -238,7 +241,7 @@ pub enum Recipients {
     To,
     Cc,
     /// Delivered to, and named nowhere: a blind copy is an envelope
-    /// recipient with no header of its own. See [`spool_net::compose`].
+    /// recipient with no header of its own. See [`peakmail_net::compose`].
     Bcc,
 }
 
@@ -366,7 +369,7 @@ impl Composer {
             bcc,
             subject,
             body,
-            remind: reminders.then_some(spool_core::follow_up::DEFAULT_WAIT),
+            remind: reminders.then_some(peakmail_core::follow_up::DEFAULT_WAIT),
             remind_chosen: false,
             reminders,
             from: draft.from.clone(),
@@ -393,6 +396,7 @@ impl Composer {
             // still untouched.
             opened: Draft { signature_html, ..draft.clone() },
             draft_id,
+            resumed: draft_id.is_some(),
             identities,
             picking_from: false,
             store,
@@ -417,6 +421,14 @@ impl Composer {
 
     /// Reads the fields back into a draft.
     fn draft(&self, cx: &App) -> Draft {
+        let body = self.body.read(cx).text().to_string();
+        // The original's own HTML goes under the reply only while its text is
+        // still there as it was put. Once somebody has answered between the
+        // lines or cut some of it, what they see is what has to be sent.
+        let quoted_html = self
+            .quoted_html
+            .clone()
+            .filter(|_| draft::quote_of(&body) == draft::quote_of(&self.opened.body));
         Draft {
             attachments: self.attachments.clone(),
             from: self.from.clone(),
@@ -424,13 +436,13 @@ impl Composer {
             cc: self.cc.read(cx).addresses(cx),
             bcc: self.bcc.read(cx).addresses(cx),
             subject: self.subject.read(cx).text().to_string(),
-            body: self.body.read(cx).text().to_string(),
+            body,
             in_reply_to: self.in_reply_to.clone(),
             references: self.references.clone(),
             replying_to: self.replying_to,
             forwarding: self.forwarding,
             format: self.format,
-            quoted_html: self.quoted_html.clone(),
+            quoted_html,
             html: match self.format {
                 Format::Html => self.html.clone(),
                 Format::Plain => None,
@@ -678,11 +690,19 @@ impl Composer {
         // opens with recipients, a quote and a signature already in it. Saving
         // one would mean opening the next session with "unsent draft" over a
         // message the user never wrote.
-        if self.untouched(cx) {
+        //
+        // One that came out of the store is another matter: it was written
+        // before, and closing it unchanged must not throw it away.
+        if !self.resumed && self.untouched(cx) {
             self.forget();
             return;
         }
+        self.write_down(cx);
+    }
 
+    /// Stores the message as it stands, written in or not.
+    fn write_down(&mut self, cx: &mut Context<Self>) {
+        self.save_task = None;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
@@ -691,8 +711,8 @@ impl Composer {
         // The first save writes everything; later ones write the files only
         // when they moved.
         let files = match self.attachments_changed || self.draft_id.is_none() {
-            true => spool_store::DraftFiles::Replace,
-            false => spool_store::DraftFiles::Unchanged,
+            true => peakmail_store::DraftFiles::Replace,
+            false => peakmail_store::DraftFiles::Unchanged,
         };
 
         match self.store.save_draft(self.draft_id, &self.draft(cx), now, files) {
@@ -803,8 +823,10 @@ impl Composer {
 
         // Written down before it leaves. If the machine loses power between
         // this line and the server's acceptance, the message is still a draft
-        // rather than nothing at all.
-        self.save_now(cx);
+        // rather than nothing at all. Even one nobody typed in — a quick reply
+        // sent as it came — because a send that fails has to leave something
+        // to send again.
+        self.write_down(cx);
 
         // Settled, so the window's close hook does not save it a second time
         // or hand it back to the mailbox as an abandoned draft.
@@ -1134,7 +1156,7 @@ impl Composer {
                                 assist::Tool::Proofread => tr("No mistakes found.").into(),
                                 _ => trf(
                                     "{provider} didn\u{2019}t suggest any changes to this.",
-                                    &[("provider", &spool_net::ai::provider().name())],
+                                    &[("provider", &peakmail_net::ai::provider().name())],
                                 ),
                             },
                             false,
@@ -1869,7 +1891,7 @@ impl Composer {
                             false => theme.text_faint,
                         })
                         .child(SharedString::from(match large {
-                            // Said plainly, and still sendable. Spool does not
+                            // Said plainly, and still sendable. PeakMail does not
                             // know what the server at the other end accepts.
                             true => trf(
                                 "{size} attached \u{2014} many servers refuse messages this large",
@@ -2341,8 +2363,8 @@ impl Workspace {
     /// to, with `nudge` written in when there is one. Never sends it.
     pub(crate) fn follow_up_on(
         &mut self,
-        envelope: spool_core::Envelope,
-        body: spool_core::Body,
+        envelope: peakmail_core::Envelope,
+        body: peakmail_core::Body,
         nudge: String,
         cx: &mut Context<Self>,
     ) {
@@ -2357,8 +2379,8 @@ impl Workspace {
     /// sanitized, when it was read as HTML; `None` answers in plain text.
     pub(crate) fn reply_to_message(
         &mut self,
-        envelope: spool_core::Envelope,
-        body: spool_core::Body,
+        envelope: peakmail_core::Envelope,
+        body: peakmail_core::Body,
         html: Option<String>,
         kind: ReplyKind,
         cx: &mut Context<Self>,
@@ -2370,8 +2392,8 @@ impl Workspace {
     /// above the quote and the signature.
     fn reply_written(
         &mut self,
-        envelope: spool_core::Envelope,
-        body: spool_core::Body,
+        envelope: peakmail_core::Envelope,
+        body: peakmail_core::Body,
         html: Option<String>,
         kind: ReplyKind,
         written: Option<String>,
@@ -2436,12 +2458,12 @@ impl Workspace {
     }
 
     /// Opens the message a `mailto:` link asked for — one clicked in a
-    /// browser or another app, with Spool as the app that opens them.
+    /// browser or another app, with PeakMail as the app that opens them.
     ///
     /// The caret goes to the first thing the link left blank, so a "contact
     /// us" link with only an address starts at the subject, and one that
     /// filled everything in starts at the writing.
-    pub(crate) fn compose_mailto(&mut self, mail: spool_core::mailto::Mailto, cx: &mut Context<Self>) {
+    pub(crate) fn compose_mailto(&mut self, mail: peakmail_core::mailto::Mailto, cx: &mut Context<Self>) {
         let Some(from) = self.sending_identity() else {
             self.say(tr("No account configured to send from"), cx);
             return;
@@ -2470,13 +2492,13 @@ impl Workspace {
     /// What executes or loads a document of its own is taken out; remote
     /// images are kept, because what the recipient's client loads is theirs to
     /// decide and a logo missing from their own message looks like breakage.
-    fn quotable_html(&self, body: &spool_core::Body) -> Option<String> {
+    fn quotable_html(&self, body: &peakmail_core::Body) -> Option<String> {
         let open = self.open.as_ref()?;
-        if open.source != spool_core::html::Source::Rich || body.html.trim().is_empty() {
+        if open.source != peakmail_core::html::Source::Rich || body.html.trim().is_empty() {
             return None;
         }
         let inline = crate::message_view::inline_data_urls(body);
-        Some(spool_core::sanitize::for_web_view(&body.html, spool_core::sanitize::Remote::Allowed, &inline))
+        Some(peakmail_core::sanitize::for_web_view(&body.html, peakmail_core::sanitize::Remote::Allowed, &inline))
     }
 
     pub fn open_forward(&mut self, cx: &mut Context<Self>) {
@@ -2665,12 +2687,19 @@ impl Workspace {
                         // reaching into it again is an error in the log.
                         let settled = composer.settled();
                         window.on_window_should_close(cx, move |_, cx| {
-                            if !settled.get() {
-                                attached
-                                    .update(cx, |composer, _, cx| composer.hand_back(cx))
-                                    .ok();
+                            if settled.get() {
+                                return true;
                             }
-                            true
+                            let stays = attached
+                                .update(cx, |composer, _, cx| {
+                                    let stays = composer.keep_group_open(cx);
+                                    if !stays {
+                                        composer.hand_back(cx);
+                                    }
+                                    stays
+                                })
+                                .unwrap_or(false);
+                            !stays
                         });
                     })
                     .ok();
@@ -2719,6 +2748,27 @@ impl Workspace {
         self.composers.retain(|handle| handle.entity(cx).is_ok());
     }
 
+    /// Whether PeakMail should stay open for a message that is kept nowhere.
+    ///
+    /// A message to a group is never a draft, so quitting would lose it. The
+    /// first try brings it forward, saying so; the second one quits.
+    pub fn held_open(&mut self, cx: &mut Context<Self>) -> bool {
+        let composers = self.composers.clone();
+        for handle in composers {
+            let held = handle.update(cx, |composer, window, cx| {
+                let held = composer.keep_group_open(cx);
+                if held {
+                    window.activate_window();
+                }
+                held
+            });
+            if held.unwrap_or(false) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// This account's signature, from `accounts.toml`.
     ///
     /// Read at the moment a composer opens rather than cached: the file is
@@ -2752,8 +2802,8 @@ impl Workspace {
     /// the address the sender wrote to, or the reply arrives from a stranger.
     fn reply_identity(
         &self,
-        envelope: &spool_core::Envelope,
-        body: &spool_core::Body,
+        envelope: &peakmail_core::Envelope,
+        body: &peakmail_core::Body,
     ) -> Option<Address> {
         let addressed: Vec<&Address> =
             body.to.iter().chain(body.cc.iter()).chain(body.reply_to.iter()).collect();
@@ -2789,9 +2839,9 @@ fn identity_label(identity: &Address) -> String {
 /// configured in: a message written to both of your addresses is answered from
 /// whichever the sender put first, which is the one they meant.
 fn addressed_account<'a>(
-    accounts: &'a [spool_core::Account],
+    accounts: &'a [peakmail_core::Account],
     addressed: &[&Address],
-) -> Option<&'a spool_core::Account> {
+) -> Option<&'a peakmail_core::Account> {
     addressed.iter().find_map(|written_to| {
         accounts.iter().find(|account| account.email.eq_ignore_ascii_case(&written_to.addr))
     })
@@ -2803,7 +2853,7 @@ fn addressed_account<'a>(
 /// draft is made and when the identity changes, both of which are things a
 /// person does, not things a frame does.
 pub(crate) fn signature_of(addr: &str) -> String {
-    spool_net::Config::load(spool_net::Config::default_path())
+    peakmail_net::Config::load(peakmail_net::Config::default_path())
         .ok()
         .and_then(|config| {
             config
@@ -2823,12 +2873,12 @@ fn html_signature_of(addr: &str) -> Option<String> {
 /// The text a reply quotes: the plain body, or the formatted one flattened.
 /// A message's text, for quoting: its plain part, or its HTML read as text
 /// when that is all it has — never the HTML's tags.
-pub(crate) fn body_text(body: &spool_core::Body) -> String {
+pub(crate) fn body_text(body: &peakmail_core::Body) -> String {
     match body.plain.trim().is_empty() {
         false => body.plain.clone(),
-        true => spool_core::html::html_to_blocks(&body.html)
+        true => peakmail_core::html::html_to_blocks(&body.html)
             .iter()
-            .map(spool_core::html::Block::text)
+            .map(peakmail_core::html::Block::text)
             .collect::<Vec<_>>()
             .join("\n\n"),
     }
@@ -2841,7 +2891,7 @@ pub(crate) fn body_text(body: &spool_core::Body) -> String {
 /// The wait after `wait`, as the composer's reminder steps through them:
 /// each of `follow_up::WAITS` in turn, then none, then round again.
 fn next_wait(wait: Option<u32>) -> Option<u32> {
-    use spool_core::follow_up::WAITS;
+    use peakmail_core::follow_up::WAITS;
     match wait {
         None => WAITS.first().copied(),
         Some(days) => WAITS.iter().copied().find(|&w| w > days),
@@ -2852,7 +2902,7 @@ fn next_wait(wait: Option<u32>) -> Option<u32> {
 pub(crate) async fn deliver(store: Store, draft: Draft) -> anyhow::Result<String> {
     use anyhow::Context as _;
 
-    let config = spool_net::Config::load(spool_net::Config::default_path())?;
+    let config = peakmail_net::Config::load(peakmail_net::Config::default_path())?;
     let account = config
         .accounts
         .iter()
@@ -2874,21 +2924,21 @@ pub(crate) async fn deliver(store: Store, draft: Draft) -> anyhow::Result<String
             .unwrap_or_default(),
         std::process::id(),
     );
-    let message_id = spool_net::compose::message_id(&draft.from, &unique);
+    let message_id = peakmail_net::compose::message_id(&draft.from, &unique);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
 
-    use spool_net::compose::Copy;
+    use peakmail_net::compose::Copy;
 
-    let message = spool_net::compose::render_with(&draft, &message_id, now, Copy::Sent);
+    let message = peakmail_net::compose::render_with(&draft, &message_id, now, Copy::Sent);
     // Every field, which is what makes a blind copy arrive at all: the
     // envelope is what delivers, and Bcc appears nowhere else.
     let recipients: Vec<String> =
         draft.recipients().iter().map(|a| a.addr.trim().to_string()).collect();
 
-    spool_net::smtp::send(account, &credentials, &draft.from.addr, &recipients, &message)
+    peakmail_net::smtp::send(account, &credentials, &draft.from.addr, &recipients, &message)
         .await?;
 
     // Past this point the message has been sent, and nothing below is allowed
@@ -2898,7 +2948,7 @@ pub(crate) async fn deliver(store: Store, draft: Draft) -> anyhow::Result<String
     // The filed copy is rendered again rather than reusing what went out: it
     // is the one that names the blind copies, so that Sent can answer "who
     // did I send this to" completely.
-    let filed = spool_net::compose::render_with(&draft, &message_id, now, Copy::Filed);
+    let filed = peakmail_net::compose::render_with(&draft, &message_id, now, Copy::Filed);
     if let Err(e) = file_sent_copy(&store, account, &credentials, &filed, now).await {
         log::warn!("the message was sent, but no copy could be filed: {e:#}");
     }
@@ -2909,8 +2959,8 @@ pub(crate) async fn deliver(store: Store, draft: Draft) -> anyhow::Result<String
 /// Puts a copy of what was just sent into the account's Sent folder.
 async fn file_sent_copy(
     store: &Store,
-    account: &spool_net::AccountConfig,
-    credentials: &spool_net::Credentials,
+    account: &peakmail_net::AccountConfig,
+    credentials: &peakmail_net::Credentials,
     message: &str,
     now: i64,
 ) -> anyhow::Result<()> {
@@ -2927,8 +2977,8 @@ async fn file_sent_copy(
 /// copies arriving as second messages.
 pub(crate) async fn file_sent_copies(
     store: &Store,
-    account: &spool_net::AccountConfig,
-    credentials: &spool_net::Credentials,
+    account: &peakmail_net::AccountConfig,
+    credentials: &peakmail_net::Credentials,
     copies: &[(&str, i64)],
 ) -> anyhow::Result<()> {
     use anyhow::Context as _;
@@ -2945,7 +2995,7 @@ pub(crate) async fn file_sent_copies(
     let sent = store
         .mailboxes()?
         .into_iter()
-        .find(|m| m.account_id == account_id && m.role == spool_core::MailboxRole::Sent);
+        .find(|m| m.account_id == account_id && m.role == peakmail_core::MailboxRole::Sent);
     let Some(sent) = sent else {
         anyhow::bail!("{} has no Sent folder yet; sync once and it will", account.email)
     };
@@ -2953,14 +3003,14 @@ pub(crate) async fn file_sent_copies(
     let parsed: Vec<_> = copies
         .iter()
         .filter_map(|&(message, sent_at)| {
-            let mut parsed = spool_net::parse::parse_message(
+            let mut parsed = peakmail_net::parse::parse_message(
                 message.as_bytes(),
                 account_id,
                 sent.id,
                 // No UID: this copy is local until the server's own is synced
                 // and the two are reconciled by Message-ID.
                 None,
-                spool_core::Flags(spool_core::Flags::SEEN),
+                peakmail_core::Flags(peakmail_core::Flags::SEEN),
             )?;
             // The renderer stamps the message with the time it built it;
             // trust that over anything re-parsing might make of the Date
@@ -2976,7 +3026,7 @@ pub(crate) async fn file_sent_copies(
     }
 
     let messages: Vec<&str> = copies.iter().map(|&(message, _)| message).collect();
-    spool_net::append_all(account, credentials, &sent.path, &messages)
+    peakmail_net::append_all(account, credentials, &sent.path, &messages)
         .await
         .context("filing the copy on the server")
 }
@@ -3032,7 +3082,7 @@ mod tests {
         }
     }
     use super::{addressed_account, identity_label, looks_complete};
-    use spool_core::{Account, AccountId, Address, address, draft::Draft};
+    use peakmail_core::{Account, AccountId, Address, address, draft::Draft};
 
     fn account(id: i64, email: &str) -> Account {
         Account { id: AccountId(id), name: email.into(), email: email.into(), color: 0 }

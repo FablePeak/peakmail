@@ -4,7 +4,7 @@
 //! The sort runs after every sync, on inbox mail it has not seen, and asks the
 //! AI provider chosen in Settings in batches. Mail from a mailing list, and
 //! your own, is sorted without asking. Verdicts go into the store (see
-//! `spool_store::triage`), and the Priority filter is a query over them, so
+//! `peakmail_store::triage`), and the Priority filter is a query over them, so
 //! it works in any inbox, any account, or all of them at once.
 //!
 //! Off until it is turned on in Settings → AI, because it is the one AI
@@ -15,13 +15,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::i18n::{tr, trf};
 use crate::ui::prelude::*;
 use crate::ui::{AnyElement, Context, FontWeight, SharedString, Window, div};
-use spool_core::priority::{
+use peakmail_core::priority::{
     self as sort, Addressed, BATCH, Candidate, Kind, QuickReply, quick_reply_instructions,
     quick_reply_prompt, read_quick_replies, read_triage, triage_instructions, triage_prompt,
 };
-use spool_core::{Account, Envelope, MessageId, unsubscribe::ListUnsubscribe};
-use spool_store::triage::{SortedBy, Triage};
-use spool_store::Store;
+use peakmail_core::{Account, Envelope, MessageId, unsubscribe::ListUnsubscribe};
+use peakmail_store::triage::{SortedBy, Triage};
+use peakmail_store::Store;
 
 use crate::actions::{MarkPriority, QuickReply1, QuickReply2, QuickReply3, TogglePriorityFilter};
 use crate::theme::Theme;
@@ -63,7 +63,7 @@ pub struct OpenPriority {
 /// One of your accounts, as the sort needs it.
 #[derive(Clone)]
 struct You {
-    account: spool_core::AccountId,
+    account: peakmail_core::AccountId,
     name: String,
     email: String,
 }
@@ -123,7 +123,7 @@ impl Workspace {
                 let (instructions, prompt) = (batch.instructions, batch.prompt);
                 let reply = cx
                     .background_executor()
-                    .spawn(async move { spool_net::ai::respond(&instructions, &prompt).await })
+                    .spawn(async move { peakmail_net::ai::respond(&instructions, &prompt).await })
                     .await;
                 let reply = match reply {
                     Ok(reply) => reply,
@@ -487,7 +487,7 @@ fn prepare_batch(store: &Store, you: &[You], since: i64) -> anyhow::Result<Batch
 }
 
 /// Mail that is not worth asking about: your own, and a mailing list's.
-fn by_rule(envelope: &Envelope, body: &spool_core::Body, you: &[You]) -> Option<Triage> {
+fn by_rule(envelope: &Envelope, body: &peakmail_core::Body, you: &[You]) -> Option<Triage> {
     let other = Triage { kind: Kind::Other, reason: String::new(), by: SortedBy::Rule };
     let from = envelope.from.addr.to_lowercase();
     if you.iter().any(|y| y.email == from) {
@@ -499,8 +499,8 @@ fn by_rule(envelope: &Envelope, body: &spool_core::Body, you: &[You]) -> Option<
     None
 }
 
-fn candidate(envelope: &Envelope, body: &spool_core::Body, you: &[You]) -> Candidate {
-    let mine = |list: &[spool_core::Address]| list.iter().any(|a| you.iter().any(|y| y.email.eq_ignore_ascii_case(&a.addr)));
+fn candidate(envelope: &Envelope, body: &peakmail_core::Body, you: &[You]) -> Candidate {
+    let mine = |list: &[peakmail_core::Address]| list.iter().any(|a| you.iter().any(|y| y.email.eq_ignore_ascii_case(&a.addr)));
     let addressed = if mine(&body.to) {
         Addressed::To
     } else if mine(&body.cc) {
@@ -567,13 +567,13 @@ async fn write_quick_replies(
                     .and_then(|y| y.name.split_whitespace().next())
                     .unwrap_or_default()
                     .to_string();
-                let answering = spool_core::assist::Answering {
+                let answering = peakmail_core::assist::Answering {
                     from: sender_of(&envelope),
                     subject: envelope.subject.clone(),
                     text: crate::compose::body_text(&body),
                 };
                 let reply =
-                    spool_net::ai::respond(&quick_reply_instructions(&author), &quick_reply_prompt(&answering)).await?;
+                    peakmail_net::ai::respond(&quick_reply_instructions(&author), &quick_reply_prompt(&answering)).await?;
                 let replies = read_quick_replies(&reply);
                 store_now.set_quick_replies(id, &replies)?;
                 anyhow::Ok(replies.len())
@@ -600,7 +600,7 @@ fn now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spool_core::{AccountId, Address};
+    use peakmail_core::{AccountId, Address};
 
     fn you() -> Vec<You> {
         vec![You { account: AccountId(1), name: "Sam Example".into(), email: "sam@example.com".into() }]
@@ -610,13 +610,13 @@ mod tests {
         Envelope {
             id: MessageId(1),
             account_id: AccountId(1),
-            mailbox_id: spool_core::MailboxId(1),
-            thread_id: spool_core::ThreadId(1),
+            mailbox_id: peakmail_core::MailboxId(1),
+            thread_id: peakmail_core::ThreadId(1),
             from: Address::new("", from),
             subject: "Hello".into(),
             date: 0,
             snippet: String::new(),
-            flags: spool_core::Flags::default(),
+            flags: peakmail_core::Flags::default(),
             has_attachments: false,
             size: 0,
             group: None,
@@ -625,10 +625,10 @@ mod tests {
 
     #[test]
     fn your_own_mail_and_a_lists_are_sorted_without_asking() {
-        let body = spool_core::Body::default();
+        let body = peakmail_core::Body::default();
         assert!(by_rule(&envelope("SAM@example.com"), &body, &you()).is_some());
 
-        let listed = spool_core::Body {
+        let listed = peakmail_core::Body {
             list_unsubscribe: ListUnsubscribe::Offered { header: "<mailto:x@example.com>".into(), one_click: false },
             ..Default::default()
         };
@@ -641,7 +641,7 @@ mod tests {
 
     #[test]
     fn how_you_were_addressed_comes_from_the_recipients() {
-        let mut body = spool_core::Body { to: vec![Address::new("", "Sam@Example.com")], ..Default::default() };
+        let mut body = peakmail_core::Body { to: vec![Address::new("", "Sam@Example.com")], ..Default::default() };
         assert_eq!(candidate(&envelope("ana@example.com"), &body, &you()).addressed, Addressed::To);
         body.cc = std::mem::take(&mut body.to);
         assert_eq!(candidate(&envelope("ana@example.com"), &body, &you()).addressed, Addressed::Cc);

@@ -178,14 +178,19 @@ pub(super) fn pressed(app: &mut App, window: WindowId, keys: &str) {
     }
 }
 
-/// Runs the handler the window's view gave this action.
+/// Runs the handler the window's view gave this action: the one of the form
+/// the keyboard is in, or else the window's own. Never another form's.
 pub(super) fn dispatch(app: &mut App, window: WindowId, action: &dyn Action) {
     let kind: TypeId = action.as_any().type_id();
-    let call = app
-        .windows
-        .get(&window.0)
-        .and_then(|slot| slot.actions.iter().rev().find(|e| e.action == kind))
-        .map(|e| e.call.clone());
+    let focused = window::focused(window).map(|f| f.id());
+    let call = app.windows.get(&window.0).and_then(|slot| {
+        let mut handlers = slot.actions.iter().rev().filter(|e| e.action == kind);
+        handlers
+            .clone()
+            .find(|e| focused.is_some_and(|id| e.fields.contains(&id)))
+            .or_else(|| handlers.find(|e| e.fields.is_empty()))
+            .map(|e| e.call.clone())
+    });
     match call {
         Some(call) => call(action, &mut Window::new(window), app),
         None => super::global_actions::run(app, action),

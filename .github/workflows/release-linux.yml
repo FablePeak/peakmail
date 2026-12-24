@@ -1,8 +1,11 @@
-# Builds Spool for Linux and publishes it as a prerelease.
+# Builds PeakMail for Linux and publishes it as a prerelease.
 #
 # Started by pushing a tag such as linux-v0.1.18-beta.1. A prerelease on
 # purpose: installed Macs update from this repository's *latest* release, which
 # has to be one with a disk image in it, and a prerelease is never the latest.
+#
+# From Spool, and not run for PeakMail yet: the libraries below are the ones
+# its earlier interface needed.
 name: Release Linux
 
 on:
@@ -28,7 +31,7 @@ jobs:
     container: ubuntu:22.04
     timeout-minutes: 60
     steps:
-      - name: Install what gpui links against
+      - name: Install the libraries it links against
         run: |
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates curl git \
@@ -48,14 +51,14 @@ jobs:
           esac
       - name: Build
         env:
-          SPOOL_LINUX_TAG: ${{ github.ref_name }}
-          SPOOL_GOOGLE_CLIENT_ID: ${{ secrets.SPOOL_GOOGLE_CLIENT_ID }}
-          SPOOL_GOOGLE_CLIENT_SECRET: ${{ secrets.SPOOL_GOOGLE_CLIENT_SECRET }}
+          PEAKMAIL_LINUX_TAG: ${{ github.ref_name }}
+          PEAKMAIL_GOOGLE_CLIENT_ID: ${{ secrets.PEAKMAIL_GOOGLE_CLIENT_ID }}
+          PEAKMAIL_GOOGLE_CLIENT_SECRET: ${{ secrets.PEAKMAIL_GOOGLE_CLIENT_SECRET }}
         run: scripts/package-linux.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: spool-linux-${{ matrix.arch }}
-          path: target/spool-linux-${{ matrix.arch }}.tar.gz
+          name: peakmail-linux-${{ matrix.arch }}
+          path: target/peakmail-linux-${{ matrix.arch }}.tar.gz
 
   # Starts on the distributions people have, before anybody is given it.
   try:
@@ -76,15 +79,15 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: spool-linux-x86_64
+          name: peakmail-linux-x86_64
       - name: Start it on ${{ matrix.image }}
         run: |
           docker run --rm -v "$PWD:/in:ro" ${{ matrix.image }} sh -ec '
             ( ${{ matrix.setup }} ) >/dev/null
-            tar -C /tmp -xzf /in/spool-linux-x86_64.tar.gz
-            ldd /tmp/spool-linux-x86_64/spool
-            ! ldd /tmp/spool-linux-x86_64/spool 2>&1 | grep "not found"
-            /tmp/spool-linux-x86_64/spool --help'
+            tar -C /tmp -xzf /in/peakmail-linux-x86_64.tar.gz
+            ldd /tmp/peakmail-linux-x86_64/peakmail
+            ! ldd /tmp/peakmail-linux-x86_64/peakmail 2>&1 | grep "not found"
+            /tmp/peakmail-linux-x86_64/peakmail --help'
 
   publish:
     needs: [build, try]
@@ -122,4 +125,4 @@ jobs:
             | sed "s/@TAG@/$TAG/g" > notes.md
           title=$(echo "${TAG#linux-v}" | sed 's/-beta\./ beta /')
           gh release create "$TAG" out/* --verify-tag --prerelease --latest=false \
-            --title "Spool for Linux $title" --notes-file notes.md
+            --title "PeakMail for Linux $title" --notes-file notes.md

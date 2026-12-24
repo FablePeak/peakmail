@@ -1,7 +1,17 @@
-# Spool backlog
+# PeakMail backlog
 
-Proposed Linear issues for the **spool** project. Grouped by priority; each
+Proposed Linear issues for the **peakmail** project. Grouped by priority; each
 entry is scoped to be independently shippable.
+
+Written for Spool, the project PeakMail is based on, and kept as it was: some of
+it is done.
+
+## Windows
+
+- New-mail notifications and an unread badge on the taskbar.
+- Offering PeakMail as the default mail app.
+- An installer, and updates.
+- Bringing back the rich HTML editor and dragging attachments out of the window.
 
 ---
 
@@ -95,8 +105,8 @@ Local first; syncing to the IMAP Drafts folder is a follow-up.
 
 ### 10. Standard macOS menu bar
 No menus at all. Needs File / Edit / View / Message / Window / Help with the
-expected items, wired to the existing actions — every operation is already a
-gpui `Action`, so this is mostly mapping rather than new behaviour.
+expected items, wired to the existing actions — every operation is already an
+`Action`, so this is mostly mapping rather than new behaviour.
 
 Note that Edit → Cut/Copy/Paste and ⌘W / ⌘M are conspicuous by their absence
 right now.
@@ -106,9 +116,6 @@ Sidebar and message-list widths are fixed constants (`SIDEBAR_WIDTH`,
 `LIST_WIDTH`). Add draggable dividers and persist the widths to
 `settings.toml` alongside the window geometry and theme.
 
-Caveat: the message list's ellipsis relies on a **fixed** `ROW_TEXT_WIDTH`,
-because gpui only truncates text whose width is already definite when it is
-measured. Making the list resizable means solving that properly.
 
 ### 12. Mailbox management — create, rename, delete
 No way to create or delete an IMAP mailbox. Needs `CREATE`, `RENAME`, `DELETE`
@@ -168,9 +175,9 @@ stops one that will not stop itself. None of it is reachable from the app yet.
 These are in the order that makes each one useful on its own.
 
 ### 23. Services over the real store
-`spool_ext::services::Services` is the trait the host calls back through, and
+`peakmail_ext::services::Services` is the trait the host calls back through, and
 only a test fake implements it. Wants a real one over `Store` for the mail
-reads, a per-extension file for `store_get`/`store_set`, and `spool_net` for
+reads, a per-extension file for `store_get`/`store_set`, and `peakmail_net` for
 `fetch` — which also needs a timeout of its own, since the extension's deadline
 does not run while the host is the one waiting. `header` can only answer for the
 columns the store has; see #27.
@@ -197,7 +204,7 @@ The ordering matters. `decorate` is a background call whose answer is cached per
 message, and the cache is what a row reads — a row that called an extension
 would break the one rule `message_list.rs` has. Banners sit above the message in
 the reader; badges are a column in the list; a panel is a `Pane` and a sidebar
-row, rendering `api::Panel` into gpui elements. The panel work is the largest of
+row, rendering `api::Panel` into elements. The panel work is the largest of
 the four and the only one that needs new UI rather than a hook into existing UI.
 
 ### 27. Rules on new mail
@@ -222,9 +229,6 @@ ingest. Worth deciding deliberately, since it grows every message on disk.
 
 ## Performance
 
-The numbers below were taken on a 100,000-message mailbox before the benchmark
-harness was removed; treat them as rough.
-
 ### 30. The unified list has no index to sort by
 `EXPLAIN QUERY PLAN` on `Scope::Everything`:
 
@@ -235,9 +239,8 @@ SELECT m.id FROM messages m ORDER BY m.date_ts DESC LIMIT 200
 ```
 
 A full scan and a sort of the whole table, to return two hundred rows — and the
-plan is identical whether the limit is 200 or 500,000, which is why
-the first page costs 13.9ms against the whole list's 97ms rather than a
-five-hundredth of it. The scoped queries are fine: mailbox and account both
+plan is identical whether the limit is 200 or 500,000, so
+the first page costs far more than its share of the whole list. The scoped queries are fine: mailbox and account both
 seek into `idx_messages_mailbox_date` / `idx_messages_account_date` and stop.
 
 The missing piece is an index on `date_ts` alone, which is what the unified view
@@ -247,7 +250,7 @@ index on `messages` against the read win.
 ### 31. The unread filter scans without a covering index
 Same probe, `WHERE (m.flags & 1) = 0`: a bare `SCAN m` plus a temp B-tree. An
 expression over `flags` cannot use an index, so this is either a partial index
-on the expression or a stored column. Listing unread mail takes 19.9ms at 100k.
+on the expression or a stored column.
 
 ---
 
@@ -255,9 +258,3 @@ on the expression or a stored column. Listing unread mail takes 19.9ms at 100k.
 
 - OAuth works for Gmail. There is no OAuth for other providers yet; everything
   else needs an app password.
-- Sending is engine-complete and UI-absent: 50 tests cover draft construction,
-  MIME rendering and the SMTP conversation, and none of it is reachable from
-  the app.
-- Extensions are in the same state, for the same reason: 64 tests cover the
-  manifest, the capability model, the boundary and a real component being
-  loaded and driven, and the window contributes none of it yet. See P1.5.

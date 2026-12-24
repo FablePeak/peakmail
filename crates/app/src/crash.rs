@@ -25,7 +25,7 @@ const MAX_LOG: u64 = 256 * 1024;
 
 /// Where crashes are written.
 pub fn log_path() -> PathBuf {
-    spool_core::paths::data_dir().join("panic.log")
+    peakmail_core::paths::data_dir().join("panic.log")
 }
 
 /// Installs the hook, keeping whatever the default hook does as well.
@@ -76,7 +76,7 @@ fn describe(info: &PanicHookInfo<'_>) -> String {
     let backtrace = std::backtrace::Backtrace::force_capture();
 
     format!(
-        "\n--- {} \u{2014} spool {}\n\
+        "\n--- {} \u{2014} peakmail {}\n\
          thread '{thread}' panicked at {where_at}:\n{message}\n\n{backtrace}\n",
         stamp(),
         env!("CARGO_PKG_VERSION"),
@@ -154,7 +154,7 @@ mod tests {
     fn a_real_panic_goes_through_the_hook_and_into_the_file() {
         // The whole point, end to end: the hook runs while the panic is still
         // in flight, which on macOS is the only moment its message exists.
-        let dir = std::env::temp_dir().join(format!("spool-hook-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("peakmail-hook-{}", std::process::id()));
         let path = dir.join("panic.log");
         std::fs::remove_dir_all(&dir).ok();
 
@@ -175,7 +175,7 @@ mod tests {
 
     #[test]
     fn a_panic_is_written_where_it_can_be_read_afterwards() {
-        let dir = std::env::temp_dir().join(format!("spool-panic-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("peakmail-panic-{}", std::process::id()));
         let path = dir.join("panic.log");
 
         write(&path, "first\n");
@@ -188,7 +188,7 @@ mod tests {
 
     #[test]
     fn a_log_that_has_grown_too_large_is_rotated_rather_than_trimmed() {
-        let dir = std::env::temp_dir().join(format!("spool-panic-big-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("peakmail-panic-big-{}", std::process::id()));
         let path = dir.join("panic.log");
 
         std::fs::create_dir_all(&dir).unwrap();

@@ -3,17 +3,17 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleDisplayName</key>
-	<string>Spool</string>
+	<string>PeakMail</string>
 	<key>CFBundleExecutable</key>
-	<string>spool</string>
+	<string>peakmail</string>
 	<key>CFBundleIconFile</key>
-	<string>Spool</string>
+	<string>PeakMail</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.joedesigns.spool</string>
+	<string>com.fablepeak.peakmail</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>Spool</string>
+	<string>PeakMail</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>

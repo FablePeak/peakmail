@@ -1,12 +1,17 @@
 # Releasing
 
-Spool is developed and released in this repository: each release here
+> This is how Spool, the project PeakMail is based on, made its macOS and Linux
+> releases. None of it has been used for PeakMail yet: there are no signing
+> certificates, secrets or releases here, and neither system has been built
+> since the interface moved to nsh. There is no Windows release process yet.
+
+PeakMail is developed and released in this repository: each release here
 carries the signed, notarized disk image, and installed copies check this
 repository's latest release for updates.
 
 One script cuts the release on a Mac and publishes it. Cutting an official
 release needs the signing certificate and the credentials below, none of which
-are in this repository; building Spool for yourself needs none of them (see the
+are in this repository; building PeakMail for yourself needs none of them (see the
 README).
 
 ## Cutting a release
@@ -24,17 +29,17 @@ what it is about to do, and on a yes:
    and the disk image, sends it to Apple for notarization and staples the
    ticket (`scripts/package.sh`, about 10–15 minutes);
 3. commits, tags `v<version>` and pushes both;
-4. creates the release on `wes/spool` with the disk image and, as
+4. creates the release on `FablePeak/peakmail` with the disk image and, as
    its notes, the `CHANGELOG.md` section for that version if there is one, or
    else the commit subjects since the last tag — the moment installed copies are offered
    it.
 
-The disk image is uploaded twice: as `Spool-<version>.dmg`, and as
-`Spool.dmg`, a name that never changes. GitHub serves the newest release's
+The disk image is uploaded twice: as `PeakMail-<version>.dmg`, and as
+`PeakMail.dmg`, a name that never changes. GitHub serves the newest release's
 assets at a fixed address, so this link is always the latest build:
 
 ```
-https://github.com/wes/spool/releases/latest/download/Spool.dmg
+https://github.com/FablePeak/peakmail/releases/latest/download/PeakMail.dmg
 ```
 
 It builds before it commits, so a failed build or notarization leaves the
@@ -63,7 +68,7 @@ the version in place of `@CHANGES@`, so one changelog entry serves both.
 A Linux beta on its own is still a tag pushed by hand:
 
 ```sh
-git tag -a linux-v0.1.21-beta.2 -m "Spool for Linux 0.1.21 beta 2"
+git tag -a linux-v0.1.21-beta.2 -m "PeakMail for Linux 0.1.21 beta 2"
 git push origin linux-v0.1.21-beta.2
 ```
 
@@ -71,8 +76,8 @@ It is always a prerelease, and has to be: Macs update from this repository's
 *latest* release and expect a disk image in it. The tags start with `linux-` so
 that `scripts/release.sh`, which looks for `v*`, does not count from them.
 
-For Gmail's one-button sign-in, set the `SPOOL_GOOGLE_CLIENT_ID` and
-`SPOOL_GOOGLE_CLIENT_SECRET` repository secrets. Without them the build works,
+For Gmail's one-button sign-in, set the `PEAKMAIL_GOOGLE_CLIENT_ID` and
+`PEAKMAIL_GOOGLE_CLIENT_SECRET` repository secrets. Without them the build works,
 and Gmail accounts need an app password or their own client.
 
 ## What the Mac needs, once
@@ -87,7 +92,7 @@ and Gmail accounts need an app password or their own client.
   [appleid.apple.com](https://appleid.apple.com/account/manage):
 
   ```sh
-  xcrun notarytool store-credentials spool \
+  xcrun notarytool store-credentials peakmail \
       --apple-id <your-apple-id> --team-id ULMVR3KWCR
   ```
 
@@ -98,18 +103,18 @@ and Gmail accounts need an app password or their own client.
   [Google Cloud console](https://console.cloud.google.com/apis/credentials):
 
   ```sh
-  security add-generic-password -U -s spool-release -a google-client-id -w '<client id>'
-  security add-generic-password -U -s spool-release -a google-client-secret -w '<client secret>'
+  security add-generic-password -U -s peakmail-release -a google-client-id -w '<client id>'
+  security add-generic-password -U -s peakmail-release -a google-client-secret -w '<client secret>'
   ```
 
-  `SPOOL_GOOGLE_CLIENT_ID` and `SPOOL_GOOGLE_CLIENT_SECRET` in the
+  `PEAKMAIL_GOOGLE_CLIENT_ID` and `PEAKMAIL_GOOGLE_CLIENT_SECRET` in the
   environment take precedence over the keychain.
 
 - **Xcode**, for `metal`, `codesign`, `notarytool`, `stapler` and `hdiutil`;
   **rustup**, which fetches the toolchain `rust-toolchain.toml` pins; and
-  **gh**, logged in as someone who can write to `wes/spool`.
+  **gh**, logged in as someone who can write to `FablePeak/peakmail`.
 
-`SPOOL_IDENTITY` and `NOTARY_PROFILE` override the certificate and the profile.
+`PEAKMAIL_IDENTITY` and `NOTARY_PROFILE` override the certificate and the profile.
 
 `scripts/package.sh --no-notarize` stops after signing, which is the fast way
 to check that a change to the bundle still passes `codesign --verify`.
@@ -128,7 +133,7 @@ a deliberate act rather than a side effect of a push.
 
 ## Entitlements
 
-`scripts/spool.entitlements` asks the hardened runtime for one thing:
+`scripts/peakmail.entitlements` asks the hardened runtime for one thing:
 `com.apple.security.cs.allow-unsigned-executable-memory`.
 
 Extensions are why. A component is WebAssembly, and running one means compiling
@@ -168,12 +173,12 @@ repository.
 |---|---|
 | `MACOS_CERTIFICATE_P12` | The Developer ID Application certificate and its private key, exported from Keychain Access as a `.p12`, then `base64 -i cert.p12 \| pbcopy`. |
 | `MACOS_CERTIFICATE_PASSWORD` | The password set when exporting that `.p12`. |
-| `SPOOL_IDENTITY` | `Developer ID Application: JOE DESIGNS LLC (ULMVR3KWCR)` — the name `codesign` matches against, exactly as `security find-identity -v -p codesigning` prints it. |
+| `PEAKMAIL_IDENTITY` | `Developer ID Application: JOE DESIGNS LLC (ULMVR3KWCR)` — the name `codesign` matches against, exactly as `security find-identity -v -p codesigning` prints it. |
 | `APPLE_ID` | An Apple ID on the JOE DESIGNS LLC team. |
 | `APPLE_APP_PASSWORD` | An app-specific password for that Apple ID. Not the account password; notarization refuses it. |
 | `APPLE_TEAM_ID` | `ULMVR3KWCR`. |
-| `SPOOL_GOOGLE_CLIENT_ID` | The Google OAuth Desktop app client ID, compiled into the build. |
-| `SPOOL_GOOGLE_CLIENT_SECRET` | That client's secret. |
+| `PEAKMAIL_GOOGLE_CLIENT_ID` | The Google OAuth Desktop app client ID, compiled into the build. |
+| `PEAKMAIL_GOOGLE_CLIENT_SECRET` | That client's secret. |
 
 Publishing needs no secret of its own: the release is created in this
 repository, which the workflow's `GITHUB_TOKEN` can write to.
@@ -184,8 +189,8 @@ not say so. Re-export and replace the two `MACOS_CERTIFICATE_*` secrets.
 
 ## How an installed copy updates itself
 
-Spool checks this repository for a newer release on launch, and from
-**Spool → Check for Updates…** on demand. What it finds appears at the foot of
+PeakMail checks this repository for a newer release on launch, and from
+**PeakMail → Check for Updates…** on demand. What it finds appears at the foot of
 the sidebar; nothing is downloaded, and nothing is replaced, until it is
 pressed.
 
@@ -209,20 +214,14 @@ stays invisible to installed copies.
 A copy that cannot replace itself — a `cargo run` build, or an app installed
 somewhere the user cannot write — says so and offers the release page instead.
 
-## Copies from before 0.1.16
+## The icon
 
-Up to 0.1.15, Spool was signed by an individual team, `288BJX6YHP`, and
-released to [`wes/spool-releases`](https://github.com/wes/spool-releases), a
-public repo that held only disk images while this one was private. Those
-copies check that repository for updates and accept only builds from that
-team, and nothing can change either now.
+`crates/app/icons/app-icon.svg` is the artwork; everything else is rendered
+from it. After changing it, render it again with any program that draws SVG:
 
-0.1.16 moved to the JOE DESIGNS LLC team, so no release from here is one an
-older copy could install: it would download it and refuse it as signed by
-someone else. Rather than offer them that, `wes/spool-releases` is archived
-with 0.1.15 as its last release, and older copies go on reporting that they
-are up to date. Moving to 0.1.16 is a download by hand, once; from then on
-updates arrive as usual.
-
-Nothing is ever published there again. A release there now would be offered
-to every older copy and fail on every one of them.
+- `app-icon.png`, 1024 × 1024, for the macOS bundle.
+- `peakmail.png`, 256 × 256, for Linux.
+- `peakmail.ico`, holding 16, 20, 24, 32, 40, 48, 64, 128 and 256 pixels, for
+  the Windows executable and its windows. Render each size from the SVG rather
+  than shrinking the big one: the small ones stay sharper. A test checks that
+  the sizes Windows asks for are there.

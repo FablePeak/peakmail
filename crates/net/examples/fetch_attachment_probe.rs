@@ -2,22 +2,22 @@
 //!
 //! For checking the on-demand path end to end without the app:
 //!
-//!     cargo run -p spool-net --example fetch_attachment_probe -- <message-id> [index]
+//!     cargo run -p peakmail-net --example fetch_attachment_probe -- <message-id> [index]
 //!
 //! Prints where the message lives and how many bytes came back. Writes
 //! nothing anywhere.
 
 use anyhow::{Context, Result};
-use spool_net::Config;
-use spool_core::MessageId;
-use spool_store::Store;
+use peakmail_net::Config;
+use peakmail_core::MessageId;
+use peakmail_store::Store;
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let id: i64 = args.next().context("usage: <message-id> [index]")?.parse()?;
     let index: usize = args.next().unwrap_or_else(|| "0".into()).parse()?;
 
-    let store = Store::open(spool_core::paths::data_dir().join("mail.db"))?;
+    let store = Store::open(peakmail_core::paths::data_dir().join("mail.db"))?;
     let origin = store
         .message_origin(MessageId(id))?
         .context("that message has no server to be fetched from")?;
@@ -59,7 +59,7 @@ fn main() -> Result<()> {
     });
 
     let started = std::time::Instant::now();
-    let bytes = smol::block_on(spool_net::fetch_attachment(&account, &origin, index, meter))?;
+    let bytes = smol::block_on(peakmail_net::fetch_attachment(&account, &origin, index, meter))?;
     done.store(1, std::sync::atomic::Ordering::Relaxed);
     println!("fetched {} bytes in {:?}", bytes.len(), started.elapsed());
     println!(

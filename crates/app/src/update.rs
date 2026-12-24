@@ -1,6 +1,6 @@
-//! Finding, checking and installing a newer Spool.
+//! Finding, checking and installing a newer PeakMail.
 //!
-//! Spool is distributed as a signed, notarized disk image, attached to a
+//! PeakMail is distributed as a signed, notarized disk image, attached to a
 //! release on its own repository — see `RELEASING.md`. That is the whole supply chain, and it
 //! is also the whole trust story: the only thing this module will install is a
 //! bundle Apple has notarized and whose leaf certificate carries the same team
@@ -23,14 +23,10 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-/// Where releases are published: the source repository's own releases.
-///
-/// Up to 0.1.15 they went to `wes/spool-releases` instead, and every copy of
-/// those versions still asks there. Those copies trust only the team that
-/// signed them, not [`TEAM_ID`], so there is nothing they could install from
-/// here: that repository stays archived at 0.1.15, and they update by hand.
+/// Where releases are published: this project's own repository, never the one
+/// it is based on, whose builds are a different app.
 const RELEASES_API: &str =
-    "https://api.github.com/repos/wes/spool/releases/latest";
+    "https://api.github.com/repos/FablePeak/peakmail/releases/latest";
 
 /// The team the running copy was signed by, and the only team whose builds
 /// will be installed over it.
@@ -39,10 +35,9 @@ const RELEASES_API: &str =
 /// an attacker who could replace the app once could then nominate their own
 /// team for every update after — the check would pass while meaning nothing.
 ///
-/// From 0.1.16. Up to 0.1.15 Spool was signed by an individual team,
-/// `288BJX6YHP`, and those copies pin that team instead; a build from this one
-/// is, to them, signed by someone else. Changing this again strands every copy
-/// that has it in the same way.
+/// This is still the team that signs wes/spool. A signed PeakMail for macOS
+/// needs its own here first: until then no update installs, which is the safe
+/// way round.
 const TEAM_ID: &str = "ULMVR3KWCR";
 
 /// A ceiling on the disk image, so a hostile or broken host cannot stream
@@ -116,7 +111,7 @@ pub async fn check() -> Result<Option<Release>> {
         bail!("there are no Windows releases to update from; build a newer version from source");
     }
 
-    let (status, body) = spool_net::http::fetch_status(
+    let (status, body) = peakmail_net::http::fetch_status(
         RELEASES_API,
         "application/vnd.github+json",
         MAX_JSON_BYTES,
@@ -144,10 +139,10 @@ pub async fn check() -> Result<Option<Release>> {
 /// Every release rather than the latest one: the Linux beta is published as a
 /// prerelease, which `releases/latest` leaves out, so that Macs are never
 /// offered a release with no disk image in it.
-const LINUX_RELEASES_API: &str = "https://api.github.com/repos/wes/spool/releases?per_page=30";
+const LINUX_RELEASES_API: &str = "https://api.github.com/repos/FablePeak/peakmail/releases?per_page=30";
 
 /// The tag a Linux download was built from, set by the release workflow.
-const LINUX_TAG: Option<&str> = option_env!("SPOOL_LINUX_TAG");
+const LINUX_TAG: Option<&str> = option_env!("PEAKMAIL_LINUX_TAG");
 
 /// Whether to look for updates without being asked.
 ///
@@ -158,7 +153,7 @@ pub fn checks_by_itself() -> bool {
 }
 
 async fn check_linux() -> Result<Option<Release>> {
-    let body = spool_net::http::fetch(
+    let body = peakmail_net::http::fetch(
         LINUX_RELEASES_API,
         "application/vnd.github+json",
         MAX_JSON_BYTES,
@@ -184,7 +179,7 @@ fn linux_version(tag: &str) -> Option<(Version, u32)> {
 /// The newest release with a Linux download for this processor, if it is newer
 /// than `mine`.
 fn newest_linux(json: &serde_json::Value, mine: (Version, u32), arch: &str) -> Option<Release> {
-    let wanted = format!("spool-linux-{arch}.tar.gz");
+    let wanted = format!("peakmail-linux-{arch}.tar.gz");
     json.as_array()?
         .iter()
         .filter(|release| release["draft"].as_bool() != Some(true))
@@ -244,12 +239,12 @@ fn latest_from(json: &serde_json::Value) -> Result<Option<Release>> {
 /// nothing here is installed yet, and a half-downloaded disk image sitting in
 /// `/Applications` is litter that outlives the attempt that made it.
 pub async fn download(release: &Release) -> Result<PathBuf> {
-    let bytes = spool_net::http::fetch(&release.dmg_url, "application/octet-stream", MAX_DMG_BYTES)
+    let bytes = peakmail_net::http::fetch(&release.dmg_url, "application/octet-stream", MAX_DMG_BYTES)
         .await
-        .with_context(|| format!("downloading Spool {}", release.version))?;
+        .with_context(|| format!("downloading PeakMail {}", release.version))?;
 
     let path = std::env::temp_dir()
-        .join(format!("spool-update-{}-{}.dmg", release.version, std::process::id()));
+        .join(format!("peakmail-update-{}-{}.dmg", release.version, std::process::id()));
     std::fs::write(&path, &bytes)
         .with_context(|| format!("writing {}", path.display()))?;
     Ok(path)
@@ -266,7 +261,7 @@ pub struct Mounted {
 
 impl Mounted {
     pub fn app(&self) -> PathBuf {
-        self.mountpoint.join("Spool.app")
+        self.mountpoint.join("PeakMail.app")
     }
 }
 
@@ -296,7 +291,7 @@ impl Drop for Mounted {
 ///    not happen rather than an app that will not open.
 pub fn verify(dmg: &Path) -> Result<Mounted> {
     let mountpoint = std::env::temp_dir()
-        .join(format!("spool-update-mount-{}", std::process::id()));
+        .join(format!("peakmail-update-mount-{}", std::process::id()));
     // A stale mountpoint from a previous attempt would make `hdiutil` refuse.
     std::fs::remove_dir_all(&mountpoint).ok();
 
@@ -313,7 +308,7 @@ pub fn verify(dmg: &Path) -> Result<Mounted> {
     let mounted = Mounted { mountpoint };
     let app = mounted.app();
     if !app.join("Contents/Info.plist").is_file() {
-        bail!("the disk image does not contain Spool.app");
+        bail!("the disk image does not contain PeakMail.app");
     }
 
     run(
@@ -354,7 +349,7 @@ fn requirement() -> String {
 /// Replaces the running bundle with the verified one and starts it.
 ///
 /// The swap is a single `renamex_np(RENAME_SWAP)`: the two directories trade
-/// places in one step, so there is no moment when Spool is not installed. A
+/// places in one step, so there is no moment when PeakMail is not installed. A
 /// copy-over-the-top would leave a bundle that was half one version and half
 /// the other if anything went wrong in the middle, and that bundle would fail
 /// its own signature check for ever after.
@@ -370,7 +365,7 @@ pub fn install(mounted: &Mounted) -> Result<()> {
     // Staged beside the app rather than in the temporary directory, because
     // the swap below needs both paths on one filesystem, and `/tmp` on macOS
     // is frequently not the volume `/Applications` is on.
-    let staged = parent.join(format!(".spool-update-{}.app", std::process::id()));
+    let staged = parent.join(format!(".peakmail-update-{}.app", std::process::id()));
     std::fs::remove_dir_all(&staged).ok();
 
     // `ditto` rather than `fs::copy` or `cp -R`: a bundle is a tree with
@@ -434,10 +429,10 @@ fn swap(from: &Path, to: &Path) -> Result<()> {
 
 /// Nothing calls this outside macOS: [`can_install`] is only true of a copy
 /// running from an `.app`, and everywhere else the check for updates opens the
-/// release's page instead. What installed Spool there is what updates it.
+/// release's page instead. What installed PeakMail there is what updates it.
 #[cfg(not(target_os = "macos"))]
 fn swap(_from: &Path, _to: &Path) -> Result<()> {
-    bail!("Spool can only replace itself on macOS")
+    bail!("PeakMail can only replace itself on macOS")
 }
 
 /// Starts the newly installed copy as a separate instance.
@@ -461,7 +456,7 @@ fn relaunch(app: &Path) -> Result<()> {
 /// there an update could sensibly replace.
 pub fn installed_bundle() -> Result<PathBuf> {
     let exe = std::env::current_exe().context("finding the running executable")?;
-    bundle_for(&exe).context("Spool is not running from an installed app bundle")
+    bundle_for(&exe).context("PeakMail is not running from an installed app bundle")
 }
 
 /// The `.app` an executable at this path belongs to, if it belongs to one.
@@ -470,7 +465,7 @@ pub fn installed_bundle() -> Result<PathBuf> {
 /// this is the arithmetic worth being sure about: three levels up, and then
 /// two questions that a directory merely *named* something.app would fail.
 fn bundle_for(exe: &Path) -> Option<PathBuf> {
-    // Contents/MacOS/spool -> Contents/MacOS -> Contents -> Spool.app
+    // Contents/MacOS/peakmail -> Contents/MacOS -> Contents -> PeakMail.app
     exe.parent()
         .and_then(Path::parent)
         .and_then(Path::parent)
@@ -550,20 +545,20 @@ impl UpdateState {
         match &self.stage {
             Stage::Checking => crate::i18n::tr("Checking for updates\u{2026}").into(),
             Stage::Found(r) => {
-                crate::i18n::trf("Spool {version} is available", &[("version", &r.version)])
+                crate::i18n::trf("PeakMail {version} is available", &[("version", &r.version)])
             }
             Stage::Downloading(r) => {
-                crate::i18n::trf("Downloading Spool {version}\u{2026}", &[("version", &r.version)])
+                crate::i18n::trf("Downloading PeakMail {version}\u{2026}", &[("version", &r.version)])
             }
             Stage::Ready(r) => crate::i18n::trf(
-                "Spool {version} is ready to install",
+                "PeakMail {version} is ready to install",
                 &[("version", &r.version)],
             ),
             Stage::Installing(r) => {
-                crate::i18n::trf("Installing Spool {version}\u{2026}", &[("version", &r.version)])
+                crate::i18n::trf("Installing PeakMail {version}\u{2026}", &[("version", &r.version)])
             }
             Stage::UpToDate => crate::i18n::trf(
-                "Spool {version} is the latest version",
+                "PeakMail {version} is the latest version",
                 &[("version", &current())],
             ),
             Stage::Failed(why) => why.clone(),
@@ -613,9 +608,9 @@ mod tests {
             serde_json::json!({ "tag_name": tag, "html_url": tag, "assets": [{ "name": asset }] })
         };
         let list = serde_json::json!([
-            release("v9.0.0", "Spool.dmg"),
-            release("linux-v0.1.18-beta.2", "spool-linux-x86_64.tar.gz"),
-            release("linux-v0.1.18-beta.10", "spool-linux-x86_64.tar.gz"),
+            release("v9.0.0", "PeakMail.dmg"),
+            release("linux-v0.1.18-beta.2", "peakmail-linux-x86_64.tar.gz"),
+            release("linux-v0.1.18-beta.10", "peakmail-linux-x86_64.tar.gz"),
         ]);
         let offered = |mine: &str, arch: &str| {
             newest_linux(&list, linux_version(mine).unwrap(), arch).map(|r| r.page_url)
@@ -659,12 +654,12 @@ mod tests {
         serde_json::from_str(&format!(
             r#"{{
                 "tag_name": "{tag}",
-                "html_url": "https://github.com/wes/spool/releases/tag/{tag}",
+                "html_url": "https://github.com/FablePeak/peakmail/releases/tag/{tag}",
                 "body": "  Fixed a thing.  ",
                 {extra}
                 "assets": [
-                    {{ "browser_download_url": "https://example.test/Spool-1.0.0.dmg.sha256" }},
-                    {{ "browser_download_url": "https://example.test/Spool-1.0.0.dmg" }}
+                    {{ "browser_download_url": "https://example.test/PeakMail-1.0.0.dmg.sha256" }},
+                    {{ "browser_download_url": "https://example.test/PeakMail-1.0.0.dmg" }}
                 ]
             }}"#
         ))
@@ -678,7 +673,7 @@ mod tests {
         assert_eq!(release.version, Version(99, 0, 0));
         // The `.sha256` beside it ends in neither `.dmg` nor nothing: picking
         // by suffix has to mean the suffix, not merely containing it.
-        assert_eq!(release.dmg_url, "https://example.test/Spool-1.0.0.dmg");
+        assert_eq!(release.dmg_url, "https://example.test/PeakMail-1.0.0.dmg");
         assert_eq!(release.notes, "Fixed a thing.", "notes arrive trimmed");
     }
 
@@ -715,7 +710,7 @@ mod tests {
         let release = Release {
             version: Version(9, 9, 9),
             notes: String::new(),
-            dmg_url: "https://example.test/Spool.dmg".into(),
+            dmg_url: "https://example.test/PeakMail.dmg".into(),
             page_url: "https://example.test/release".into(),
         };
 
@@ -746,7 +741,7 @@ mod tests {
         // A requirement that does not compile fails every verification, and
         // fails it with the same exit as a genuinely foreign signature — so
         // the only symptom is that no update ever installs.
-        let out = std::env::temp_dir().join(format!("spool-req-{}", std::process::id()));
+        let out = std::env::temp_dir().join(format!("peakmail-req-{}", std::process::id()));
         let compiled = Command::new("/usr/bin/csreq")
             .arg("-r")
             .arg(requirement())
@@ -768,11 +763,11 @@ mod tests {
 
     #[test]
     fn a_bundled_executable_finds_the_app_around_it() {
-        let dir = std::env::temp_dir().join(format!("spool-bundle-{}", std::process::id()));
-        let app = dir.join("Spool.app");
+        let dir = std::env::temp_dir().join(format!("peakmail-bundle-{}", std::process::id()));
+        let app = dir.join("PeakMail.app");
         std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
         std::fs::write(app.join("Contents/Info.plist"), "<plist/>").unwrap();
-        let exe = app.join("Contents/MacOS/spool");
+        let exe = app.join("Contents/MacOS/peakmail");
 
         assert_eq!(bundle_for(&exe).as_deref(), Some(app.as_path()));
 
@@ -783,7 +778,7 @@ mod tests {
         assert_eq!(bundle_for(&exe), None, "the plist is what makes it a bundle");
 
         // And the everyday shape it has to reject: a bare binary in target/.
-        assert_eq!(bundle_for(Path::new("/Users/x/spool/target/debug/spool")), None);
+        assert_eq!(bundle_for(Path::new("/Users/x/peakmail/target/debug/peakmail")), None);
 
         std::fs::remove_dir_all(&dir).ok();
     }

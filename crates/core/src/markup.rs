@@ -136,7 +136,7 @@ pub fn to_text(html: &str) -> String {
 
 /// The attribute a remote image's address is parked in while it is being
 /// edited. See [`hold_remote`].
-const HELD: &str = "data-spool-";
+const HELD: &str = "data-peakmail-";
 
 /// Stops remote images loading while a message is being edited.
 ///

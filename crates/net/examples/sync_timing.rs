@@ -8,17 +8,17 @@
 //! same as a sync in the app — so point it at a copy, not at the mail store
 //! the app has open.
 //!
-//!     cargo run -p spool-net --example sync_timing -- /tmp/copy.db
-//!     cargo run -p spool-net --example sync_timing -- /tmp/copy.db inboxes
+//!     cargo run -p peakmail-net --example sync_timing -- /tmp/copy.db
+//!     cargo run -p peakmail-net --example sync_timing -- /tmp/copy.db inboxes
 
 use std::time::Instant;
 
-use spool_net::SyncMode;
+use peakmail_net::SyncMode;
 
 fn main() -> anyhow::Result<()> {
     smol::block_on(async {
         let mut args = std::env::args().skip(1);
-        let path = args.next().unwrap_or_else(|| "/tmp/spool-sync-timing.db".into());
+        let path = args.next().unwrap_or_else(|| "/tmp/peakmail-sync-timing.db".into());
         let modes: Vec<SyncMode> = match args.next().as_deref() {
             Some("inboxes") => vec![SyncMode::Inboxes],
             Some("everything") => vec![SyncMode::Everything],
@@ -27,8 +27,8 @@ fn main() -> anyhow::Result<()> {
             _ => vec![SyncMode::Inboxes, SyncMode::Everything],
         };
 
-        let store = spool_store::Store::open(&path)?;
-        let config = spool_net::Config::load(spool_net::Config::default_path())?;
+        let store = peakmail_store::Store::open(&path)?;
+        let config = peakmail_net::Config::load(peakmail_net::Config::default_path())?;
 
         for mode in modes {
             println!("\n{mode:?}");
@@ -36,12 +36,12 @@ fn main() -> anyhow::Result<()> {
                 let started = Instant::now();
                 let folders = std::cell::Cell::new(0usize);
 
-                let report = spool_net::sync_account(
+                let report = peakmail_net::sync_account(
                     store.clone(),
                     account.clone(),
                     mode,
                     |progress| {
-                        if let spool_net::Progress::Folder { .. } = progress {
+                        if let peakmail_net::Progress::Folder { .. } = progress {
                             folders.set(folders.get() + 1);
                         }
                     },

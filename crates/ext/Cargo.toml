@@ -1,12 +1,12 @@
 [package]
-name = "spool-ext"
+name = "peakmail-ext"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-spool-core.workspace = true
-spool-store.workspace = true
+peakmail-core.workspace = true
+peakmail-store.workspace = true
 anyhow.workspace = true
 log.workspace = true
 serde.workspace = true

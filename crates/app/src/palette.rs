@@ -7,7 +7,7 @@
 
 use crate::ui::prelude::*;
 use crate::ui::{Context, Entity, SharedString, Subscription, Window, div, px};
-use spool_core::MailboxId;
+use peakmail_core::MailboxId;
 
 use crate::{
     actions::{Command, commands},

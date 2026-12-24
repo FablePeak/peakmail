@@ -3,7 +3,7 @@
 //! Timestamps are stored and compared as UTC seconds — the only sane thing to
 //! do with mail that arrives from every zone there is. Display is the one
 //! place that has to know where the reader is sitting, so the conversion lives
-//! here and nowhere else, and `spool_core`'s formatters stay pure functions
+//! here and nowhere else, and `peakmail_core`'s formatters stay pure functions
 //! that take the offset as an argument.
 
 use std::cell::Cell;

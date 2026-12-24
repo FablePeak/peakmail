@@ -1,12 +1,12 @@
 # Copy this to `config.toml` in the installed extension's directory:
 #
-#     ~/.local/share/spool/extensions/spam-scorer/config.toml
+#     ~/.local/share/peakmail/extensions/spam-scorer/config.toml
 #
 # Not into the source directory — `scripts/build-extension.sh` copies the
 # manifest and the component, and deliberately not this. A build that
 # overwrote your key would be a build that cost you a trip to the dashboard.
 #
-# Every key here is declared in `spool.toml`. One that is not declared is
+# Every key here is declared in `peakmail.toml`. One that is not declared is
 # refused by name at load, because a typo in an API key setting is otherwise
 # indistinguishable from an API key that does not work.
 

@@ -25,7 +25,7 @@ use std::{
 
 use anyhow::{Context as _, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
-use spool_core::address;
+use peakmail_core::address;
 
 /// What a client is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -192,7 +192,7 @@ pub struct Snapshot {
 }
 
 /// One contact arriving from outside: a file, a feed.
-pub use spool_core::contacts::Contact;
+pub use peakmail_core::contacts::Contact;
 
 /// What an import did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1755,8 +1755,8 @@ mod tests {
 
     #[test]
     fn the_book_lives_beside_the_store_it_belongs_to() {
-        assert_eq!(Book::path_beside(Path::new("/x/spool/mail.db")), Path::new("/x/spool/clients.db"));
-        assert_eq!(Book::path_beside(Path::new("/tmp/spool-demo.db")), Path::new("/tmp/spool-demo.clients.db"));
+        assert_eq!(Book::path_beside(Path::new("/x/peakmail/mail.db")), Path::new("/x/peakmail/clients.db"));
+        assert_eq!(Book::path_beside(Path::new("/tmp/peakmail-demo.db")), Path::new("/tmp/peakmail-demo.clients.db"));
     }
 
     fn names_of(book: &Book, of: &str) -> Vec<String> {
@@ -1853,7 +1853,7 @@ mod tests {
 
     #[test]
     fn a_book_from_before_stages_per_book_opens_with_its_stages_shared() {
-        let dir = std::env::temp_dir().join(format!("spool-book-v1-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("peakmail-book-v1-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("clients.db");
         let _ = std::fs::remove_file(&path);

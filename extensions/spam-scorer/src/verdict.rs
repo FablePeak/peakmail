@@ -13,7 +13,7 @@
 //! not travel; nothing here writes anything that should.
 
 use serde::{Deserialize, Serialize};
-use spool_extension::host;
+use peakmail_extension::host;
 
 use crate::jev::Reading;
 

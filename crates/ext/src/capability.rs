@@ -197,7 +197,7 @@ pub enum CapabilityError {
 impl fmt::Display for CapabilityError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unknown(text) => write!(f, "`{text}` is not a capability Spool knows"),
+            Self::Unknown(text) => write!(f, "`{text}` is not a capability PeakMail knows"),
             Self::Scheme(scheme) => {
                 write!(
                     f,

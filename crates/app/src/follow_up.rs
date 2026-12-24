@@ -1,7 +1,7 @@
 //! Mail you sent that nobody answered, brought back with a follow-up ready.
 //!
 //! Every message sent while reminders are on is watched (see
-//! `spool_store::follow_up`). Once its wait is over with no answer, the AI is
+//! `peakmail_store::follow_up`). Once its wait is over with no answer, the AI is
 //! asked whether it expected one — a thank-you did not — and when it did,
 //! writes a short nudge. What is due shows in a strip above the message list,
 //! in the inbox and All Mail, each with Nudge, which opens that follow-up as a
@@ -14,10 +14,10 @@ use nsh_core::element::{self, ParentElement as _};
 use crate::i18n::{tr, trf, trn};
 use crate::ui::prelude::*;
 use crate::ui::{AnyElement, Context, SharedString, Task, div, px};
-use spool_core::follow_up::{FollowUp, Waiting, follow_up_instructions, follow_up_prompt, read_follow_up};
-use spool_core::{AccountId, Address, MailboxRole};
-use spool_store::follow_up::Reminder;
-use spool_store::{Scope, Store};
+use peakmail_core::follow_up::{FollowUp, Waiting, follow_up_instructions, follow_up_prompt, read_follow_up};
+use peakmail_core::{AccountId, Address, MailboxRole};
+use peakmail_store::follow_up::Reminder;
+use peakmail_store::{Scope, Store};
 
 use crate::theme::Theme;
 use crate::workspace::Workspace;
@@ -81,7 +81,7 @@ impl Workspace {
     pub(crate) fn remember_sent(
         &mut self,
         message_id: String,
-        draft: &spool_core::draft::Draft,
+        draft: &peakmail_core::draft::Draft,
         wait: Option<Wait>,
         cx: &mut Context<Self>,
     ) {
@@ -424,7 +424,7 @@ async fn look_at_reminders(
                     return anyhow::Ok(());
                 }
                 let waiting = waiting_for(&store_now, &reminder)?;
-                let reply = spool_net::ai::respond(
+                let reply = peakmail_net::ai::respond(
                     &follow_up_instructions(&author, !reminder.asked),
                     &follow_up_prompt(&waiting),
                 )

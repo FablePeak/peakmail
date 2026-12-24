@@ -3,7 +3,7 @@ id = "spam-scorer"
 name = "Spam Scorer"
 version = "0.1.0"
 description = "Scores and classifies mail with Jev, TypeSafe's typed-decision model."
-authors = ["Spool"]
+authors = ["PeakMail"]
 api = "0.2"
 
 # What it uses, and nothing else.

@@ -12,8 +12,8 @@
 
 use std::{path::PathBuf, process::Command, sync::Arc};
 
-use spool_core::{Account, AccountId, Address, Body, Envelope, Flags, MailboxId, MessageId, ThreadId};
-use spool_ext::{
+use peakmail_core::{Account, AccountId, Address, Body, Envelope, Flags, MailboxId, MessageId, ThreadId};
+use peakmail_ext::{
     api::{Effect, Emphasis, NodeKind},
     manifest::{MANIFEST_FILE, WASM_FILE},
     registry::Registry,
@@ -102,8 +102,8 @@ impl Services for Fake {
         self.messages
             .iter()
             .filter(|m| match &query.filter {
-                spool_store::Query::Unread => !m.flags.is_seen(),
-                spool_store::Query::Flagged => m.flags.is_flagged(),
+                peakmail_store::Query::Unread => !m.flags.is_seen(),
+                peakmail_store::Query::Flagged => m.flags.is_flagged(),
                 _ => true,
             })
             .take(query.limit)
@@ -119,7 +119,7 @@ impl Services for Fake {
         None
     }
 
-    fn mailboxes(&self) -> Vec<spool_core::Mailbox> {
+    fn mailboxes(&self) -> Vec<peakmail_core::Mailbox> {
         Vec::new()
     }
 
@@ -235,7 +235,7 @@ fn an_extension_is_refused_the_moment_its_manifest_understates_it() {
     // *before* running, rather than failing on the call.
     let Some(root) = built() else { return };
 
-    let dir = std::env::temp_dir().join(format!("spool-ext-understated-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("peakmail-ext-understated-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let ext = dir.join("inbox-stats");
     std::fs::create_dir_all(&ext).unwrap();
@@ -268,7 +268,7 @@ fn an_extension_is_refused_the_moment_its_manifest_understates_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn collect_text(panel: &spool_ext::api::Panel) -> Vec<String> {
+fn collect_text(panel: &peakmail_ext::api::Panel) -> Vec<String> {
     let mut found = Vec::new();
     let Some(root) = panel.root() else { return found };
     let mut stack = vec![root];
@@ -282,7 +282,7 @@ fn collect_text(panel: &spool_ext::api::Panel) -> Vec<String> {
     found
 }
 
-fn has_button(panel: &spool_ext::api::Panel, label: &str, run: &str) -> bool {
+fn has_button(panel: &peakmail_ext::api::Panel, label: &str, run: &str) -> bool {
     let Some(root) = panel.root() else { return false };
     let mut stack = vec![root];
 

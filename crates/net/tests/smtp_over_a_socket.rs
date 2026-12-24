@@ -9,8 +9,8 @@
 use std::sync::{Arc, Mutex};
 
 use futures::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use spool_net::config::Security;
-use spool_net::smtp::{SendError, Session};
+use peakmail_net::config::Security;
+use peakmail_net::smtp::{SendError, Session};
 
 /// A server that accepts mail for anyone but `nobody@`, and writes down every
 /// line it was sent.
@@ -86,8 +86,8 @@ impl FakeServer {
     }
 }
 
-fn account_at(port: u16) -> spool_net::AccountConfig {
-    spool_net::AccountConfig {
+fn account_at(port: u16) -> peakmail_net::AccountConfig {
+    peakmail_net::AccountConfig {
         name: "Test".into(),
         email: "me@example.com".into(),
         smtp_host: Some("127.0.0.1".into()),
@@ -108,7 +108,7 @@ fn message(to: &str) -> String {
 fn several_messages_go_on_one_login_and_a_refusal_does_not_stop_the_rest() {
     let server = FakeServer::start();
     let account = account_at(server.port);
-    let credentials = spool_net::Credentials::Password("secret".into());
+    let credentials = peakmail_net::Credentials::Password("secret".into());
 
     let outcomes = smol::block_on(async {
         let mut session = Session::open(&account, &credentials).await.expect("logs in");
@@ -143,9 +143,9 @@ fn several_messages_go_on_one_login_and_a_refusal_does_not_stop_the_rest() {
 fn sending_one_message_still_says_which_address_was_refused() {
     let server = FakeServer::start();
     let account = account_at(server.port);
-    let credentials = spool_net::Credentials::Password("secret".into());
+    let credentials = peakmail_net::Credentials::Password("secret".into());
 
-    let sent = smol::block_on(spool_net::smtp::send(
+    let sent = smol::block_on(peakmail_net::smtp::send(
         &account,
         &credentials,
         "me@example.com",

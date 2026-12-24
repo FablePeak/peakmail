@@ -1,6 +1,6 @@
-// The contract between Spool and an extension.
+// The contract between PeakMail and an extension.
 //
-// This file is the API. It is versioned as a package — `spool:extension@0.1.0`
+// This file is the API. It is versioned as a package — `peakmail:extension@0.1.0`
 // — and that version is a promise: a component built against 0.1 keeps working
 // against every 0.1.x host. Adding a function, a record field or a variant case
 // is a minor bump; removing or retyping one is a major, and the host refuses a
@@ -10,9 +10,8 @@
 // Two rules shaped everything here.
 //
 // The first is that the host renders and the extension describes. Nothing in
-// this file hands an extension a drawing surface, because Spool builds a frame
-// in about 85µs and holds that number by never letting arbitrary code run while
-// a frame is being built. An extension says what it wants shown; the host draws
+// this file hands an extension a drawing surface, because PeakMail
+// stays quick by never letting arbitrary code run while a frame is being built. An extension says what it wants shown; the host draws
 // it, on its own schedule, from data already in memory.
 //
 // The second is that reads are imports and writes are effects. An extension
@@ -21,7 +20,7 @@
 // auditable, ordered, undoable and refusable — three of which are impossible if
 // an extension mutates the store directly.
 
-package spool:extension@0.2.0;
+package peakmail:extension@0.2.0;
 
 /// The data that crosses the boundary, in both directions.
 interface types {
@@ -43,7 +42,7 @@ interface types {
         addr: string,
     }
 
-    /// IMAP's five flags, plus the two Spool keeps on its own.
+    /// IMAP's five flags, plus the two PeakMail keeps on its own.
     ///
     /// `triaged` and `forwarded` are local: no IMAP server knows them, and a
     /// flag sync preserves them rather than overwriting them with the server's
@@ -171,7 +170,7 @@ interface host {
         error,
     }
 
-    /// Writes to Spool's log, prefixed with the extension's id.
+    /// Writes to PeakMail's log, prefixed with the extension's id.
     ///
     /// Needs no capability. An extension that cannot say what went wrong is an
     /// extension nobody can debug.
@@ -196,7 +195,7 @@ interface host {
     /// and to what? — should not copy a megabyte of HTML across the boundary
     /// to answer a question about forty bytes.
     ///
-    /// Spool stores parsed mail rather than raw source, so this answers for
+    /// PeakMail stores parsed mail rather than raw source, so this answers for
     /// the headers the store has a column for and for nothing else:
     /// `message-id`, `in-reply-to`, `references`, `from`, `to`, `cc`,
     /// `reply-to`, `subject` and `date`. Any other name is `none` — which

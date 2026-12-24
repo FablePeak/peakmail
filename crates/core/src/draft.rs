@@ -5,7 +5,7 @@
 //! notice when a client gets them wrong, and they are testable only if no
 //! network or database is involved in deciding them.
 //!
-//! Serializing a [`Draft`] to RFC 5322 bytes is `spool_net::compose`; this
+//! Serializing a [`Draft`] to RFC 5322 bytes is `peakmail_net::compose`; this
 //! module decides *what* to send, not how to encode it.
 
 use crate::{Address, Envelope, MessageId, address, thread::normalize_subject};
@@ -147,7 +147,7 @@ const BASE64_LINE: usize = 76;
 
 /// The total most providers stop accepting somewhere around.
 ///
-/// Advisory, and deliberately not enforced. Spool does not know what the
+/// Advisory, and deliberately not enforced. PeakMail does not know what the
 /// server at the other end will take — Gmail stops at 25MB, other providers
 /// are higher and a company's own server may be far lower — so this is the
 /// point at which the composer says so, not the point at which it refuses.
@@ -250,7 +250,7 @@ impl Draft {
     ///
     /// Not part of [`Draft::problem`], on purpose. Size is a warning and never
     /// a refusal: what a server will accept is the server's business, and
-    /// Spool refusing first would make a client that cannot send mail its own
+    /// PeakMail refusing first would make a client that cannot send mail its own
     /// server would have taken.
     pub fn is_large(&self) -> bool {
         self.attached_size() + self.body.len() > LARGE_MESSAGE
@@ -550,7 +550,7 @@ fn signature_block(signature: &str) -> String {
         let lines: Vec<String> = signature.trim_end().lines().map(crate::markup::escape).collect();
         lines.join("<br>\n")
     };
-    format!("<div class=\"spool-signature\">-- <br>\n{inner}</div>")
+    format!("<div class=\"peakmail-signature\">-- <br>\n{inner}</div>")
 }
 
 /// `Re: ` unless it is already there.
@@ -645,16 +645,26 @@ pub fn editor_content(draft: &Draft) -> String {
     let writing = crate::markup::to_html(parts.writing);
     // An empty writing area still needs a line to put the caret on.
     let writing = if writing.is_empty() { "<p style=\"margin:0 0 1em\"><br></p>".to_string() } else { writing };
-    let mut html = format!("<div id=\"spool-writing\">{writing}</div>\n");
+    let mut html = format!("<div id=\"peakmail-writing\">{writing}</div>\n");
     html.push_str(&signature_part(draft, &parts.signature));
     if !parts.quote.is_empty() {
         let quoted = match &draft.quoted_html {
             Some(original) => original.clone(),
             None => crate::markup::to_html(parts.quote),
         };
-        html.push_str(&format!("<br>\n<div id=\"spool-quote\">{quoted}</div>\n"));
+        html.push_str(&format!("<br>\n<div id=\"peakmail-quote\">{quoted}</div>\n"));
     }
     html
+}
+
+/// The quoted or forwarded message at the foot of a body, and anything typed
+/// inside or below it. Empty when there is none.
+///
+/// [`Draft::quoted_html`] stands in for exactly this text, so it is only
+/// right while this has not changed: an answer written between the quoted
+/// lines, or a quote cut short, is in the text and not in that HTML.
+pub fn quote_of(body: &str) -> &str {
+    Parts::of(body).quote
 }
 
 /// Whether the message goes out with an HTML part: written in HTML, or
@@ -672,10 +682,10 @@ pub fn sends_html(draft: &Draft) -> bool {
 fn text_content(draft: &Draft) -> String {
     let lines = |text: &str| text.lines().map(crate::markup::escape).collect::<Vec<_>>().join("<br>\n");
     let parts = Parts::of(&draft.body);
-    let mut html = format!("<div id=\"spool-writing\">{}</div>\n", lines(parts.writing.trim_end()));
+    let mut html = format!("<div id=\"peakmail-writing\">{}</div>\n", lines(parts.writing.trim_end()));
     html.push_str(&signature_part(draft, &parts.signature));
     if !parts.quote.is_empty() {
-        html.push_str(&format!("<br>\n<div id=\"spool-quote\">{}</div>\n", lines(parts.quote)));
+        html.push_str(&format!("<br>\n<div id=\"peakmail-quote\">{}</div>\n", lines(parts.quote)));
     }
     html
 }
@@ -747,7 +757,7 @@ pub fn signature_html<S: AsRef<str>>(lines: &[S]) -> String {
         return String::new();
     }
     let lines: Vec<String> = lines.iter().map(|l| crate::markup::escape(l)).collect();
-    format!("<div class=\"spool-signature\">-- <br>\n{}</div>\n", lines.join("<br>\n"))
+    format!("<div class=\"peakmail-signature\">-- <br>\n{}</div>\n", lines.join("<br>\n"))
 }
 
 /// Whether a line is where the quoted or forwarded message starts: an
@@ -854,7 +864,7 @@ mod attachment_tests {
 
     #[test]
     fn a_big_draft_is_warned_about_and_still_sendable() {
-        // The decision this encodes: Spool does not know what the server will
+        // The decision this encodes: PeakMail does not know what the server will
         // take, so size is never a refusal.
         let mut draft = Draft::new(Address::new("Me", "me@example.com"));
         draft.to = vec![Address::new("You", "you@example.com")];
@@ -1229,7 +1239,7 @@ mod tests {
         let html = html_body(&draft);
 
         let writing = html.find("<strong>Thursday</strong>").expect("the writing, marked up");
-        let signature = html.find("spool-signature").expect("the signature");
+        let signature = html.find("peakmail-signature").expect("the signature");
         let original = html.find("<p style=\"color:red\">Are we on?</p>").expect("the original's own HTML");
         assert!(writing < signature && signature < original, "in that order: {html}");
 
@@ -1247,6 +1257,33 @@ mod tests {
         let html = html_body(&draft);
         assert!(!html.contains("Are we on?"), "{html}");
         assert!(html.contains("<strong>Thursday</strong>"), "{html}");
+    }
+
+    #[test]
+    fn the_quote_is_known_from_the_writing_above_it() {
+        let draft = html_reply();
+        let quote = quote_of(&draft.body).to_string();
+        assert!(quote.starts_with("On Monday") && quote.ends_with("Thursday?"), "{quote}");
+
+        // Writing above it, or changing the signature, leaves it alone.
+        assert_eq!(quote_of(&format!("More.\n\n{}", draft.body)), quote);
+        assert_eq!(quote_of(&draft.body.replace("Joe Designs", "Joe")), quote);
+
+        // Answering inside it, below it, or cutting it short does not.
+        assert_ne!(quote_of(&draft.body.replace("> Are we", "Yes.\n> Are we")), quote);
+        assert_ne!(quote_of(&format!("{}\n\nSee you then.", draft.body)), quote);
+        assert_ne!(quote_of(&draft.body.replace(" for Thursday?", "")), quote);
+    }
+
+    #[test]
+    fn answers_between_the_quoted_lines_reach_the_html() {
+        let mut draft = html_reply();
+        draft.body.push_str("\n\nYes, at **nine**.\n\n> And the venue?\n\nThe old one.");
+        draft.quoted_html = None;
+        let html = html_body(&draft);
+        for part in ["<strong>nine</strong>", "And the venue?", "The old one."] {
+            assert!(html.contains(part), "{part} is missing: {html}");
+        }
     }
 
     #[test]
@@ -1271,8 +1308,8 @@ mod tests {
     fn the_editor_can_find_the_authors_part() {
         let draft = html_reply();
         let content = editor_content(&draft);
-        let writing = content.find("id=\"spool-writing\"").expect("the writing is marked");
-        let quote = content.find("id=\"spool-quote\"").expect("the quote is marked");
+        let writing = content.find("id=\"peakmail-writing\"").expect("the writing is marked");
+        let quote = content.find("id=\"peakmail-quote\"").expect("the quote is marked");
         assert!(writing < quote);
 
         let blank = editor_content(&Draft::new(me()));

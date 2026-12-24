@@ -26,7 +26,7 @@ impl QueryWorker {
         let slot: Arc<(Mutex<Option<Job>>, Condvar)> = Arc::new((Mutex::new(None), Condvar::new()));
         let worker = slot.clone();
         std::thread::Builder::new()
-            .name("spool-list-query".into())
+            .name("peakmail-list-query".into())
             .spawn(move || {
                 let (lock, ready) = &*worker;
                 loop {

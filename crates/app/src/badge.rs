@@ -10,7 +10,7 @@
 //! something to interrupt anybody about, and a count that includes it is a
 //! number nobody can act on.
 
-use spool_core::{Mailbox, MailboxRole};
+use peakmail_core::{Mailbox, MailboxRole};
 
 /// The number to show, or `None` when the icon should carry nothing.
 ///
@@ -63,7 +63,7 @@ pub fn set(_mailboxes: &[Mailbox]) {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spool_core::{AccountId, MailboxId};
+    use peakmail_core::{AccountId, MailboxId};
 
     fn folder(role: MailboxRole, unread: u32) -> Mailbox {
         Mailbox {

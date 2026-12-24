@@ -5,12 +5,12 @@ use crate::ui::{
     AnyElement, App, ClickEvent, Context, ElementId, FontWeight, Hsla, MouseButton, MouseDownEvent,
     SharedString, Window, div, px, svg,
 };
-use spool_core::{Account, Mailbox, MailboxRole};
+use peakmail_core::{Account, Mailbox, MailboxRole};
 
 use crate::folder_menu::MenuTarget;
 use crate::sidebar_nav::RowKey;
 use crate::update::Stage;
-use spool_store::Scope;
+use peakmail_store::Scope;
 
 use crate::{
     i18n::{grouped, tr},
@@ -123,7 +123,7 @@ impl Workspace {
                 }
                 // The panel's buttons run that extension's commands, and a
                 // command is qualified by the extension that owns it.
-                let (extension, _) = spool_ext::manifest::split_qualified(&contributed.qualified)?;
+                let (extension, _) = peakmail_ext::manifest::split_qualified(&contributed.qualified)?;
 
                 Some(
                     div()
@@ -169,7 +169,7 @@ impl Workspace {
     /// Nothing at all when there is nothing to say. A background check that
     /// found the current version already installed has no business taking a
     /// band of the sidebar to report it.
-    /// The foot of the sidebar: which Spool this is, when there is a newer
+    /// The foot of the sidebar: which PeakMail this is, when there is a newer
     /// one the button that installs it, and the way into Settings.
     ///
     /// Always there, so the version is somewhere to be read without an About

@@ -6,10 +6,10 @@
 //! in a composer. Uses the sign-in from Settings → Writing, and renews it the
 //! way the app does.
 //!
-//!     cargo run -p spool-net --example chatgpt_probe            # every model
-//!     cargo run -p spool-net --example chatgpt_probe -- gpt-5.5 # just one
+//!     cargo run -p peakmail-net --example chatgpt_probe            # every model
+//!     cargo run -p peakmail-net --example chatgpt_probe -- gpt-5.5 # just one
 
-use spool_net::chatgpt;
+use peakmail_net::chatgpt;
 
 fn main() -> anyhow::Result<()> {
     smol::block_on(async {

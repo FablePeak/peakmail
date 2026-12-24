@@ -4,7 +4,7 @@ name = "Inbox Stats"
 version = "0.1.0"
 api = "0.2"
 description = "Counts unread mail and marks the messages that are taking up room."
-authors = ["Spool"]
+authors = ["PeakMail"]
 
 # Only what it uses. It never files or flags anything, so it never asks to —
 # and the host refuses to start it if the code ever drifts into wanting to.

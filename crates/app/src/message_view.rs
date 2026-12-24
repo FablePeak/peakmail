@@ -16,7 +16,7 @@ use crate::ui::{
     svg, virtual_list,
 };
 use nsh_core::element::{self, ParentElement as _};
-use spool_core::{
+use peakmail_core::{
     Envelope, MessageId, format_size, html,
     html::{Block, Span},
 };
@@ -258,7 +258,7 @@ impl Workspace {
         // (see `Body::draws`).
         // Paired with its original index, because attachment bytes are keyed
         // by position in the message's *full* list and this one is filtered.
-        let files: Vec<(usize, spool_core::Attachment)> =
+        let files: Vec<(usize, peakmail_core::Attachment)> =
             message.body.files().map(|(index, a)| (index, a.clone())).collect();
 
         let body = div()
@@ -425,7 +425,7 @@ impl Workspace {
     fn render_header(
         &self,
         envelope: &Envelope,
-        body: &spool_core::Body,
+        body: &peakmail_core::Body,
         focused: bool,
         theme: &Theme,
         cx: &mut Context<Self>,
@@ -594,7 +594,7 @@ const SAVE_GLYPH: &str = "\u{2913}";
 
 fn render_attachments(
     message: MessageId,
-    attachments: &[(usize, spool_core::Attachment)],
+    attachments: &[(usize, peakmail_core::Attachment)],
     stored: &[usize],
     note: Option<&AttachmentNote>,
     loading: &std::collections::HashMap<(MessageId, usize), AttachmentLoad>,
@@ -762,7 +762,7 @@ impl Workspace {
     /// these are about whether to read it at all.
     fn render_extension_banners(
         &self,
-        message: spool_core::MessageId,
+        message: peakmail_core::MessageId,
         theme: &Theme,
     ) -> Vec<AnyElement> {
         let Some(host) = &self.extensions else { return Vec::new() };
@@ -785,7 +785,7 @@ impl Workspace {
     /// to the right of its subject: every banner that has no text.
     fn render_extension_tags(
         &self,
-        message: spool_core::MessageId,
+        message: peakmail_core::MessageId,
         theme: &Theme,
     ) -> Vec<AnyElement> {
         let Some(host) = &self.extensions else { return Vec::new() };
@@ -1021,16 +1021,16 @@ pub(crate) fn plain_body_area(blocks: &[Block], theme: &Theme) -> AnyElement {
 
 /// The message's own image parts as `data:` URLs, keyed by `Content-ID`, for
 /// the documents that quote or show a message with its own pictures.
-pub(crate) fn inline_data_urls(body: &spool_core::Body) -> std::collections::HashMap<String, String> {
+pub(crate) fn inline_data_urls(body: &peakmail_core::Body) -> std::collections::HashMap<String, String> {
     body.inline_images
         .iter()
         .map(|image| {
             (
-                spool_core::normalize_content_id(&image.content_id),
+                peakmail_core::normalize_content_id(&image.content_id),
                 format!(
                     "data:{};base64,{}",
                     image.mime,
-                    spool_net::encoding::base64(&image.bytes)
+                    peakmail_net::encoding::base64(&image.bytes)
                 ),
             )
         })
@@ -1546,7 +1546,7 @@ fn rich_text(
 
 #[cfg(test)]
 mod tests {
-    use spool_core::html::{Rgba, Span, SpanStyle};
+    use peakmail_core::html::{Rgba, Span, SpanStyle};
 
     use super::runs_for;
     use crate::theme::{Theme, ThemeId};

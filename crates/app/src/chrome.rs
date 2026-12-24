@@ -53,7 +53,7 @@ impl Workspace {
                             .text_size(px(tokens::HEADING))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.text)
-                            .child("Spool"),
+                            .child("PeakMail"),
                     ),
             )
             .child(

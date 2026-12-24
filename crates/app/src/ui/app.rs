@@ -1,7 +1,7 @@
 //! The state side of the UI: the app, its entities and their contexts, over
 //! Native Shell.
 //!
-//! NSH runs a component once and then only its bindings. Spool's state is the
+//! NSH runs a component once and then only its bindings. PeakMail's state is the
 //! other way round — a handful of large objects that change in many places at
 //! once and are drawn again when they say so. This module is the small bridge:
 //! an [`Entity`] is a value that can ask to be drawn again, and a window draws
@@ -112,6 +112,18 @@ pub(super) fn root_owner() -> Owner {
     })
 }
 
+/// Makes an element whose listeners go on hearing until it is off the screen.
+///
+/// NSH ties a listener to the drawing that made it, and stops it the moment
+/// the next drawing starts, while the element on the screen changes only at
+/// the end of the turn. What happens in between is dropped without a word: of
+/// a word typed at once, as input methods such as UniKey send it, the app
+/// heard the first letter, and saved and sent only that. Made here, a listener
+/// belongs to no drawing. It goes with its element.
+pub fn hearing<R>(make: impl FnOnce() -> R) -> R {
+    root_owner().run(make)
+}
+
 /// A signal that lives as long as the app does.
 pub fn app_signal<T: PartialEq + 'static>(value: T) -> Signal<T> {
     root_owner().run(|| signal(value))
@@ -162,8 +174,20 @@ pub fn spawn_local<R: 'static>(future: impl Future<Output = R> + 'static) -> Tas
 /// asked to be. `None` when there is no app, or it is already lent: a callback
 /// NSH made from inside another one, which the caller puts off instead.
 pub(super) fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
-    let mut app = APP.with(|slot| slot.borrow_mut().take())?;
-    let out = f(&mut app);
+    /// Gives the app back however `f` ends. NSH carries on after a callback
+    /// panics, and without the app every later one would do nothing: windows
+    /// that look alive and save nothing.
+    struct Lent(Option<Box<App>>);
+    impl Drop for Lent {
+        fn drop(&mut self) {
+            if let Some(app) = self.0.take() {
+                APP.with(|slot| *slot.borrow_mut() = Some(app));
+            }
+        }
+    }
+    let mut lent = Lent(Some(APP.with(|slot| slot.borrow_mut().take())?));
+    let app = lent.0.as_mut().expect("just put there");
+    let out = f(app);
     let redraw = app.flush();
     let mut versions = Vec::new();
     for (id, slot) in &app.windows {
@@ -178,7 +202,7 @@ pub(super) fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
             versions.push(slot.version);
         }
     }
-    APP.with(|slot| *slot.borrow_mut() = Some(app));
+    drop(lent);
     if !versions.is_empty() || !redraw.rows.is_empty() {
         nsh_core::element::batch(|| {
             for version in versions {
@@ -203,15 +227,29 @@ struct Redraw {
     panes: u32,
 }
 
+thread_local! {
+    /// What waits for the app, in the order it was asked for.
+    static WAITING: RefCell<VecDeque<Box<dyn FnOnce(&mut App)>>> = const { RefCell::new(VecDeque::new()) };
+}
+
 /// [`with_app`] now, or on the next turn when the app is lent.
+///
+/// In order: something put off is never overtaken by what came after it. Two
+/// keys pressed in quick succession are two events, and the second one's text
+/// has to win.
 pub(super) fn run_soon(f: impl FnOnce(&mut App) + 'static) {
+    WAITING.with(|w| w.borrow_mut().push_back(Box::new(f)));
     if APP.with(|slot| slot.borrow().is_some()) {
-        with_app(f);
+        run_waiting();
     } else {
-        spawn_local(async move {
-            with_app(f);
-        })
-        .detach();
+        spawn_local(async { run_waiting() }).detach();
+    }
+}
+
+fn run_waiting() {
+    while APP.with(|slot| slot.borrow().is_some()) {
+        let Some(f) = WAITING.with(|w| w.borrow_mut().pop_front()) else { break };
+        with_app(f);
     }
 }
 

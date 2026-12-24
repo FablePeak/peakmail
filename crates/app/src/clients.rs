@@ -22,8 +22,8 @@ use std::{
 };
 
 use crate::ui::{App, AsyncApp, Global, SharedString, Task, WindowHandle};
-use spool_core::{AccountId, address};
-use spool_store::{
+use peakmail_core::{AccountId, address};
+use peakmail_store::{
     Store,
     book::{Book, Client, Kind, Snapshot, Source, Stage, StageKind},
     people::{Correspondent, PeopleReader},
@@ -667,7 +667,7 @@ pub fn init(store: Store, cx: &mut App) {
     let path = store
         .path()
         .map(Book::path_beside)
-        .unwrap_or_else(|| std::env::temp_dir().join("spool-memory.clients.db"));
+        .unwrap_or_else(|| std::env::temp_dir().join("peakmail-memory.clients.db"));
     let book = match Book::open(&path) {
         Ok(book) => Arc::new(book),
         Err(e) => {
@@ -934,7 +934,7 @@ pub fn parse_money(text: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spool_store::book::{Stage, Tag};
+    use peakmail_store::book::{Stage, Tag};
 
     const NOW: i64 = 1_760_000_000;
     const DAY: i64 = 86_400;

@@ -24,10 +24,10 @@
 
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
-use spool_core::{AccountId, Flags, MailboxId, MailboxRole, MessageId, unsubscribe::ListUnsubscribe};
+use peakmail_core::{AccountId, Flags, MailboxId, MailboxRole, MessageId, unsubscribe::ListUnsubscribe};
 use async_imap::types::{Fetch, Flag};
 use futures::Stream;
-use spool_store::{IncomingMessage, MessageOrigin, Store};
+use peakmail_store::{IncomingMessage, MessageOrigin, Store};
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 

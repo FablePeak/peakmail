@@ -28,8 +28,8 @@ use crate::ui::{
     Subscription, Task, WeakEntity, Window, WindowSpec, div, open_window, px, svg, transparent_black,
     virtual_list,
 };
-use spool_core::{Account, AccountId, Address, Envelope, address};
-use spool_store::{
+use peakmail_core::{Account, AccountId, Address, Envelope, address};
+use peakmail_store::{
     book::{Book, Detail, Kind, Note, Placement, Snapshot, StageKind},
     people::{Correspondent, Exchange},
 };
@@ -123,11 +123,11 @@ pub(crate) struct Peek {
 
 /// A message's body, parsed the way the reader parses one.
 pub(crate) struct Read {
-    pub body: spool_core::Body,
-    pub blocks: Vec<spool_core::html::Block>,
+    pub body: peakmail_core::Body,
+    pub blocks: Vec<peakmail_core::html::Block>,
     /// What the web view a Mac reads rich mail in is chosen by.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub source: spool_core::html::Source,
+    pub source: peakmail_core::html::Source,
 }
 
 /// The fields of a client being edited.
@@ -203,7 +203,7 @@ pub struct ClientsWindow {
     pub(crate) peek: Option<Peek>,
     /// How many messages each thread in the history has, and the width its
     /// rows are cut to: worked out as the profile is drawn, read by the rows.
-    pub(crate) history_threads: Arc<HashMap<spool_core::ThreadId, usize>>,
+    pub(crate) history_threads: Arc<HashMap<peakmail_core::ThreadId, usize>>,
     pub(crate) history_width: f32,
     peek_task: Option<Task<()>>,
     pub(crate) note_input: Entity<TextArea>,
@@ -1086,11 +1086,11 @@ impl ClientsWindow {
             let body = body.unwrap_or_default();
             let html = (!body.html.trim().is_empty()).then(|| {
                 let inline = crate::message_view::inline_data_urls(&body);
-                spool_core::sanitize::for_web_view(&body.html, spool_core::sanitize::Remote::Allowed, &inline)
+                peakmail_core::sanitize::for_web_view(&body.html, peakmail_core::sanitize::Remote::Allowed, &inline)
             });
             let kind = match all {
-                true => spool_core::draft::ReplyKind::All,
-                false => spool_core::draft::ReplyKind::Sender,
+                true => peakmail_core::draft::ReplyKind::All,
+                false => peakmail_core::draft::ReplyKind::Sender,
             };
             workspace
                 .update(cx, |workspace, cx| workspace.reply_to_message(envelope, body, html, kind, cx));
@@ -1129,8 +1129,8 @@ impl ClientsWindow {
                 .background_executor()
                 .spawn(async move {
                     let body = store.body(id).ok().flatten().unwrap_or_default();
-                    let source = spool_core::html::effective_source(&body.plain, &body.html, spool_core::html::Source::Rich);
-                    let blocks = spool_core::html::body_to_blocks(&body.plain, &body.html, source);
+                    let source = peakmail_core::html::effective_source(&body.plain, &body.html, peakmail_core::html::Source::Rich);
+                    let blocks = peakmail_core::html::body_to_blocks(&body.plain, &body.html, source);
                     Read { body, blocks, source }
                 })
                 .await;
@@ -2108,7 +2108,7 @@ fn forget_window(cx: &mut App) {
 
 /// Brings the mailbox forward.
 fn activate_mailbox(_: &mut App) {
-    crate::ui::activate_context("Spool");
+    crate::ui::activate_context("PeakMail");
 }
 
 impl ClientsWindow {
@@ -2214,7 +2214,7 @@ impl Workspace {
             || self
                 .mailboxes
                 .iter()
-                .any(|m| m.id == envelope.mailbox_id && m.role == spool_core::MailboxRole::Sent)
+                .any(|m| m.id == envelope.mailbox_id && m.role == peakmail_core::MailboxRole::Sent)
     }
 
     /// Clients as it was left, from the toolbar's button or the sidebar's
@@ -2260,7 +2260,7 @@ impl Workspace {
     pub(crate) fn render_client_chip(
         &self,
         envelope: &Envelope,
-        body: &spool_core::Body,
+        body: &peakmail_core::Body,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {

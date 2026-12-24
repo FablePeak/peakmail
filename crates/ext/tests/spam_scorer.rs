@@ -18,11 +18,11 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use spool_core::{
+use peakmail_core::{
     Account, AccountId, Address, Body, Envelope, Flags, Mailbox, MailboxId, MailboxRole, MessageId,
     ThreadId,
 };
-use spool_ext::{
+use peakmail_ext::{
     api::{Effect, Emphasis},
     config::CONFIG_FILE,
     manifest::{MANIFEST_FILE, WASM_FILE},
@@ -68,7 +68,7 @@ fn install(name: &str, config: Option<&str>) -> PathBuf {
     let built = built().expect("checked by the caller");
 
     let root = std::env::temp_dir()
-        .join(format!("spool-scorer-{}-{name}", std::process::id()));
+        .join(format!("peakmail-scorer-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
 
     let dir = root.join("spam-scorer");
@@ -835,7 +835,7 @@ fn a_run_of_failures_stops_asking() {
     }
 }
 
-fn labels_of(badges: &[spool_ext::api::Badge]) -> Vec<&str> {
+fn labels_of(badges: &[peakmail_ext::api::Badge]) -> Vec<&str> {
     badges.iter().map(|b| b.label.as_str()).collect()
 }
 

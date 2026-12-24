@@ -13,11 +13,11 @@
 use std::sync::{Arc, Mutex};
 
 use futures::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use spool_core::{Address, Flags, MailboxRole};
-use spool_net::config::Security;
-use spool_net::outbox::push_pending;
-use spool_net::stream::Stream as Transport;
-use spool_store::{IncomingMessage, Store};
+use peakmail_core::{Address, Flags, MailboxRole};
+use peakmail_net::config::Security;
+use peakmail_net::outbox::push_pending;
+use peakmail_net::stream::Stream as Transport;
+use peakmail_store::{IncomingMessage, Store};
 
 /// A server that answers `OK` to everything and writes down what it was asked.
 ///
@@ -184,7 +184,7 @@ impl FakeServer {
 }
 
 /// A store holding one account, an inbox and an archive, and two messages.
-fn store() -> (Store, spool_core::AccountId, spool_core::MailboxId, Vec<spool_core::MessageId>)
+fn store() -> (Store, peakmail_core::AccountId, peakmail_core::MailboxId, Vec<peakmail_core::MessageId>)
 {
     let store = Store::in_memory().unwrap();
     let account = store.add_account("Test", "me@example.com", 0).unwrap();
@@ -208,7 +208,7 @@ fn store() -> (Store, spool_core::AccountId, spool_core::MailboxId, Vec<spool_co
     store.ingest(&incoming).unwrap();
 
     let mut ids: Vec<_> = store
-        .envelopes(spool_store::Scope::Mailbox(inbox), &Default::default(), 10)
+        .envelopes(peakmail_store::Scope::Mailbox(inbox), &Default::default(), 10)
         .unwrap()
         .into_iter()
         .map(|e| e.id)
@@ -218,7 +218,7 @@ fn store() -> (Store, spool_core::AccountId, spool_core::MailboxId, Vec<spool_co
 }
 
 /// Connects to the scripted server and drains the queue over it.
-fn drain(store: &Store, account: spool_core::AccountId, server: &FakeServer) -> usize {
+fn drain(store: &Store, account: peakmail_core::AccountId, server: &FakeServer) -> usize {
     smol::block_on(async {
         let transport = Transport::connect("127.0.0.1", server.port, Security::Plaintext)
             .await
@@ -417,10 +417,10 @@ fn checking_for_new_mail_asks_about_the_inbox_and_nothing_else() {
     let server = FakeServer::start(" MOVE UIDPLUS");
     let (store, _, _, _) = store();
 
-    let report = smol::block_on(spool_net::sync_account(
+    let report = smol::block_on(peakmail_net::sync_account(
         store,
         account_at(server.port),
-        spool_net::SyncMode::Inboxes,
+        peakmail_net::SyncMode::Inboxes,
         |_| {},
     ))
     .expect("the inbox check should finish");
@@ -446,10 +446,10 @@ fn a_full_sync_still_lists_the_account_and_walks_it() {
     let server = FakeServer::start(" MOVE UIDPLUS");
     let (store, _, _, _) = store();
 
-    smol::block_on(spool_net::sync_account(
+    smol::block_on(peakmail_net::sync_account(
         store,
         account_at(server.port),
-        spool_net::SyncMode::Everything,
+        peakmail_net::SyncMode::Everything,
         |_| {},
     ))
     .expect("the full sync should finish");
@@ -469,8 +469,8 @@ fn a_full_sync_still_lists_the_account_and_walks_it() {
 const TICK: std::time::Duration = std::time::Duration::from_millis(5);
 
 /// An account pointed at the scripted server in the clear.
-fn account_at(port: u16) -> spool_net::AccountConfig {
-    spool_net::AccountConfig {
+fn account_at(port: u16) -> peakmail_net::AccountConfig {
+    peakmail_net::AccountConfig {
         name: "Test".into(),
         email: "me@example.com".into(),
         imap_host: "127.0.0.1".into(),
@@ -490,7 +490,7 @@ fn a_sent_copy_is_appended_with_its_literal_counted_correctly() {
     // waits for a reply that never comes.
     let server = FakeServer::start(" MOVE UIDPLUS");
     let account = account_at(server.port);
-    let credentials = spool_net::Credentials::Password("secret".into());
+    let credentials = peakmail_net::Credentials::Password("secret".into());
 
     // A body with a non-ASCII character, so a length counted in characters
     // rather than bytes would be wrong by exactly one.
@@ -501,7 +501,7 @@ fn a_sent_copy_is_appended_with_its_literal_counted_correctly() {
                   Sent from a test.\r\n";
 
     smol::block_on(async {
-        spool_net::append_to_folder(&account, &credentials, "Sent", message)
+        peakmail_net::append_to_folder(&account, &credentials, "Sent", message)
             .await
             .expect("append")
     });
@@ -529,10 +529,10 @@ fn appending_hangs_up_afterwards() {
     // per sent message locks the account out of syncing.
     let server = FakeServer::start(" MOVE UIDPLUS");
     let account = account_at(server.port);
-    let credentials = spool_net::Credentials::Password("secret".into());
+    let credentials = peakmail_net::Credentials::Password("secret".into());
 
     smol::block_on(async {
-        spool_net::append_to_folder(&account, &credentials, "Sent", "From: a\r\n\r\nb\r\n")
+        peakmail_net::append_to_folder(&account, &credentials, "Sent", "From: a\r\n\r\nb\r\n")
             .await
             .expect("append")
     });
@@ -558,7 +558,7 @@ fn a_backfill_asks_which_older_uids_exist_before_fetching_any() {
     let seen_progress = progress.clone();
 
     smol::block_on(async {
-        spool_net::backfill(store, &account, "INBOX", inbox, account_id, 3, move |fraction| {
+        peakmail_net::backfill(store, &account, "INBOX", inbox, account_id, 3, move |fraction| {
             seen_progress.lock().unwrap().push(fraction)
         })
         .await
@@ -626,7 +626,7 @@ fn a_folder_whose_oldest_message_is_uid_one_needs_no_connection() {
         .unwrap();
 
     let report = smol::block_on(async {
-        spool_net::backfill(store, &account, "INBOX", inbox, account_id, 100, |_| {})
+        peakmail_net::backfill(store, &account, "INBOX", inbox, account_id, 100, |_| {})
             .await
             .expect("backfill")
     });
@@ -651,7 +651,7 @@ fn a_watcher_idles_and_reports_what_the_server_pushes() {
     // The watcher never returns, so it is raced against the first two events
     // rather than awaited.
     smol::block_on(async move {
-        let watching = spool_net::watch(
+        let watching = peakmail_net::watch(
             account,
             move |event| recorder.lock().unwrap().push(format!("{event:?}")),
             |_| Box::pin(async { smol::Timer::after(TICK).await; }),
@@ -695,7 +695,7 @@ fn a_server_without_idle_is_polled_instead_of_being_asked_to_idle() {
     let recorder = seen.clone();
 
     smol::block_on(async move {
-        let watching = spool_net::watch(
+        let watching = peakmail_net::watch(
             account,
             move |event| recorder.lock().unwrap().push(format!("{event:?}")),
             // A tick instead of the real five minutes, so the poll loop comes
@@ -730,7 +730,7 @@ fn a_sync_takes_the_servers_word_on_flags_for_mail_already_here() {
     // Both messages arrived unread and are still unread here.
     for id in &ids {
         let envelope = store
-            .envelopes(spool_store::Scope::Mailbox(inbox), &Default::default(), 10)
+            .envelopes(peakmail_store::Scope::Mailbox(inbox), &Default::default(), 10)
             .unwrap()
             .into_iter()
             .find(|e| e.id == *id)
@@ -767,14 +767,14 @@ fn a_sync_takes_the_servers_word_on_flags_for_mail_already_here() {
             while let Some(response) = responses.next().await {
                 let response = response.expect("response");
                 let uid = response.uid.expect("the server answered with UIDs");
-                let mut flags = spool_core::Flags::default();
+                let mut flags = peakmail_core::Flags::default();
                 for flag in response.flags() {
                     match flag {
                         async_imap::types::Flag::Seen => {
-                            flags = flags.with(spool_core::Flags::SEEN, true)
+                            flags = flags.with(peakmail_core::Flags::SEEN, true)
                         }
                         async_imap::types::Flag::Flagged => {
-                            flags = flags.with(spool_core::Flags::FLAGGED, true)
+                            flags = flags.with(peakmail_core::Flags::FLAGGED, true)
                         }
                         _ => {}
                     }
@@ -789,7 +789,7 @@ fn a_sync_takes_the_servers_word_on_flags_for_mail_already_here() {
     });
 
     let after = store
-        .envelopes(spool_store::Scope::Mailbox(inbox), &Default::default(), 10)
+        .envelopes(peakmail_store::Scope::Mailbox(inbox), &Default::default(), 10)
         .unwrap();
     assert!(after.iter().all(|e| e.flags.is_seen()), "read elsewhere, and read here now");
     assert!(
@@ -839,18 +839,18 @@ fn login_answered_with(reply: Option<&'static str>) -> u16 {
 
 #[test]
 fn a_refused_login_is_reported_as_a_refusal() {
-    // What decides whether Spool tries again in five minutes or in an hour —
+    // What decides whether PeakMail tries again in five minutes or in an hour —
     // and a shared host bans an address for the five-minute version.
     let port = login_answered_with(Some("NO [AUTHENTICATIONFAILED] Authentication failed."));
-    let error = smol::block_on(spool_net::sync_account(
+    let error = smol::block_on(peakmail_net::sync_account(
         Store::in_memory().unwrap(),
         account_at(port),
-        spool_net::SyncMode::Inboxes,
+        peakmail_net::SyncMode::Inboxes,
         |_| {},
     ))
     .expect_err("the server said no");
 
-    assert!(spool_net::is_login_refused(&error), "{error:#}");
+    assert!(peakmail_net::is_login_refused(&error), "{error:#}");
     assert!(
         format!("{error:#}").contains("Authentication failed"),
         "the server's own sentence is what the sidebar shows: {error:#}"
@@ -862,13 +862,13 @@ fn a_server_hanging_up_during_login_is_not_a_refusal() {
     // A dropped connection says nothing about the password, and is worth
     // retrying soon — it is how a flaky network gets through.
     let port = login_answered_with(None);
-    let error = smol::block_on(spool_net::sync_account(
+    let error = smol::block_on(peakmail_net::sync_account(
         Store::in_memory().unwrap(),
         account_at(port),
-        spool_net::SyncMode::Inboxes,
+        peakmail_net::SyncMode::Inboxes,
         |_| {},
     ))
     .expect_err("the server went away");
 
-    assert!(!spool_net::is_login_refused(&error), "{error:#}");
+    assert!(!peakmail_net::is_login_refused(&error), "{error:#}");
 }

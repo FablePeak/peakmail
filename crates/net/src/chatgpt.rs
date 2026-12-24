@@ -378,14 +378,14 @@ impl Target {
     }
 }
 
-/// The model to ask: `SPOOL_CHATGPT_MODEL` when set, else the one picked in
+/// The model to ask: `PEAKMAIL_CHATGPT_MODEL` when set, else the one picked in
 /// Settings while the account still offers it, else the account's default.
 ///
 /// There is no built-in model to fall back on. Any name written in here
 /// goes stale the day OpenAI retires it, and a stale name is a confusing
 /// error where a missing list is an honest one.
 async fn target(live: &Live) -> Result<Target> {
-    let forced = std::env::var("SPOOL_CHATGPT_MODEL").ok().map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+    let forced = std::env::var("PEAKMAIL_CHATGPT_MODEL").ok().map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
     let picked = preference().lock().ok().and_then(|p| p.clone());
 
     match catalog(live).await {

@@ -1,14 +1,14 @@
-//! Write a Spool extension in Rust.
+//! Write a PeakMail extension in Rust.
 //!
 //! The component model requires a world's every export to be implemented, which
-//! for `spool:extension` means five functions whether or not an extension has
+//! for `peakmail:extension` means five functions whether or not an extension has
 //! anything to say in four of them. This crate's whole job is to make that
 //! untrue in practice: implement [`Extension`], override what you care about,
 //! and the rest are no-ops that cost nothing — the host skips calls your
 //! manifest does not declare anyway.
 //!
 //! ```ignore
-//! use spool_extension::{Extension, Effect, CommandContext, export_extension};
+//! use peakmail_extension::{Extension, Effect, CommandContext, export_extension};
 //!
 //! struct Mine;
 //!
@@ -23,7 +23,7 @@
 //!
 //! The host is reachable through [`host`]: `host::query_envelopes`,
 //! `host::read_body`, `host::log` and the rest. Each needs the matching
-//! capability in `spool.toml`, and calling one you did not declare is a trap
+//! capability in `peakmail.toml`, and calling one you did not declare is a trap
 //! rather than an empty answer — so the manifest and the code have to agree.
 
 /// The generated bindings.
@@ -39,17 +39,17 @@ pub mod bindings {
     });
 }
 
-pub use bindings::spool::extension::effects::{Effect, FlagChange, MoveTo, Notification};
-pub use bindings::spool::extension::types::{
+pub use bindings::peakmail::extension::effects::{Effect, FlagChange, MoveTo, Notification};
+pub use bindings::peakmail::extension::types::{
     Account, Address, Attachment, Body, Envelope, Filter, Mailbox, MailboxRole, MessageFlags,
     Query, Scope,
 };
-pub use bindings::spool::extension::ui::{Badge, Banner, Button, Emphasis, Node, NodeKind, Text, Tree};
+pub use bindings::peakmail::extension::ui::{Badge, Banner, Button, Emphasis, Node, NodeKind, Text, Tree};
 pub use bindings::{CommandContext, Decorations};
 
 /// What the host can be asked for. Each function costs the capability named in
-/// `wit/spool.wit`.
-pub use bindings::spool::extension::host;
+/// `wit/peakmail.wit`.
+pub use bindings::peakmail::extension::host;
 
 /// Everything an extension may implement.
 ///

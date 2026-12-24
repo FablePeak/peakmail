@@ -1,15 +1,14 @@
 //! The extension host, as the window sees it.
 //!
-//! `spool-ext` knows how to load a component, call it under a deadline and hand
+//! `peakmail-ext` knows how to load a component, call it under a deadline and hand
 //! back plain data. It deliberately knows nothing about the UI, which is what
 //! lets the whole extension system be tested without a window. This module is
 //! the other half of that arrangement: it owns the engine, answers the calls
 //! extensions make back into the app, and keeps the results somewhere a frame
 //! can read them without waiting for anything.
 //!
-//! **Nothing here runs on the UI thread.** A frame is built in about 85µs and
-//! holds that number by never letting arbitrary code run while one is being
-//! built. Every call into a component happens on the background executor; what
+//! **Nothing here runs on the UI thread.** The window stays
+//! quick by never letting arbitrary code run while a frame is being built. Every call into a component happens on the background executor; what
 //! comes back is plain data, and the window picks it up on its next frame. The
 //! one thing the UI thread does touch is [`Host::decoration`], which is a map
 //! lookup against a cache somebody else filled.
@@ -26,14 +25,14 @@ use std::{
 };
 
 use anyhow::Result;
-use spool_core::{Account, Body, Envelope, Mailbox, MailboxId, MessageId};
-use spool_ext::{
+use peakmail_core::{Account, Body, Envelope, Mailbox, MailboxId, MessageId};
+use peakmail_ext::{
     api,
     registry::{Installed, Registry},
     runtime::{CommandContext, Engine, Instance},
     services::{HttpRequest, HttpResponse, MailQuery, Services},
 };
-use spool_store::Store;
+use peakmail_store::Store;
 
 /// The most a response to an extension's `fetch` may be.
 ///
@@ -46,7 +45,7 @@ const MAX_RESPONSE: usize = 8 * 1024 * 1024;
 /// Where extensions are installed.
 pub fn directory(db_path: &Path) -> PathBuf {
     // Beside the mail store rather than in a directory of its own, so that the
-    // answer to "where does Spool keep its things" stays one path.
+    // answer to "where does PeakMail keep its things" stays one path.
     db_path
         .parent()
         .map(|dir| dir.join("extensions"))
@@ -180,7 +179,7 @@ impl Host {
     }
 
     /// Every command every enabled extension contributes.
-    pub fn commands(&self) -> Vec<spool_ext::registry::Contributed> {
+    pub fn commands(&self) -> Vec<peakmail_ext::registry::Contributed> {
         self.registry.read().map(|r| r.commands()).unwrap_or_default()
     }
 
@@ -189,7 +188,7 @@ impl Host {
     /// Shown in the settings pane rather than only logged: an extension that
     /// is installed and invisible is worse than one that is installed and
     /// visibly broken.
-    pub fn problems(&self) -> Vec<spool_ext::registry::Problem> {
+    pub fn problems(&self) -> Vec<peakmail_ext::registry::Problem> {
         self.registry.read().map(|r| r.problems().to_vec()).unwrap_or_default()
     }
 
@@ -222,7 +221,7 @@ impl Host {
         }
         if let Ok(mut panels) = self.panels.write() {
             panels.retain(|qualified, _| {
-                spool_ext::manifest::split_qualified(qualified).map(|(e, _)| e) != Some(id)
+                peakmail_ext::manifest::split_qualified(qualified).map(|(e, _)| e) != Some(id)
             });
         }
     }
@@ -379,7 +378,7 @@ impl Host {
 
     /// Runs a command, named as the palette names it: `spam-scorer.file`.
     pub fn run_command(&self, qualified: &str, context: CommandContext) -> Outcome {
-        let Some((id, command)) = spool_ext::manifest::split_qualified(qualified) else {
+        let Some((id, command)) = peakmail_ext::manifest::split_qualified(qualified) else {
             return Outcome::failed(qualified, crate::i18n::tr("that is not a command name").into());
         };
         let Some(installed) = self.get(id).filter(|e| e.enabled) else {
@@ -538,7 +537,7 @@ impl Host {
             for badge in &decorations.badges {
                 let filter = match manifest.filters.iter().find(|f| f.matches(&badge.label)) {
                     Some(declared) => declared.id.to_string(),
-                    None if manifest.badge_filters => spool_ext::manifest::badge_filter_id(&badge.label),
+                    None if manifest.badge_filters => peakmail_ext::manifest::badge_filter_id(&badge.label),
                     None => continue,
                 };
                 let tagged = (extension.clone(), filter);
@@ -621,7 +620,7 @@ impl Host {
     ///
     /// Read from the manifests, so the sidebar knows what sections exist — and
     /// what to call them — before a single component has been compiled.
-    pub fn panels(&self) -> Vec<spool_ext::registry::ContributedPanel> {
+    pub fn panels(&self) -> Vec<peakmail_ext::registry::ContributedPanel> {
         self.registry.read().map(|r| r.panels()).unwrap_or_default()
     }
 
@@ -641,7 +640,7 @@ impl Host {
         let mut drawn = Vec::new();
 
         for contributed in self.panels() {
-            let Some((id, panel)) = spool_ext::manifest::split_qualified(&contributed.qualified)
+            let Some((id, panel)) = peakmail_ext::manifest::split_qualified(&contributed.qualified)
             else {
                 continue;
             };
@@ -712,7 +711,7 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    fn ran(extension: &str, outcome: spool_ext::runtime::Outcome) -> Self {
+    fn ran(extension: &str, outcome: peakmail_ext::runtime::Outcome) -> Self {
         if outcome.refused > 0 {
             log::warn!(
                 "`{extension}` asked for {} thing(s) its manifest does not declare",
@@ -797,7 +796,7 @@ impl Services for AppServices {
     fn fetch(&self, request: HttpRequest) -> Result<HttpResponse, String> {
         let timeout = std::time::Duration::from_secs(30);
 
-        let work = spool_net::http::request(
+        let work = peakmail_net::http::request(
             &request.method,
             &request.url,
             &request.headers,
@@ -847,7 +846,7 @@ pub fn write_settings(
     values: &std::collections::BTreeMap<String, String>,
 ) -> Result<()> {
     let mut doc = String::from(
-        "# Written by Spool. Every key here is declared in spool.toml; one\n\
+        "# Written by PeakMail. Every key here is declared in peakmail.toml; one\n\
          # that is not is refused by name when the extension loads.\n",
     );
 
@@ -902,7 +901,7 @@ pub fn set_enabled(root: &Path, id: &str, enabled: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spool_core::MailboxRole;
+    use peakmail_core::MailboxRole;
 
     /// Installs the real spam scorer, built by the same script a person would
     /// run, into a directory of this test's own.
@@ -924,12 +923,12 @@ mod tests {
             }
         }
 
-        let root = std::env::temp_dir().join(format!("spool-host-{}-{name}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("peakmail-host-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let dir = root.join("spam-scorer");
         std::fs::create_dir_all(&dir).ok()?;
         std::fs::copy(built.join("extension.wasm"), dir.join("extension.wasm")).ok()?;
-        std::fs::copy(built.join("spool.toml"), dir.join("spool.toml")).ok()?;
+        std::fs::copy(built.join("peakmail.toml"), dir.join("peakmail.toml")).ok()?;
 
         if let Some(config) = config {
             std::fs::write(dir.join("config.toml"), config).ok()?;
@@ -949,8 +948,8 @@ mod tests {
     #[test]
     fn extensions_live_beside_the_mail_store() {
         assert_eq!(
-            directory(Path::new("/home/someone/.local/share/spool/mail.db")),
-            PathBuf::from("/home/someone/.local/share/spool/extensions"),
+            directory(Path::new("/home/someone/.local/share/peakmail/mail.db")),
+            PathBuf::from("/home/someone/.local/share/peakmail/extensions"),
         );
     }
 
@@ -1028,17 +1027,17 @@ mod tests {
         );
     }
 
-    fn envelope_in(id: i64, mailbox: i64) -> spool_core::Envelope {
-        spool_core::Envelope {
-            id: spool_core::MessageId(id),
-            account_id: spool_core::AccountId(1),
-            mailbox_id: spool_core::MailboxId(mailbox),
-            thread_id: spool_core::ThreadId(id),
-            from: spool_core::Address::new("Ana", "ana@example.com"),
+    fn envelope_in(id: i64, mailbox: i64) -> peakmail_core::Envelope {
+        peakmail_core::Envelope {
+            id: peakmail_core::MessageId(id),
+            account_id: peakmail_core::AccountId(1),
+            mailbox_id: peakmail_core::MailboxId(mailbox),
+            thread_id: peakmail_core::ThreadId(id),
+            from: peakmail_core::Address::new("Ana", "ana@example.com"),
             subject: "Lunch?".into(),
             date: 1_700_000_000,
             snippet: "...".into(),
-            flags: spool_core::Flags::default(),
+            flags: peakmail_core::Flags::default(),
             has_attachments: false,
             size: 4_000,
             group: None,
@@ -1131,16 +1130,16 @@ mod tests {
         let store = store_with_mail();
         let host = Host::open(root, store).expect("the engine starts");
 
-        let message = spool_core::Envelope {
-            id: spool_core::MessageId(1),
-            account_id: spool_core::AccountId(1),
-            mailbox_id: spool_core::MailboxId(1),
-            thread_id: spool_core::ThreadId(1),
-            from: spool_core::Address::new("Ana", "ana@example.com"),
+        let message = peakmail_core::Envelope {
+            id: peakmail_core::MessageId(1),
+            account_id: peakmail_core::AccountId(1),
+            mailbox_id: peakmail_core::MailboxId(1),
+            thread_id: peakmail_core::ThreadId(1),
+            from: peakmail_core::Address::new("Ana", "ana@example.com"),
             subject: "Lunch?".into(),
             date: 1_700_000_000,
             snippet: "...".into(),
-            flags: spool_core::Flags::default(),
+            flags: peakmail_core::Flags::default(),
             has_attachments: false,
             size: 4_000,
             group: None,
@@ -1168,16 +1167,16 @@ mod tests {
         let Some(root) = install("invalidated", Some("api-key = \"sk-test\"\n")) else { return };
         let host = Host::open(root, store_with_mail()).expect("the engine starts");
 
-        let message = spool_core::Envelope {
-            id: spool_core::MessageId(1),
-            account_id: spool_core::AccountId(1),
-            mailbox_id: spool_core::MailboxId(1),
-            thread_id: spool_core::ThreadId(1),
-            from: spool_core::Address::new("Ana", "ana@example.com"),
+        let message = peakmail_core::Envelope {
+            id: peakmail_core::MessageId(1),
+            account_id: peakmail_core::AccountId(1),
+            mailbox_id: peakmail_core::MailboxId(1),
+            thread_id: peakmail_core::ThreadId(1),
+            from: peakmail_core::Address::new("Ana", "ana@example.com"),
             subject: "Lunch?".into(),
             date: 1_700_000_000,
             snippet: "...".into(),
-            flags: spool_core::Flags::default(),
+            flags: peakmail_core::Flags::default(),
             has_attachments: false,
             size: 4_000,
             group: None,

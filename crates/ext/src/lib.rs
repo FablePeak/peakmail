@@ -7,7 +7,7 @@
 //! a buggy extension cannot corrupt the store, and a runaway one is stopped
 //! rather than hung on.
 //!
-//! The crate knows nothing about gpui. It reads manifests, loads components,
+//! The crate knows nothing about the UI toolkit. It reads manifests, loads components,
 //! calls them off the UI thread and hands back plain data. Everything about how
 //! that data is drawn lives in the app, which is what lets the whole extension
 //! system be tested without a window.
@@ -22,7 +22,7 @@ pub mod registry;
 pub mod runtime;
 pub mod services;
 
-/// The generated bindings for `wit/spool.wit`.
+/// The generated bindings for `wit/peakmail.wit`.
 ///
 /// Private: the rest of the app should never see a generated type. The host
 /// translates at the boundary, in `convert`, so a change to the WIT is a change

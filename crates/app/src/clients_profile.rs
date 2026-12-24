@@ -16,8 +16,8 @@ use crate::ui::{
     AnyElement, Context, Div, ElementId, Entity, FontWeight, Hsla, SharedString, Stateful, Window, div, px,
     transparent_black, virtual_list,
 };
-use spool_core::ThreadId;
-use spool_store::{
+use peakmail_core::ThreadId;
+use peakmail_store::{
     book::{Edit, Kind},
     people::Direction,
 };
@@ -238,7 +238,10 @@ impl ClientsWindow {
             .bg(theme.elevated)
             .border_1()
             .border_color(theme.border)
-            .key_context("ClientField")
+            .form(
+                "ClientField",
+                [&form.name, &form.company, &form.value].map(|input| input.read(cx).focus_handle.clone()),
+            )
             .on_action(cx.listener(|this, _: &Confirm, _, cx| this.save_edit(cx)))
             .child(
                 div()
@@ -575,7 +578,7 @@ impl ClientsWindow {
             }))
             .child(
                 div()
-                    .key_context("ClientField")
+                    .form("ClientField", [self.tag_input.read(cx).focus_handle.clone()])
                     .on_action(cx.listener(|this, _: &Confirm, _, cx| {
                         let text = this.tag_input.read(cx).text().to_string();
                         this.tag_input.update(cx, |input, cx| input.clear(cx));
@@ -947,7 +950,7 @@ impl ClientsWindow {
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     fn render_peek_body(
         &mut self,
-        envelope: &spool_core::Envelope,
+        envelope: &peakmail_core::Envelope,
         read: Option<std::sync::Arc<crate::clients_window::Read>>,
         images: bool,
         theme: &Theme,
@@ -1004,7 +1007,7 @@ impl ClientsWindow {
             .gap_3()
             .child(
                 div()
-                    .key_context("ClientNote")
+                    .form("ClientNote", [self.note_input.read(cx).focus_handle.clone()])
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -1155,7 +1158,7 @@ impl ClientsWindow {
         let key = entry.key.clone();
         addresses = addresses.child(
             div()
-                .key_context("ClientField")
+                .form("ClientField", [self.identity_input.read(cx).focus_handle.clone()])
                 .on_action(cx.listener(move |this, _: &Confirm, _, cx| {
                     let text = this.identity_input.read(cx).text().trim().to_string();
                     if text.is_empty() {
@@ -1186,7 +1189,7 @@ impl ClientsWindow {
             );
             let mut chips = div().flex().flex_wrap().gap_1();
             for account in self.accounts.clone() {
-                let email = spool_core::address::normalize(&account.email);
+                let email = peakmail_core::address::normalize(&account.email);
                 let listed = client.as_ref().is_some_and(|c| c.books.contains(&email));
                 let has_mail = entry.accounts.contains(&account.id);
                 let key = entry.key.clone();
@@ -1238,7 +1241,10 @@ impl ClientsWindow {
         let key = entry.key.clone();
         fields_section = fields_section.child(
             div()
-                .key_context("ClientField")
+                .form(
+                    "ClientField",
+                    [&self.field_key, &self.field_value].map(|input| input.read(cx).focus_handle.clone()),
+                )
                 .on_action(cx.listener(move |this, _: &Confirm, window, cx| {
                     let name = this.field_key.read(cx).text().trim().to_string();
                     let value = this.field_value.read(cx).text().trim().to_string();
@@ -1437,7 +1443,7 @@ fn field(label: &'static str, input: &Entity<TextInput>, theme: &Theme, window: 
 /// `Mar 2024`.
 fn month_year(ts: i64) -> String {
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    let (y, mo, _, _, _) = spool_core::civil_from_unix(ts + local_offset(ts));
+    let (y, mo, _, _, _) = peakmail_core::civil_from_unix(ts + local_offset(ts));
     let month = (mo - 1).clamp(0, 11) as usize;
     if crate::i18n::is_vietnamese() {
         format!("thg {} {y}", month + 1)

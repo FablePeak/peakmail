@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use crate::ui::{Image, ImageFormat};
-use spool_core::{Body, MessageId, html};
+use peakmail_core::{Body, MessageId, html};
 
 /// The largest remote image worth pulling down.
 ///
@@ -187,7 +187,7 @@ impl Embedded {
 
         for image in &body.inline_images {
             if let Some(decoded) = decode(&image.mime, image.bytes.clone()) {
-                map.insert(spool_core::normalize_content_id(&image.content_id), decoded);
+                map.insert(peakmail_core::normalize_content_id(&image.content_id), decoded);
             }
         }
 
@@ -199,7 +199,7 @@ impl Embedded {
             }
             // The only base64 in the app crate, and it belongs to the net
             // crate's encoder — one implementation, already tested.
-            if let Some(bytes) = spool_net::encoding::base64_decode(base64)
+            if let Some(bytes) = peakmail_net::encoding::base64_decode(base64)
                 && let Some(decoded) = decode(mime, bytes)
             {
                 map.insert(base64.clone(), decoded);
@@ -216,7 +216,7 @@ impl Embedded {
     /// The key an image block looks itself up by.
     pub fn key(source: &html::ImageSource) -> Option<String> {
         match source {
-            html::ImageSource::Cid(id) => Some(spool_core::normalize_content_id(id)),
+            html::ImageSource::Cid(id) => Some(peakmail_core::normalize_content_id(id)),
             html::ImageSource::Data { base64, .. } => Some(base64.clone()),
             html::ImageSource::Remote(_) => None,
         }
@@ -445,7 +445,7 @@ mod tests {
     fn an_attached_image_is_decoded_when_the_message_opens() {
         let body = Body {
             html: r#"<img src="cid:logo@example.com" width="80">"#.into(),
-            inline_images: vec![spool_core::InlineImage {
+            inline_images: vec![peakmail_core::InlineImage {
                 content_id: "logo@example.com".into(),
                 mime: "image/png".into(),
                 bytes: PNG.to_vec(),

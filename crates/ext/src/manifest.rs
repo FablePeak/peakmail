@@ -1,4 +1,4 @@
-//! `spool.toml` — what an extension says about itself before any of it runs.
+//! `peakmail.toml` — what an extension says about itself before any of it runs.
 //!
 //! The manifest exists so the host can answer three questions without
 //! instantiating anything: what is this, what does it want, and what does it
@@ -20,7 +20,7 @@ use crate::capability::{Capability, Grants};
 
 /// The API version this host implements.
 ///
-/// Matches the WIT package version — `spool:extension@0.2.0` — and is the
+/// Matches the WIT package version — `peakmail:extension@0.2.0` — and is the
 /// number a manifest's `api` field is checked against.
 pub const HOST_API: ApiVersion = ApiVersion { major: 0, minor: 2 };
 
@@ -34,7 +34,7 @@ pub const HOST_API: ApiVersion = ApiVersion { major: 0, minor: 2 };
 pub const WASM_FILE: &str = "extension.wasm";
 
 /// The file this module parses.
-pub const MANIFEST_FILE: &str = "spool.toml";
+pub const MANIFEST_FILE: &str = "peakmail.toml";
 
 /// A validated manifest.
 ///
@@ -288,7 +288,7 @@ pub struct CommandDecl {
     /// What the palette shows. The extension's own name is shown beside it, so
     /// this does not need to repeat it.
     pub title: String,
-    /// A default keystroke, in gpui's spelling: `cmd-shift-u`.
+    /// A default keystroke, spelled the way a Mac has it: `cmd-shift-u`.
     ///
     /// Advisory. The host binds it only if nothing already has it, because an
     /// extension that could take `cmd-z` away from undo by being installed is
@@ -675,7 +675,7 @@ impl fmt::Display for ManifestError {
             }
             Self::Api { wanted, host } => write!(
                 f,
-                "built against api {wanted}, and this copy of Spool implements {host}"
+                "built against api {wanted}, and this copy of PeakMail implements {host}"
             ),
             Self::Duplicate { what, id } => write!(f, "two {what}s are both called `{id}`"),
             Self::Ungranted { what, capability } => write!(

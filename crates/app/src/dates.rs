@@ -1,11 +1,11 @@
 //! Dates as the list, the reader and the headings between rows say them, in
 //! the interface's language.
 //!
-//! English is the wording `spool_core` has always used; Vietnamese is built
+//! English is the wording `peakmail_core` has always used; Vietnamese is built
 //! here from the same calendar. What is quoted into sent mail does not come
-//! through here: it stays as `spool_core` writes it.
+//! through here: it stays as `peakmail_core` writes it.
 
-use spool_core::{civil_from_unix, format_date_long, format_date_parts};
+use peakmail_core::{civil_from_unix, format_date_long, format_date_parts};
 
 use crate::i18n::{is_vietnamese, tr};
 
@@ -118,7 +118,7 @@ pub fn group(ts: i64, now: i64, offset: i64) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spool_core::unix_from_civil;
+    use peakmail_core::unix_from_civil;
 
     #[test]
     fn a_row_is_headed_by_how_long_ago_it_arrived() {

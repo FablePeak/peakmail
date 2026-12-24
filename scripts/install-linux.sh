@@ -1,7 +1,7 @@
 #!/bin/sh
-# Builds Spool and installs it for this user, on Linux.
+# Builds PeakMail and installs it for this user, on Linux.
 #
-# For using the app rather than working on it: after this, Spool is in the
+# For using the app rather than working on it: after this, PeakMail is in the
 # app grid or menu with its icon, can be chosen to open email links (Settings,
 # Accounts, Email links), and survives `cargo clean`.
 #
@@ -10,17 +10,17 @@
 #   scripts/install-linux.sh --uninstall  take it away again
 #
 # Everything goes under your home directory and nothing needs root. Your mail
-# is not touched: the store lives in ~/.local/share/spool and the accounts in
-# ~/.config/spool, and this writes to neither.
+# is not touched: the store lives in ~/.local/share/peakmail and the accounts in
+# ~/.config/peakmail, and this writes to neither.
 #
 # Gmail's one-button sign-in needs the Google OAuth client set while building,
-# in SPOOL_GOOGLE_CLIENT_ID and SPOOL_GOOGLE_CLIENT_SECRET. Without them, a
+# in PEAKMAIL_GOOGLE_CLIENT_ID and PEAKMAIL_GOOGLE_CLIENT_SECRET. Without them, a
 # Gmail account can still sign in with your own Google Cloud client; see "The
 # Google OAuth client" in README.md.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-id=com.joedesigns.spool
+id=com.fablepeak.peakmail
 bin="$HOME/.local/bin"
 share="${XDG_DATA_HOME:-$HOME/.local/share}"
 entry="$share/applications/$id.desktop"
@@ -43,39 +43,39 @@ refresh() {
 }
 
 if [ "$uninstall" = "1" ]; then
-	rm -f "$bin/spool" "$entry" "$icon"
+	rm -f "$bin/peakmail" "$entry" "$icon"
 	refresh
-	echo "Spool is uninstalled. Your mail and accounts are where they were."
+	echo "PeakMail is uninstalled. Your mail and accounts are where they were."
 	exit 0
 fi
 
 if [ "$build" = "1" ]; then
-	if [ -z "${SPOOL_GOOGLE_CLIENT_ID:-}" ] || [ -z "${SPOOL_GOOGLE_CLIENT_SECRET:-}" ]; then
+	if [ -z "${PEAKMAIL_GOOGLE_CLIENT_ID:-}" ] || [ -z "${PEAKMAIL_GOOGLE_CLIENT_SECRET:-}" ]; then
 		echo "no Google OAuth client: Gmail accounts will need their own to sign in."
 		echo "  See \"The Google OAuth client\" in README.md."
 	fi
-	cargo build --release -p spool --manifest-path "$root/Cargo.toml"
+	cargo build --release -p peakmail --manifest-path "$root/Cargo.toml"
 fi
 
-built="$root/target/release/spool"
+built="$root/target/release/peakmail"
 if [ ! -x "$built" ]; then
 	echo "install-linux.sh: nothing built at $built" >&2
 	exit 1
 fi
 
 mkdir -p "$bin" "$(dirname "$entry")" "$(dirname "$icon")"
-# Copied to a new name and then moved into place, so a Spool that is running
+# Copied to a new name and then moved into place, so a PeakMail that is running
 # keeps the file it started from rather than having it rewritten under it.
-cp "$built" "$bin/spool.new"
-chmod 755 "$bin/spool.new"
-mv -f "$bin/spool.new" "$bin/spool"
-cp "$root/crates/app/icons/spool.png" "$icon"
+cp "$built" "$bin/peakmail.new"
+chmod 755 "$bin/peakmail.new"
+mv -f "$bin/peakmail.new" "$bin/peakmail"
+cp "$root/crates/app/icons/peakmail.png" "$icon"
 # By its full path, so it opens whether or not ~/.local/bin is on the PATH the
 # desktop was started with.
-sed "s|^Exec=spool |Exec=$bin/spool |" "$root/packaging/linux/$id.desktop" > "$entry"
+sed "s|^Exec=peakmail |Exec=$bin/peakmail |" "$root/packaging/linux/$id.desktop" > "$entry"
 refresh
 
-echo "Installed $bin/spool"
+echo "Installed $bin/peakmail"
 case ":$PATH:" in
 	*":$bin:"*) ;;
 	*) echo "  $bin is not on your PATH, so type its full path to run it from a terminal." ;;

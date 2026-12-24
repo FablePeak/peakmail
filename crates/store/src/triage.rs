@@ -9,8 +9,8 @@
 
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
-use spool_core::priority::{Kind, Learned, QuickReply};
-use spool_core::{Flags, MessageId};
+use peakmail_core::priority::{Kind, Learned, QuickReply};
+use peakmail_core::{Flags, MessageId};
 
 use crate::{Store, now_seconds};
 
@@ -222,7 +222,7 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
-    use spool_core::{Address, MailboxId, MailboxRole};
+    use peakmail_core::{Address, MailboxId, MailboxRole};
 
     use super::*;
     use crate::{IncomingMessage, Query, Scope};

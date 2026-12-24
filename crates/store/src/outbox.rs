@@ -22,7 +22,7 @@
 //! is nothing left to look up.
 
 use anyhow::Result;
-use spool_core::{AccountId, Flags, MailboxId, MessageId};
+use peakmail_core::{AccountId, Flags, MailboxId, MessageId};
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 
 use crate::Store;
@@ -325,7 +325,7 @@ fn truncate(error: &str) -> String {
 mod tests {
     use super::*;
     use crate::IncomingMessage;
-    use spool_core::{Address, MailboxRole};
+    use peakmail_core::{Address, MailboxRole};
 
     /// An account with an inbox and an archive, and one message in the inbox.
     fn store() -> (Store, AccountId, MailboxId, MailboxId, MessageId) {
@@ -366,6 +366,30 @@ mod tests {
         assert_eq!(ops[0].folder, "INBOX");
         assert_eq!(ops[0].uid, 42);
         assert_eq!(ops[0].kind, OpKind::Flags(Flags(Flags::SEEN)));
+    }
+
+    #[test]
+    fn changing_one_flag_leaves_a_messages_others_alone() {
+        let (store, account, _, _, id) = store();
+        store.set_flags(id, Flags(Flags::FLAGGED | Flags::ANSWERED)).unwrap();
+        store.change_flags(id, Flags::SEEN, 0).unwrap();
+        store.change_flags(id, 0, Flags::ANSWERED).unwrap();
+
+        let ops = claim(&store, account);
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].kind, OpKind::Flags(Flags(Flags::FLAGGED | Flags::SEEN)));
+
+        // A message that has gone since is nothing to change.
+        store.change_flags(MessageId(987_654), Flags::SEEN, 0).unwrap();
+    }
+
+    #[test]
+    fn the_folder_a_message_is_in_can_be_asked_for() {
+        let (store, _, inbox, archive, id) = store();
+        assert_eq!(store.mailbox_of(id).unwrap(), Some(inbox));
+        store.move_message(id, archive).unwrap();
+        assert_eq!(store.mailbox_of(id).unwrap(), Some(archive));
+        assert_eq!(store.mailbox_of(MessageId(987_654)).unwrap(), None);
     }
 
     #[test]
