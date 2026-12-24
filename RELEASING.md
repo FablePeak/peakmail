@@ -1,9 +1,49 @@
 # Releasing
 
-> This is how Spool, the project PeakMail is based on, made its macOS and Linux
-> releases. None of it has been used for PeakMail yet: there are no signing
-> certificates, secrets or releases here, and neither system has been built
-> since the interface moved to nsh. There is no Windows release process yet.
+## Windows
+
+A tag starts a release. GitHub runs the tests, builds the program, and
+publishes it with its notes (`.github/workflows/release-windows.yml`).
+
+1. Set the new version in `Cargo.toml` and run `cargo check`, which writes it
+   to `Cargo.lock`.
+2. In `CHANGELOG.md`, rename `## Unreleased` to the version, such as
+   `## 0.2.0`. That section becomes the release's notes.
+3. Commit, push to `master`, and wait for CI to pass.
+4. Tag that commit and push the tag:
+
+   ```
+   git tag v0.2.0
+   git push origin v0.2.0
+   ```
+
+The build stops early if the tag, `Cargo.toml` and `CHANGELOG.md` disagree, and
+nothing is published unless every test passes. The release holds
+`peakmail-windows-x86_64.zip` and its checksum. The name never changes, so this
+is always the newest one:
+
+```
+https://github.com/FablePeak/peakmail/releases/latest/download/peakmail-windows-x86_64.zip
+```
+
+To try a build without publishing it, run **Release for Windows** by hand on the
+Actions page and take the zip from the run.
+
+Two things are optional:
+
+- **Google sign-in.** It works in downloads only if the repository has the
+  secrets `PEAKMAIL_GOOGLE_CLIENT_ID` and `PEAKMAIL_GOOGLE_CLIENT_SECRET`.
+  Without them people use an app password.
+- **Signing.** The program is not signed, so Windows warns the first time it is
+  started. That needs a code signing certificate.
+
+## macOS and Linux
+
+> The rest of this page is how Spool, the project PeakMail is based on, made its
+> macOS and Linux releases. None of it has been used for PeakMail: there are no
+> signing certificates or secrets here, and neither system has been built since
+> the interface moved to nsh. `scripts/release.sh` pushes a `v` tag of its own,
+> which would now start the Windows release too, so do not use it as it is.
 
 PeakMail is developed and released in this repository: each release here
 carries the signed, notarized disk image, and installed copies check this

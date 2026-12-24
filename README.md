@@ -1,5 +1,7 @@
 # PeakMail
 
+[![CI](https://github.com/FablePeak/peakmail/actions/workflows/ci.yml/badge.svg)](https://github.com/FablePeak/peakmail/actions/workflows/ci.yml)
+
 A fast, keyboard-driven email client for Windows, written in Rust. The
 interface is native and drawn by Longbridge's
 [Native Shell](https://github.com/longbridge/nsh) (nsh): no Electron and no
@@ -16,7 +18,9 @@ is different.
   <img alt="PeakMail's window: accounts and folders on the left, the message list with sender badges and previews, and a conversation open in the reading pane" src="docs/screenshot.png">
 </picture>
 
-There is no ready-made download yet, so for now you [build it](#building).
+Downloads for Windows go on the
+[releases page](https://github.com/FablePeak/peakmail/releases). There is none
+yet, so for now you [build it](#building).
 
 You don't have to connect an account to try it: the first window offers a
 **demo mailbox** of 50,000 made-up messages, kept apart from your own mail.
@@ -808,7 +812,8 @@ cargo test --workspace
 ```
 
 The extension tests build real WebAssembly components first, so they take
-longer than the rest.
+longer than the rest. GitHub runs the same tests, and `cargo clippy`, on every
+push to `master` and every pull request.
 
 ### macOS and Linux
 
@@ -820,7 +825,8 @@ used for PeakMail.
 ## Caveats
 
 - **On Windows**, there are no new-mail notifications or unread badge yet,
-  and PeakMail cannot be set as the default mail app or update itself.
+  and PeakMail cannot be set as the default mail app. A downloaded copy says
+  when there is a newer one and opens its page; it does not install it.
 - **An HTML message is written as text**, with the same marks for bold, lists
   and links.
 - **Changes made elsewhere do not arrive.** Archiving, moving and flagging are

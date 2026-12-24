@@ -1,0 +1,124 @@
+# Builds PeakMail for Windows. A tag such as v0.2.0 also publishes it as a
+# release of this repository, with the CHANGELOG.md section for that version as
+# its notes. Started by hand it only builds, and the zip is left on the run's
+# page. See RELEASING.md.
+name: Release for Windows
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    name: Build
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+
+      # Before the long build rather than after it.
+      - name: The tag, the version and the changelog agree
+        if: github.ref_type == 'tag'
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF_NAME -ne "v$version") {
+            throw "The tag is $env:GITHUB_REF_NAME, but Cargo.toml says $version."
+          }
+          if (-not (Select-String -Path CHANGELOG.md -Pattern "^## $([regex]::Escape($version))\s*$")) {
+            throw "CHANGELOG.md has no section for $version."
+          }
+
+      - run: rustup toolchain install
+
+      # No cache: what people download is built from the source alone.
+      - name: Build
+        env:
+          # The C runtime goes into the program. Without this it needs the
+          # Visual C++ redistributable, which a new Windows does not have.
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+          # Set only for a published build, which then looks for newer ones.
+          PEAKMAIL_WINDOWS_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          # Optional: without them "Sign in with Google" says it is not set up,
+          # and an app password still works.
+          PEAKMAIL_GOOGLE_CLIENT_ID: ${{ secrets.PEAKMAIL_GOOGLE_CLIENT_ID }}
+          PEAKMAIL_GOOGLE_CLIENT_SECRET: ${{ secrets.PEAKMAIL_GOOGLE_CLIENT_SECRET }}
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc -p peakmail
+
+      - name: It starts, and needs nothing installed
+        run: |
+          $exe = 'target/x86_64-pc-windows-msvc/release/peakmail.exe'
+          $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe))
+          if ($text -match '(?i)vcruntime140(_1)?\.dll') { throw 'peakmail.exe needs the Visual C++ redistributable.' }
+          $run = Start-Process $exe --help -Wait -PassThru -RedirectStandardOutput help.txt
+          Get-Content help.txt
+          if ($run.ExitCode -ne 0) { throw "peakmail.exe --help ended with $($run.ExitCode)." }
+          if (-not (Select-String -Path help.txt -Pattern 'peakmail' -Quiet)) { throw 'peakmail.exe --help said nothing.' }
+
+      - name: Pack
+        run: |
+          $dir = New-Item -ItemType Directory out/PeakMail
+          Copy-Item target/x86_64-pc-windows-msvc/release/peakmail.exe $dir
+          Copy-Item LICENSE (Join-Path $dir 'LICENSE.txt')
+          $zip = 'out/peakmail-windows-x86_64.zip'
+          Compress-Archive -Path $dir -DestinationPath $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  peakmail-windows-x86_64.zip`n" | Set-Content out/SHA256SUMS -NoNewline
+          Get-Content out/SHA256SUMS
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: peakmail-windows-x86_64
+          path: |
+            out/peakmail-windows-x86_64.zip
+            out/SHA256SUMS
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    if: github.ref_type == 'tag'
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # The only job that may write, and it runs nothing but this file.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: peakmail-windows-x86_64
+          path: out
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          (cd out && sha256sum -c SHA256SUMS)
+          awk -v v="${TAG#v}" '
+            /^## / { if (found) exit; found = ($2 == v); next }
+            found { print }
+          ' CHANGELOG.md > notes.md
+          cat >> notes.md <<'NOTES'
+
+          ---
+
+          **To install:** download `peakmail-windows-x86_64.zip`, unzip it and
+          start `peakmail.exe`. The program is not signed, so Windows may show
+          "Windows protected your PC" the first time.
+          NOTES
+          gh release create "$TAG" out/peakmail-windows-x86_64.zip out/SHA256SUMS \
+            --verify-tag --title "PeakMail ${TAG#v}" --notes-file notes.md

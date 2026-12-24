@@ -93,6 +93,8 @@ pub struct Release {
     pub version: Version,
     /// The changelog section for it, as the release notes.
     pub notes: String,
+    /// The file for this system: the disk image on macOS, and the only one
+    /// that is ever fetched from here.
     pub dmg_url: String,
     /// Where to send someone whose copy cannot update itself.
     pub page_url: String,
@@ -105,12 +107,6 @@ pub async fn check() -> Result<Option<Release>> {
     if cfg!(target_os = "linux") {
         return check_linux().await;
     }
-    // The releases have a disk image and Linux archives in them and nothing
-    // for Windows, so neither "up to date" nor "there is a new one" is true.
-    if cfg!(windows) {
-        bail!("there are no Windows releases to update from; build a newer version from source");
-    }
-
     let (status, body) = peakmail_net::http::fetch_status(
         RELEASES_API,
         "application/vnd.github+json",
@@ -133,8 +129,15 @@ pub async fn check() -> Result<Option<Release>> {
     let json: serde_json::Value =
         serde_json::from_slice(&body).context("reading the release list")?;
 
-    latest_from(&json)
+    latest_from(&json, DOWNLOAD)
 }
+
+/// How the name of this system's download ends.
+const DOWNLOAD: &str = if cfg!(windows) { "-windows-x86_64.zip" } else { ".dmg" };
+
+/// The tag a Windows download was built from, set by the release workflow and
+/// empty in a build that was not published.
+const WINDOWS_TAG: Option<&str> = option_env!("PEAKMAIL_WINDOWS_TAG");
 
 /// Every release rather than the latest one: the Linux beta is published as a
 /// prerelease, which `releases/latest` leaves out, so that Macs are never
@@ -146,10 +149,13 @@ const LINUX_TAG: Option<&str> = option_env!("PEAKMAIL_LINUX_TAG");
 
 /// Whether to look for updates without being asked.
 ///
-/// A copy that can replace itself, or a Linux one that came from a release and
-/// so has a newer download to point at. Not a build of somebody's own.
+/// A copy that can replace itself, or a Linux or Windows one that came from a
+/// release and so has a newer download to point at. Not a build of somebody's
+/// own.
 pub fn checks_by_itself() -> bool {
-    can_install() || (cfg!(target_os = "linux") && LINUX_TAG.is_some())
+    can_install()
+        || (cfg!(target_os = "linux") && LINUX_TAG.is_some())
+        || (cfg!(windows) && WINDOWS_TAG.is_some_and(|tag| !tag.is_empty()))
 }
 
 async fn check_linux() -> Result<Option<Release>> {
@@ -200,7 +206,9 @@ fn newest_linux(json: &serde_json::Value, mine: (Version, u32), arch: &str) -> O
 }
 
 /// The half of [`check`] that does not need the network, so it can be tested.
-fn latest_from(json: &serde_json::Value) -> Result<Option<Release>> {
+///
+/// `download` is how the name of the file for this system ends.
+fn latest_from(json: &serde_json::Value, download: &str) -> Result<Option<Release>> {
     // A draft is not published and a prerelease is not for everyone; either
     // one arriving here means the release workflow did something unusual, and
     // installing it would be worse than doing nothing.
@@ -221,8 +229,8 @@ fn latest_from(json: &serde_json::Value) -> Result<Option<Release>> {
         .into_iter()
         .flatten()
         .filter_map(|asset| asset["browser_download_url"].as_str())
-        .find(|url| url.to_ascii_lowercase().ends_with(".dmg"))
-        .with_context(|| format!("release {tag} has no disk image attached"))?
+        .find(|url| url.to_ascii_lowercase().ends_with(download))
+        .with_context(|| format!("release {tag} has no download for this system"))?
         .to_string();
 
     Ok(Some(Release {
@@ -668,7 +676,7 @@ mod tests {
 
     #[test]
     fn a_newer_release_is_offered_with_its_disk_image() {
-        let release = latest_from(&release_json("v99.0.0", "")).unwrap().expect("newer");
+        let release = latest_from(&release_json("v99.0.0", ""), ".dmg").unwrap().expect("newer");
 
         assert_eq!(release.version, Version(99, 0, 0));
         // The `.sha256` beside it ends in neither `.dmg` nor nothing: picking
@@ -678,17 +686,40 @@ mod tests {
     }
 
     #[test]
+    fn a_windows_copy_is_offered_the_windows_download() {
+        let json: serde_json::Value = serde_json::from_str(
+            r#"{
+                "tag_name": "v99.0.0",
+                "html_url": "https://example.test/release",
+                "body": "",
+                "assets": [
+                    { "browser_download_url": "https://example.test/SHA256SUMS" },
+                    { "browser_download_url": "https://example.test/peakmail-windows-x86_64.zip" }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let release = latest_from(&json, "-windows-x86_64.zip").unwrap().expect("newer");
+        assert_eq!(release.dmg_url, "https://example.test/peakmail-windows-x86_64.zip");
+        assert_eq!(release.page_url, "https://example.test/release");
+        // One system's release is not an update for the other.
+        assert!(latest_from(&json, ".dmg").is_err());
+        assert!(latest_from(&release_json("v99.0.0", ""), "-windows-x86_64.zip").is_err());
+    }
+
+    #[test]
     fn the_version_already_running_is_not_an_update() {
         let same = format!("v{}", current());
-        assert_eq!(latest_from(&release_json(&same, "")).unwrap(), None);
-        assert_eq!(latest_from(&release_json("v0.0.1", "")).unwrap(), None, "nor an older one");
+        assert_eq!(latest_from(&release_json(&same, ""), ".dmg").unwrap(), None);
+        assert_eq!(latest_from(&release_json("v0.0.1", ""), ".dmg").unwrap(), None, "nor an older one");
     }
 
     #[test]
     fn a_draft_or_a_prerelease_is_left_alone() {
-        assert_eq!(latest_from(&release_json("v99.0.0", r#""draft": true,"#)).unwrap(), None);
+        assert_eq!(latest_from(&release_json("v99.0.0", r#""draft": true,"#), ".dmg").unwrap(), None);
         assert_eq!(
-            latest_from(&release_json("v99.0.0", r#""prerelease": true,"#)).unwrap(),
+            latest_from(&release_json("v99.0.0", r#""prerelease": true,"#), ".dmg").unwrap(),
             None
         );
     }
@@ -702,7 +733,7 @@ mod tests {
             r#"{ "tag_name": "v99.0.0", "body": "", "assets": [] }"#,
         )
         .unwrap();
-        assert!(latest_from(&json).is_err());
+        assert!(latest_from(&json, ".dmg").is_err());
     }
 
     #[test]
