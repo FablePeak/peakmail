@@ -10,7 +10,7 @@
 //! through and becomes ordinary search text. `chore:` searches for "chore".
 
 use peakmail_core::{Flags, unix_from_civil};
-use rusqlite::types::Value;
+use rusqlite::{Connection, functions::FunctionFlags, types::Value};
 
 /// A parsed search box: the free text, and everything used to narrow it.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -56,7 +56,7 @@ impl Search {
         for token in tokens(input) {
             match split_operator(&token) {
                 Some((key, value)) => {
-                    if !search.apply(key, value, now) {
+                    if !search.apply(&key.to_ascii_lowercase(), value, now) {
                         // Not an operator after all. The whole token goes back
                         // into the text so that typing a URL, or a time like
                         // `10:30`, searches for what was typed.
@@ -111,45 +111,49 @@ impl Search {
         *self == Search::default()
     }
 
-    /// The FTS5 query for the free text, if there is any.
+    /// The FTS5 query for the words, wherever they were asked for, if there
+    /// are any.
+    ///
+    /// `from:` and `subject:` go to the index too, narrowed to its column:
+    /// answered from the table, they read every message there is. A sender is
+    /// indexed by name and address together, so `from:ana` finds Ana Ruiz
+    /// whether you remember her name or her address.
     pub fn fts(&self) -> Option<String> {
-        let query = to_fts_query(&self.text);
-        (!query.is_empty()).then_some(query)
+        let mut parts = Vec::new();
+        for (column, values) in [("sender", &self.from), ("subject", &self.subject)] {
+            let words = values.iter().map(|value| to_fts_query(value)).filter(|words| !words.is_empty());
+            parts.extend(words.map(|words| format!("{{{column}}} : ({words})")));
+        }
+        parts.extend(Some(to_fts_query(&self.text)).filter(|words| !words.is_empty()));
+        (!parts.is_empty()).then(|| parts.join(" AND "))
     }
 
-    /// The `AND …` clauses these operators add, pushing their values onto
+    /// Whether a folder, by its name and server path, is one `in:` asked for.
+    /// Compared as shown, which is what gets typed.
+    pub fn covers_folder(&self, name: &str, path: &str) -> bool {
+        use peakmail_core::folder_name::decode;
+        let (name, path) = (fold(&decode(name)), fold(&decode(path)));
+        self.folder.iter().map(|asked| fold(asked)).all(|asked| name.contains(&asked) || path.contains(&asked))
+    }
+
+    /// The `AND …` clauses the other operators add, pushing their values onto
     /// `params` in the order the placeholders appear.
     pub fn clauses(&self, params: &mut Vec<Value>) -> String {
         let mut sql = String::new();
 
-        // Sender and recipient are matched against name and address together:
-        // `from:ana` should find Ana Ruiz whether you remember her name or her
-        // address, and nobody types the one they are less sure of.
-        for name in &self.from {
-            sql.push_str(" AND (m.from_addr LIKE ? ESCAPE '\\' OR m.from_name LIKE ? ESCAPE '\\')");
-            params.push(like(name).into());
-            params.push(like(name).into());
-        }
         for name in &self.to {
-            sql.push_str(" AND (m.to_addrs LIKE ? ESCAPE '\\' OR m.cc_addrs LIKE ? ESCAPE '\\')");
-            params.push(like(name).into());
-            params.push(like(name).into());
-        }
-        for words in &self.subject {
-            sql.push_str(" AND m.subject LIKE ? ESCAPE '\\'");
-            params.push(like(words).into());
-        }
-        for folder in &self.folder {
             sql.push_str(
-                " AND m.mailbox_id IN (SELECT id FROM mailboxes
-                     WHERE name LIKE ? ESCAPE '\\' OR path LIKE ? ESCAPE '\\')",
+                " AND (folded(m.to_addrs) LIKE ? ESCAPE '\\' OR folded(m.cc_addrs) LIKE ? ESCAPE '\\')",
             );
-            params.push(like(folder).into());
-            params.push(like(folder).into());
+            params.push(like(name).into());
+            params.push(like(name).into());
         }
 
         if self.has_attachment {
-            sql.push_str(" AND m.has_attachments != 0");
+            sql.push_str(
+                " AND +m.id IN (SELECT id FROM messages INDEXED BY idx_messages_attachments
+                     WHERE has_attachments != 0)",
+            );
         }
         match self.seen {
             Some(true) => sql.push_str(&format!(" AND m.flags & {} != 0", Flags::SEEN)),
@@ -157,7 +161,13 @@ impl Search {
             None => {}
         }
         match self.flagged {
-            Some(true) => sql.push_str(&format!(" AND m.flags & {} != 0", Flags::FLAGGED)),
+            // Few messages are, so they are listed from the index over flags
+            // rather than looked for in every row.
+            Some(true) => sql.push_str(&format!(
+                " AND +m.id IN (SELECT id FROM messages INDEXED BY idx_messages_mailbox_flags
+                     WHERE flags & {} != 0)",
+                Flags::FLAGGED
+            )),
             Some(false) => sql.push_str(&format!(" AND m.flags & {} = 0", Flags::FLAGGED)),
             None => {}
         }
@@ -202,7 +212,7 @@ fn tokens(input: &str) -> Vec<String> {
     tokens
 }
 
-/// Splits `key:value`, lowercasing the key. `None` when there is no colon, or
+/// Splits `key:value`. `None` when there is no colon, or
 /// nothing before it.
 fn split_operator(token: &str) -> Option<(&str, &str)> {
     let (key, value) = token.split_once(':')?;
@@ -257,10 +267,68 @@ fn parse_date(value: &str, now: i64) -> Option<i64> {
     Some(unix_from_civil(year, month, day))
 }
 
-/// Wraps a value for a `LIKE`, escaping the wildcards it may contain.
+/// The function the operators' SQL calls, added to every connection that may
+/// run a search. See [`fold`].
+pub(crate) fn add_functions(conn: &Connection) -> rusqlite::Result<()> {
+    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+    conn.create_scalar_function("folded", 1, flags, |ctx| Ok(ctx.get::<Option<String>>(0)?.as_deref().map(fold)))
+}
+
+/// Text without the case and accents of its letters: `Đặng` is `dang`.
+///
+/// What the full-text index does to words, and one step more: Unicode has
+/// `đ` as a letter of its own rather than a `d` with a mark, so the index
+/// keeps it, but nobody typing without accents types it.
+pub fn fold(text: &str) -> String {
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .filter(|c| !matches!(c, '\u{300}'..='\u{36f}'))
+        .map(|c| match c {
+            'à'..='å' | 'ā' | 'ă' | 'ą' | 'ạ'..='ặ' => 'a',
+            'ç' | 'ć' | 'č' => 'c',
+            'đ' | 'ď' => 'd',
+            'è'..='ë' | 'ē' | 'ę' | 'ě' | 'ẹ'..='ệ' => 'e',
+            'ì'..='ï' | 'ĩ' | 'ī' | 'ỉ' | 'ị' => 'i',
+            'ñ' | 'ń' | 'ň' => 'n',
+            'ò'..='ö' | 'ø' | 'ō' | 'ő' | 'ơ' | 'ọ'..='ợ' => 'o',
+            'ś' | 'š' | 'ş' => 's',
+            'ù'..='ü' | 'ũ' | 'ū' | 'ů' | 'ű' | 'ư' | 'ụ'..='ự' => 'u',
+            'ý' | 'ÿ' | 'ỳ'..='ỹ' => 'y',
+            'ź' | 'ż' | 'ž' => 'z',
+            c => c,
+        })
+        .collect()
+}
+
+/// Wraps a value for a `LIKE` against `folded` text, escaping the wildcards
+/// it may contain.
 pub(crate) fn like(value: &str) -> String {
-    let escaped = value.replace('\\', r"\\").replace('%', r"\%").replace('_', r"\_");
+    let escaped = fold(value).replace('\\', r"\\").replace('%', r"\%").replace('_', r"\_");
     format!("%{escaped}%")
+}
+
+/// The ways a typed word may be written in the index: each `d` may be a `đ`.
+///
+/// Asked for both ways rather than indexed as one letter, which would mean
+/// reading and indexing every stored message again. A word with many of them
+/// is only tried with all of them one way or the other.
+fn spellings(word: &str) -> Vec<String> {
+    let found: Vec<usize> = word.char_indices().filter(|(_, c)| matches!(c, 'd' | 'D')).map(|(i, _)| i).collect();
+    let choices: Vec<u32> = match found.len() {
+        n @ 0..=3 => (0..1 << n).collect(),
+        _ => vec![0, u32::MAX],
+    };
+    choices
+        .into_iter()
+        .map(|choice| {
+            word.char_indices()
+                .map(|(i, c)| match found.iter().position(|at| *at == i) {
+                    Some(nth) if choice >> nth.min(31) & 1 == 1 => 'đ',
+                    _ => c,
+                })
+                .collect()
+        })
+        .collect()
 }
 
 /// Rewrites free text into an FTS5 query.
@@ -275,7 +343,14 @@ pub fn to_fts_query(input: &str) -> String {
                 .chars()
                 .filter(|c| c.is_alphanumeric() || matches!(c, '@' | '.' | '-' | '_'))
                 .collect();
-            (!cleaned.is_empty()).then(|| format!("\"{cleaned}\"*"))
+            if cleaned.is_empty() {
+                return None;
+            }
+            let ways: Vec<String> = spellings(&cleaned).iter().map(|way| format!("\"{way}\"*")).collect();
+            Some(match ways.len() {
+                1 => ways.concat(),
+                _ => format!("({})", ways.join(" OR ")),
+            })
         })
         .collect();
 
@@ -387,10 +462,33 @@ mod tests {
 
     #[test]
     fn wildcards_in_a_value_are_escaped_rather_than_matching_everything() {
-        // Without the escape, `from:%` matches every message ever received.
+        // Without the escape, `to:%` matches every message ever received.
         let mut params = Vec::new();
-        parse("from:100%").clauses(&mut params);
+        parse("to:100%").clauses(&mut params);
         assert_eq!(params[0], Value::Text(r"%100\%%".into()));
+    }
+
+    #[test]
+    fn a_d_is_looked_for_both_ways() {
+        assert_eq!(to_fts_query("dang"), "(\"dang\"* OR \"đang\"*)");
+        assert_eq!(to_fts_query("đang"), "\"đang\"*", "typed on purpose");
+        assert_eq!(spellings("dad").len(), 4);
+        assert_eq!(spellings("ddddd"), ["ddddd", "đđđđđ"]);
+    }
+
+    #[test]
+    fn from_and_subject_are_asked_of_the_index() {
+        assert_eq!(
+            parse("from:\"Ana Ruiz\" subject:roof leak").fts().unwrap(),
+            "{sender} : (\"Ana\"* AND \"Ruiz\"*) AND {subject} : (\"roof\"*) AND \"leak\"*"
+        );
+    }
+
+    #[test]
+    fn folding_takes_the_accents_off_vietnamese() {
+        assert_eq!(fold("Đặng Thị Ánh, thư ĐÃ GỬI"), "dang thi anh, thu da gui");
+        assert_eq!(fold("ấ ằ ẵ ễ ỉ ộ ỡ ữ ỵ"), "a a a e i o o u y");
+        assert_eq!(fold("a\u{301}"), "a", "written as two characters");
     }
 
     #[test]

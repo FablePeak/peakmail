@@ -13,7 +13,7 @@ use crate::ui::prelude::*;
 use crate::ui::{
     AnyElement, Context, Entity, FontWeight, SharedString, Subscription, Window, div, px,
 };
-use peakmail_core::{AccountId, MailboxId, MailboxRole};
+use peakmail_core::{folder_name, AccountId, MailboxId, MailboxRole};
 use peakmail_net::{Config, FolderOp};
 use peakmail_store::Scope;
 
@@ -120,7 +120,7 @@ impl Workspace {
                         .mailboxes
                         .iter()
                         .find(|m| m.id == mailbox)
-                        .map(|m| m.path.clone())
+                        .map(|m| m.display_path())
                         .unwrap_or_default(),
                     _ => String::new(),
                 };
@@ -237,15 +237,15 @@ impl Workspace {
                                 .upsert_mailbox(account_id, path, MailboxRole::Other)
                                 .map(|id| {
                                     this.scope = Scope::Mailbox(id);
-                                    trf("Created {path}", &[("path", path)])
+                                    trf("Created {path}", &[("path", &folder_name::decode(path))])
                                 }),
                             (FolderOp::Rename { to, .. }, Some(mailbox)) => store
                                 .rename_mailbox(mailbox, to, &delimiter)
                                 .map(|moved| match moved {
-                                    1 => trf("Renamed to {to}", &[("to", to)]),
+                                    1 => trf("Renamed to {to}", &[("to", &folder_name::decode(to))]),
                                     n => trf(
                                         "Renamed to {to} and {count} inside it",
-                                        &[("to", to), ("count", &(n - 1))],
+                                        &[("to", &folder_name::decode(to)), ("count", &(n - 1))],
                                     ),
                                 }),
                             (FolderOp::Delete { path }, Some(mailbox)) => {
@@ -255,10 +255,10 @@ impl Workspace {
                                     this.scope = Scope::Everything;
                                 }
                                 store.delete_mailbox(mailbox).map(|count| match count {
-                                    0 => trf("Deleted {path}", &[("path", path)]),
+                                    0 => trf("Deleted {path}", &[("path", &folder_name::decode(path))]),
                                     n => trf(
                                         "Deleted {path} and {count} messages",
-                                        &[("path", path), ("count", &n)],
+                                        &[("path", &folder_name::decode(path)), ("count", &n)],
                                     ),
                                 })
                             }
@@ -298,20 +298,20 @@ impl Workspace {
     ) -> Result<(AccountId, FolderOp, Option<MailboxId>), String> {
         match action {
             FolderAction::Create { account } => {
-                let path = clean_path(typed, delimiter)?;
+                let path = folder_name::encode(&clean_path(typed, delimiter)?);
                 if self
                     .mailboxes
                     .iter()
                     .any(|m| m.account_id == account && m.path.eq_ignore_ascii_case(&path))
                 {
-                    return Err(trf("{path} already exists", &[("path", &path)]));
+                    return Err(trf("{path} already exists", &[("path", &folder_name::decode(&path))]));
                 }
                 Ok((account, FolderOp::Create { path }, None))
             }
             FolderAction::Rename { mailbox } => {
                 let folder =
                     self.mailboxes.iter().find(|m| m.id == mailbox).ok_or(tr("no such folder"))?;
-                let path = clean_path(typed, delimiter)?;
+                let path = folder_name::encode(&clean_path(typed, delimiter)?);
                 if path == folder.path {
                     return Err(tr("That is the name it already has").into());
                 }
@@ -349,13 +349,13 @@ impl Workspace {
                     .mailboxes
                     .iter()
                     .find(|m| m.id == mailbox)
-                    .map(|m| m.path.clone())
+                    .map(|m| m.display_path())
                     .unwrap_or_default();
                 (trf("Rename {name}", &[("name", &name)]), String::new(), tr("Rename"))
             }
             FolderAction::Delete { mailbox } => {
                 let folder = self.mailboxes.iter().find(|m| m.id == mailbox);
-                let name = folder.map(|m| m.path.clone()).unwrap_or_default();
+                let name = folder.map(|m| m.display_path()).unwrap_or_default();
                 let held = folder.map(|m| m.total).unwrap_or(0);
                 (
                     trf("Delete {name}?", &[("name", &name)]),

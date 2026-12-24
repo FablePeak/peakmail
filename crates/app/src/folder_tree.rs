@@ -102,7 +102,7 @@ pub fn build<'a>(folders: &[&'a Mailbox]) -> Vec<Node<'a>> {
                 None => {
                     level.push(Node {
                         path: prefix.clone(),
-                        name: segment.to_string(),
+                        name: peakmail_core::folder_name::decode(segment),
                         mailbox: None,
                         children: Vec::new(),
                     });
@@ -235,6 +235,14 @@ mod tests {
             unread,
             server_total: 0,
         }
+    }
+
+    #[test]
+    fn a_name_in_the_servers_encoding_is_read_and_its_path_kept() {
+        let folder = mailbox("[Gmail]/Th&AbA- r&AOE-c", 0);
+        let tree = build(&[&folder]);
+        assert_eq!(tree[0].children[0].name, "Thư rác");
+        assert_eq!(tree[0].children[0].path, "[Gmail]/Th&AbA- r&AOE-c", "commands go by this");
     }
 
     /// The rows as drawn.

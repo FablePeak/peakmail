@@ -19,6 +19,7 @@ pub mod search;
 pub mod suggest;
 pub mod triage;
 
+pub use search::fold;
 use search::Search;
 
 use anyhow::{Context as _, Result};
@@ -32,6 +33,7 @@ use peakmail_core::{
 };
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter, types::Value};
 use std::{
+    collections::{HashMap, HashSet, hash_map::Entry},
     path::Path,
     sync::{Arc, Mutex, MutexGuard},
 };
@@ -273,6 +275,7 @@ impl Store {
         )
         .with_context(|| format!("opening a reader on {}", path.display()))?;
         conn.execute_batch(&format!("PRAGMA temp_store = MEMORY; {READ_PRAGMAS}"))?;
+        search::add_functions(&conn)?;
         Ok(Some(conn))
     }
 
@@ -296,6 +299,7 @@ impl Store {
              PRAGMA temp_store = MEMORY;
              {READ_PRAGMAS}",
         ))?;
+        search::add_functions(&conn)?;
 
         let mut store = Inner { conn, threader: None, people: false };
         store.migrate()?;
@@ -531,7 +535,8 @@ impl Store {
                 id: MailboxId(r.get(0)?),
                 account_id: AccountId(r.get(1)?),
                 path: r.get(2)?,
-                name: r.get(3)?,
+                // Stored as the server spells it, like the path it ends.
+                name: peakmail_core::folder_name::decode(&r.get::<_, String>(3)?),
                 role: MailboxRole::from_stored(&role),
                 total: r.get(5)?,
                 unread: r.get(6)?,
@@ -880,6 +885,25 @@ impl Store {
                 continue;
             };
 
+            // Moved or sent from here, it is in this folder already and only
+            // waiting to hear its UID, as in `ingest`. A copy beside it would
+            // show the message twice.
+            let adopted = tx
+                .prepare_cached(
+                    "UPDATE messages SET uid = ?2, flags = ?3, gm_msgid = ?4
+                     WHERE id = (
+                         SELECT w.id FROM messages w JOIN messages s ON s.id = ?5
+                         WHERE w.mailbox_id = ?1 AND w.uid IS NULL
+                           AND w.rfc_message_id = s.rfc_message_id AND s.rfc_message_id != ''
+                         ORDER BY w.id LIMIT 1
+                     )
+                     AND NOT EXISTS (SELECT 1 FROM messages WHERE mailbox_id = ?1 AND uid = ?2)",
+                )?
+                .execute(params![mailbox.0, uid, flags.0, gm_msgid as i64, source])?;
+            if adopted > 0 {
+                continue;
+            }
+
             // `DO NOTHING`: already here under this UID, which is a message
             // that needs neither a copy nor a download.
             let id: Option<i64> = tx
@@ -1028,16 +1052,58 @@ impl Store {
         conversations_page(&this.conn, scope, query, limit)
     }
 
-    /// Every message in a conversation, oldest first, across all mailboxes.
-    pub fn thread(&self, thread_id: ThreadId) -> Result<Vec<Envelope>> {
+    /// Every message in the conversation `open` belongs to, oldest first,
+    /// across all mailboxes.
+    ///
+    /// Each once, however many folders it is in: Gmail files everything under
+    /// All Mail as well, and a conversation that says everything twice cannot
+    /// be read. The copy kept is `open` itself, else the one in the same
+    /// folder, else the one in the folder that comes first — so what is done
+    /// to a message is done where the reader is.
+    pub fn thread(&self, open: &Envelope) -> Result<Vec<Envelope>> {
         let this = self.lock();
         let mut stmt = this.conn.prepare_cached(
-            "SELECT id, account_id, mailbox_id, thread_id, from_name, from_addr,
-                    subject, date_ts, snippet, flags, has_attachments, size
-             FROM messages WHERE thread_id = ?1 ORDER BY date_ts ASC",
+            "SELECT m.id, m.account_id, m.mailbox_id, m.thread_id, m.from_name, m.from_addr,
+                    m.subject, m.date_ts, m.snippet, m.flags, m.has_attachments, m.size,
+                    m.rfc_message_id, b.role
+             FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id
+             WHERE m.thread_id = ?1 ORDER BY m.date_ts ASC, m.id ASC",
         )?;
-        let rows = stmt.query_map([thread_id.0], read_envelope)?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let rows = stmt.query_map([open.thread_id.0], |r| {
+            Ok((read_envelope(r)?, r.get::<_, String>(12)?, r.get::<_, String>(13)?))
+        })?;
+
+        let mut thread: Vec<Envelope> = Vec::new();
+        // Where each message is in `thread`, and how good a copy that is.
+        let mut kept = HashMap::new();
+        for row in rows {
+            let (envelope, message_id, role) = row?;
+            let rank = (
+                envelope.id != open.id,
+                envelope.mailbox_id != open.mailbox_id,
+                MailboxRole::from_stored(&role).sort_key(),
+            );
+            // Without a Message-ID there is no telling a copy from another
+            // message, so every one is shown.
+            if message_id.is_empty() {
+                thread.push(envelope);
+                continue;
+            }
+            match kept.entry((envelope.account_id, message_id)) {
+                Entry::Vacant(slot) => {
+                    slot.insert((thread.len(), rank));
+                    thread.push(envelope);
+                }
+                Entry::Occupied(mut slot) => {
+                    let (at, best) = *slot.get();
+                    if rank < best {
+                        slot.insert((at, rank));
+                        thread[at] = envelope;
+                    }
+                }
+            }
+        }
+        Ok(thread)
     }
 
     pub fn body(&self, id: MessageId) -> Result<Option<Body>> {
@@ -1889,6 +1955,28 @@ impl Store {
         Ok(gone.len())
     }
 
+    /// Which of the UIDs a server listed for a folder are not here, oldest
+    /// first.
+    ///
+    /// One in the outbox is not missing: it is a message moved or deleted here
+    /// that the server has not been told about yet.
+    pub fn missing_uids(&self, mailbox: MailboxId, folder: &str, listed: &[u32]) -> Result<Vec<u32>> {
+        let this = self.lock();
+        let mut stmt = this.conn.prepare_cached(
+            "SELECT uid FROM messages WHERE mailbox_id = ?1 AND uid IS NOT NULL
+             UNION
+             SELECT o.uid FROM outbox o JOIN mailboxes b ON b.id = ?1 AND b.account_id = o.account_id
+             WHERE o.folder = ?2 AND o.uid IS NOT NULL",
+        )?;
+        let known = stmt
+            .query_map(params![mailbox.0, folder], |r| r.get::<_, u32>(0))?
+            .collect::<Result<std::collections::HashSet<_>, _>>()?;
+        let mut missing: Vec<u32> = listed.iter().copied().filter(|uid| !known.contains(uid)).collect();
+        missing.sort_unstable();
+        missing.dedup();
+        Ok(missing)
+    }
+
     pub fn max_uid(&self, mailbox: MailboxId) -> Result<u32> {
         let this = self.lock();
         let uid: Option<u32> = this.conn.query_row(
@@ -1910,6 +1998,10 @@ impl Store {
 /// newest messages pick the conversations, and then every matching message
 /// in just those conversations is read to count them.
 fn conversations_page(conn: &Connection, scope: Scope, query: &Query, limit: usize) -> Result<Vec<Envelope>> {
+    // A search is small enough to count in full the first time.
+    if query.is_search() {
+        return query_conversations(conn, scope, query, None, SEARCH_LIMIT, limit);
+    }
     let depth = limit.saturating_mul(8).max(limit);
     let picked = query_conversations(conn, scope, query, None, depth, limit)?;
     if picked.is_empty() {
@@ -1924,7 +2016,7 @@ fn conversations_page(conn: &Connection, scope: Scope, query: &Query, limit: usi
 fn fold_conversations(messages: impl IntoIterator<Item = Envelope>, limit: usize) -> Vec<Envelope> {
     let mut rows: Vec<Envelope> = Vec::new();
     // Where each thread's row lives in `rows`, so folding stays linear.
-    let mut seen: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
+    let mut seen: HashMap<i64, usize> = HashMap::new();
 
     for message in messages {
         match seen.get(&message.thread_id.0) {
@@ -2010,8 +2102,14 @@ fn with_envelopes<R>(
     limit: usize,
     consume: impl FnOnce(&mut dyn Iterator<Item = Envelope>) -> R,
 ) -> Result<R> {
-    // Bound in the order the placeholders appear: scope, then whatever the
-    // search box added, then the limit.
+    if let Query::Text(text) = query
+        && query.is_search()
+    {
+        let rows = search_rows(conn, scope, text, limit.min(SEARCH_LIMIT))?;
+        return Ok(consume(&mut rows.into_iter()));
+    }
+
+    // Bound in the order the placeholders appear: scope, then the limit.
     let mut values: Vec<Value> = Vec::new();
 
     let scope_sql: String = match scope {
@@ -2082,20 +2180,8 @@ fn with_envelopes<R>(
         Query::Unread => filter_sql = format!(" AND m.flags & {} = 0", Flags::SEEN),
         Query::Flagged => filter_sql = format!(" AND m.flags & {} != 0", Flags::FLAGGED),
         Query::Priority => filter_sql = format!(" AND {}", triage::in_priority_sql()),
-        Query::Text(text) => {
-            let search = Search::parse(text, now_seconds());
-            filter_sql = search.clauses(&mut values);
-
-            // The full-text index only sees what was left after the
-            // operators were taken out, so `from:ana roof` is a sender
-            // filter and a one-word search rather than a search for both.
-            if let Some(fts) = search.fts() {
-                filter_sql.push_str(
-                    " AND m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)",
-                );
-                values.push(fts.into());
-            }
-        }
+        // A search went to `search_rows` above; this is an empty box.
+        Query::Text(_) => {}
     }
 
     // Narrowed to some conversations, for a first page that has to count each
@@ -2138,6 +2224,146 @@ fn with_envelopes<R>(
         Some(e) => Err(e.into()),
         None => Ok(consumed),
     }
+}
+
+/// The most messages one search returns: the newest.
+///
+/// The first letter typed matches most of a mailbox. Nobody reads eighty
+/// thousand results, but bringing them all in costs seconds and tens of
+/// megabytes for every key pressed on the way to a longer word.
+pub const SEARCH_LIMIT: usize = 5_000;
+
+/// The newest `limit` messages a search finds, each once.
+///
+/// Walks the messages newest first, along the index the list itself uses, and
+/// stops when there are enough: what is read from the table is what is shown,
+/// not what matched. The index is named because without statistics SQLite can
+/// pick one that reads the whole table for every row.
+///
+/// Gmail files everything under All Mail as well, and a search that found each
+/// message twice would act on it twice too. The copy kept is the one in the
+/// folder a message is most itself in: its inbox before a label, a label
+/// before All Mail.
+///
+/// Deleted mail and spam are left out of a search of everything, unless `in:`
+/// asks for their folder: a result that was just deleted has to go.
+fn search_rows(conn: &Connection, scope: Scope, text: &str, limit: usize) -> Result<Vec<Envelope>> {
+    let search = Search::parse(text, now_seconds());
+
+    // Every folder, with whose it is, how good a copy one of its messages is,
+    // and whether `in:` asked for it.
+    let mut folders = HashMap::new();
+    let mut bins = HashSet::new();
+    let mut stmt = conn.prepare_cached("SELECT id, account_id, name, path, role FROM mailboxes")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let role = MailboxRole::from_stored(&row.get::<_, String>(4)?);
+        if matches!(role, MailboxRole::Trash | MailboxRole::Junk) {
+            bins.insert(row.get::<_, i64>(0)?);
+        }
+        let rank = match role {
+            MailboxRole::Archive => 6,
+            MailboxRole::Other => 3,
+            role => role.sort_key(),
+        };
+        let asked = search.covers_folder(&row.get::<_, String>(2)?, &row.get::<_, String>(3)?);
+        folders.insert(row.get::<_, i64>(0)?, (row.get::<_, i64>(1)?, rank, asked));
+    }
+
+    // What to walk: whole accounts, or the folders the search is kept to.
+    let in_folders = |ids: Vec<i64>| -> (&str, &str, Vec<i64>) {
+        ("mailbox_id", "idx_messages_mailbox_date", ids)
+    };
+    let (column, index, walks) = match scope {
+        Scope::Everything if search.folder.is_empty() => {
+            let mut accounts: Vec<i64> = folders.values().map(|(account, ..)| *account).collect();
+            accounts.sort_unstable();
+            accounts.dedup();
+            ("account_id", "idx_messages_account_date", accounts)
+        }
+        Scope::Everything => in_folders(folders.keys().copied().collect()),
+        Scope::Mailbox(id) => in_folders(vec![id.0]),
+        Scope::Account(id) => in_folders(inbox_ids(conn, id)?),
+    };
+
+    let mut wanted: Vec<Value> = Vec::new();
+    let mut filter = String::new();
+    // `+` keeps the matches a test on each row rather than the way in, which
+    // would mean reading and sorting all of them.
+    if let Some(words) = search.fts() {
+        filter.push_str(" AND +m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)");
+        wanted.push(words.into());
+    }
+    filter.push_str(&search.clauses(&mut wanted));
+    let sql = format!(
+        "SELECT m.id, m.account_id, m.mailbox_id, m.thread_id, m.from_name, m.from_addr,
+                m.subject, m.date_ts, m.snippet, m.flags, m.has_attachments, m.size,
+                m.rfc_message_id, m.gm_msgid IS NOT NULL
+         FROM messages m INDEXED BY {index}
+         WHERE m.{column} = ?{filter}
+         ORDER BY m.date_ts DESC"
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+
+    let mut found: Vec<Envelope> = Vec::new();
+    let hasher = std::hash::RandomState::new();
+    for walk in walks {
+        if column == "mailbox_id" && !folders.get(&walk).is_some_and(|(.., asked)| *asked) {
+            continue;
+        }
+        let from = found.len();
+        // Where each message is in `found`, by its Message-ID. Without one
+        // there is no telling a copy from another message.
+        // Kept as hashes: five thousand Message-IDs are more text than the rows.
+        let mut copies: HashMap<u64, usize> = HashMap::new();
+        // Deleting on Gmail takes a message out of every other folder, which
+        // here the next sync does. Until then its copies are as deleted as it.
+        let mut binned: Vec<u64> = Vec::new();
+        let mut rows = stmt.query(params_from_iter([Value::from(walk)].iter().chain(&wanted)))?;
+        while found.len() - from < limit
+            && let Some(row) = rows.next()?
+        {
+            let message_id = row.get_ref(12)?.as_bytes()?;
+            let same = std::hash::BuildHasher::hash_one(&hasher, message_id);
+            if column == "account_id" && bins.contains(&row.get::<_, i64>(2)?) {
+                if row.get(13)? && !message_id.is_empty() {
+                    binned.push(same);
+                }
+                continue;
+            }
+            let envelope = read_envelope(row)?;
+            if message_id.is_empty() {
+                found.push(envelope);
+                continue;
+            }
+            match copies.entry(same) {
+                Entry::Vacant(slot) => {
+                    slot.insert(found.len());
+                    found.push(envelope);
+                }
+                Entry::Occupied(slot) => {
+                    let rank = |mailbox: MailboxId| folders.get(&mailbox.0).map_or(9, |(_, rank, _)| *rank);
+                    let kept = &mut found[*slot.get()];
+                    if rank(envelope.mailbox_id) < rank(kept.mailbox_id) {
+                        *kept = envelope;
+                    }
+                }
+            }
+        }
+        let gone: HashSet<usize> = binned.iter().filter_map(|same| copies.get(same).copied()).collect();
+        if !gone.is_empty() {
+            let mut at = 0;
+            found.retain(|_| {
+                at += 1;
+                !gone.contains(&(at - 1))
+            });
+        }
+    }
+
+    // One walk is in order already, and sorting it again changes nothing.
+    found.sort_by_key(|envelope| std::cmp::Reverse(envelope.date));
+    found.truncate(limit);
+    Ok(found)
 }
 
 /// The inbox folders one account has — usually exactly one.
@@ -2290,7 +2516,7 @@ fn decode_attachments(encoded: &str) -> Vec<Attachment> {
 ///
 /// Every `if version < n` block below has to leave the database at this
 /// number; they are applied in order for exactly that reason.
-pub const SCHEMA_VERSION: u32 = 21;
+pub const SCHEMA_VERSION: u32 = 24;
 
 impl Inner {
     fn migrate(&mut self) -> Result<()> {
@@ -2785,6 +3011,55 @@ impl Inner {
             )?;
         }
 
+        if version < 22 {
+            // What `has:attachment` is answered from. Few messages carry a
+            // file, so finding them in the table meant reading all of it:
+            // seconds, the first time after a launch.
+            self.conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_messages_attachments
+                     ON messages(id) WHERE has_attachments != 0;
+
+                 PRAGMA user_version = 22;",
+            )?;
+        }
+
+        if version < 23 {
+            // Mail moved or sent from here that Gmail's copy was then filed
+            // beside rather than joined to: the message is in the folder
+            // twice, once as the server has it and once waiting for a UID that
+            // will never come. The second goes. See `Store::copy_gmail`.
+            let doubled: Vec<i64> = self
+                .conn
+                .prepare(
+                    "SELECT m.id FROM messages m
+                     WHERE m.uid IS NULL AND m.rfc_message_id != ''
+                       AND EXISTS (SELECT 1 FROM messages t
+                                   WHERE t.rfc_message_id = m.rfc_message_id
+                                     AND +t.mailbox_id = m.mailbox_id AND t.uid IS NOT NULL)",
+                )?
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            for id in doubled {
+                self.conn
+                    .execute("INSERT INTO messages_fts (messages_fts, rowid) VALUES ('delete', ?1)", [id])
+                    .ok();
+                self.conn.execute("DELETE FROM bodies WHERE message_id = ?1", [id])?;
+                self.conn.execute("DELETE FROM messages WHERE id = ?1", [id])?;
+            }
+            self.conn.execute_batch("PRAGMA user_version = 23;")?;
+        }
+
+        if version < 24 {
+            // How a change names a message whose UID is not known yet, which
+            // is every message moved a second time before its new folder has
+            // been synced. See `outbox::PendingOp`. Guarded like `reply_to`.
+            if !self.has_column("outbox", "rfc_message_id")? {
+                self.conn
+                    .execute("ALTER TABLE outbox ADD COLUMN rfc_message_id TEXT NOT NULL DEFAULT ''", [])?;
+            }
+            self.conn.execute_batch("PRAGMA user_version = 24;")?;
+        }
+
         // The FTS index is created separately: contentless-delete needs a
         // recent SQLite, and an old one should cost search, not startup.
         let fts = self.conn.execute_batch(
@@ -3183,6 +3458,60 @@ mod tests {
         assert!(again.is_empty() && missing.is_empty());
     }
 
+    #[test]
+    fn a_message_moved_here_is_not_doubled_by_gmails_copy() {
+        let (store, inbox, account) = store_with_mailbox();
+        let label = store.upsert_mailbox(account, "Roof", MailboxRole::Other).unwrap();
+        let mut quote = message(inbox, account, 1, "Roof quote");
+        quote.gm_msgid = Some(77);
+        let id = store.ingest(&[quote]).unwrap()[0].id;
+        // All Mail has it too, which is what the copy is made from once the
+        // message itself has moved.
+        let all = store.upsert_mailbox(account, "[Gmail]/All Mail", MailboxRole::Archive).unwrap();
+        store.copy_gmail(account, all, &[(900, Flags::default(), 77)]).unwrap();
+
+        store.move_message(id, label).unwrap();
+        let (copied, missing) = store.copy_gmail(account, label, &[(5, Flags(Flags::SEEN), 77)]).unwrap();
+        assert!(copied.is_empty() && missing.is_empty(), "nothing arrived");
+
+        let rows = store.envelopes(Scope::Mailbox(label), &Query::All, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, id);
+        assert_eq!(store.max_uid(label).unwrap(), 5, "and it knows its UID now");
+    }
+
+    #[test]
+    fn upgrading_removes_the_doubles_and_nothing_else() {
+        let dir = std::env::temp_dir().join(format!("peakmail-doubles-{}", std::process::id()));
+        let path = dir.join("mail.db");
+        {
+            let store = Store::open(&path).unwrap();
+            let account = store.add_account("Test", "me@example.com", 0).unwrap();
+            let sent = store.upsert_mailbox(account, "Sent", MailboxRole::Sent).unwrap();
+            let kept = message(sent, account, 1, "Quince");
+            let double = IncomingMessage { uid: None, ..kept.clone() };
+            // Still waiting for its UID, and the only copy there is.
+            let waiting = IncomingMessage { uid: None, ..message(sent, account, 2, "Waiting") };
+            // The local ones first, as `ingest` would join them otherwise.
+            store.ingest(&[waiting, kept, double]).unwrap();
+            assert_eq!(store.message_count().unwrap(), 3);
+            store.lock().conn.execute_batch("PRAGMA user_version = 22;").unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let mut left: Vec<String> = store
+            .envelopes(Scope::Everything, &Query::Text("in:sent".into()), 10)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.subject)
+            .collect();
+        left.sort();
+        assert_eq!(left, ["Quince", "Waiting"]);
+        assert_eq!(store.message_count().unwrap(), 2);
+        assert_eq!(store.max_uid(store.mailboxes().unwrap()[0].id).unwrap(), 1, "the server's copy");
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// A mailbox with enough variety for the search operators to bite on.
     fn store_with_a_mixed_mailbox() -> (Store, MailboxId, MailboxId) {
         let (store, inbox, account) = store_with_mailbox();
@@ -3254,6 +3583,103 @@ mod tests {
         // Operators stack, and an impossible combination is empty rather than
         // an error.
         assert_eq!(subjects("is:read has:attachment"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn operators_find_vietnamese_names_and_folders_however_they_are_written() {
+        let (store, _, account) = store_with_mailbox();
+        let sent = store
+            .upsert_mailbox(account, "[Gmail]/Th&AbA- &AREA4w- g&Hu0-i", MailboxRole::Sent)
+            .unwrap();
+        let mut note = message(sent, account, 1, "ĐƠN HÀNG mới");
+        note.from = Address::new("Đặng Ánh", "dang@example.com");
+        store.ingest(&[note]).unwrap();
+
+        for query in [
+            "from:đặng", "from:dang", "FROM:DANG", "subject:\"đơn hàng\"", "subject:\"don hang\"", "don hang",
+            "dang anh", "in:\"thư đã gửi\"", "in:\"Đã Gửi\"", "in:\"thu da gui\" moi",
+        ] {
+            let found = store.envelopes(Scope::Everything, &Query::Text(query.into()), 10).unwrap();
+            assert_eq!(found.len(), 1, "{query}");
+        }
+        let found = store.envelopes(Scope::Everything, &Query::Text("from:đinh".into()), 10).unwrap();
+        assert!(found.is_empty(), "another name");
+    }
+
+    #[test]
+    fn a_search_brings_in_the_newest_and_no_more() {
+        let (store, inbox, account) = store_with_mailbox();
+        let mail: Vec<_> = (1..=SEARCH_LIMIT as u32 + 20)
+            .map(|uid| IncomingMessage { date: i64::from(uid), ..message(inbox, account, uid, "Quince") })
+            .collect();
+        store.ingest(&mail).unwrap();
+
+        let found = store.envelopes(Scope::Everything, &Query::Text("quin".into()), 200_000).unwrap();
+        assert_eq!(found.len(), SEARCH_LIMIT);
+        assert_eq!(found[0].date, SEARCH_LIMIT as i64 + 20);
+        assert!(found.windows(2).all(|pair| pair[0].date > pair[1].date));
+        // A list that is not a search is not cut.
+        assert_eq!(store.envelopes(Scope::Mailbox(inbox), &Query::All, 200_000).unwrap().len(), mail.len());
+    }
+
+    #[test]
+    fn a_uid_the_server_lists_and_the_store_lacks_is_missing() {
+        let (store, inbox, account) = store_with_mailbox();
+        let archive = store.upsert_mailbox(account, "Archive", MailboxRole::Archive).unwrap();
+        store.ingest(&[message(inbox, account, 1, "One"), message(inbox, account, 5, "Five")]).unwrap();
+        assert_eq!(store.missing_uids(inbox, "INBOX", &[5, 4, 1, 3]).unwrap(), [3, 4]);
+
+        // Moved here and not on the server yet: fetching it would bring it back.
+        let five = store.envelopes(Scope::Mailbox(inbox), &Query::All, 10).unwrap();
+        let five = five.iter().find(|e| e.subject == "Five").unwrap().id;
+        store.move_message(five, archive).unwrap();
+        assert_eq!(store.missing_uids(inbox, "INBOX", &[1, 3, 5]).unwrap(), [3]);
+    }
+
+    #[test]
+    fn a_search_of_every_folder_finds_a_message_once() {
+        let (store, inbox, account) = store_with_mailbox();
+        let all = store.upsert_mailbox(account, "[Gmail]/All Mail", MailboxRole::Archive).unwrap();
+        let waiting = message(inbox, account, 1, "Waiting quince");
+        let mut copy = message(all, account, 9, "Waiting quince");
+        copy.rfc_message_id = waiting.rfc_message_id.clone();
+        store.ingest(&[copy, waiting]).unwrap();
+
+        let find = |query: &str| {
+            store.envelopes(Scope::Everything, &Query::Text(query.into()), 10).unwrap()
+        };
+        let found = find("quince");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].mailbox_id, inbox, "the copy that is still waiting");
+        let found = find("quince in:\"all mail\"");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].mailbox_id, all, "the folder that was asked for");
+    }
+
+    #[test]
+    fn a_deleted_message_leaves_the_search_it_was_found_in() {
+        let (store, inbox, account) = store_with_mailbox();
+        let all = store.upsert_mailbox(account, "[Gmail]/All Mail", MailboxRole::Archive).unwrap();
+        let trash = store.upsert_mailbox(account, "[Gmail]/Trash", MailboxRole::Trash).unwrap();
+        let mut quince = message(inbox, account, 1, "Quince jam");
+        quince.gm_msgid = Some(77);
+        let other = message(inbox, account, 2, "Quince tart");
+        let id = store.ingest(&[quince, other]).unwrap()[0].id;
+        // The copy Gmail still has in All Mail until the next sync.
+        store.copy_gmail(account, all, &[(900, Flags::default(), 77)]).unwrap();
+        let find = |scope, query: &str| {
+            let found = store.envelopes(scope, &Query::Text(query.into()), 10).unwrap();
+            found.into_iter().map(|e| e.subject).collect::<Vec<_>>()
+        };
+        assert_eq!(find(Scope::Everything, "quince").len(), 2);
+
+        store.move_message(id, trash).unwrap();
+        assert_eq!(find(Scope::Everything, "quince"), ["Quince tart"]);
+        assert_eq!(find(Scope::Everything, "quince in:trash"), ["Quince jam"]);
+        assert_eq!(find(Scope::Mailbox(trash), "quince"), ["Quince jam"]);
+
+        store.move_message(id, inbox).unwrap();
+        assert_eq!(find(Scope::Everything, "quince").len(), 2, "undone");
     }
 
     #[test]
@@ -4087,7 +4513,38 @@ mod tests {
 
         let list = store.envelopes(Scope::Mailbox(mailbox), &Query::All, 100).unwrap();
         assert_eq!(list[0].thread_id, list[1].thread_id);
-        assert_eq!(store.thread(list[0].thread_id).unwrap().len(), 2);
+        assert_eq!(store.thread(&list[0]).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_conversation_shows_a_message_once_however_many_folders_hold_it() {
+        let store = Store::in_memory().unwrap();
+        let account = store.add_account("A", "a@gmail.com", 0).unwrap();
+        let all = store.upsert_mailbox(account, "[Gmail]/All Mail", MailboxRole::Archive).unwrap();
+        let inbox = store.upsert_mailbox(account, "INBOX", MailboxRole::Inbox).unwrap();
+        let sent = store.upsert_mailbox(account, "[Gmail]/Sent", MailboxRole::Sent).unwrap();
+        let reply = |mailbox, uid| {
+            let mut reply = message(mailbox, account, uid, "Re: First");
+            reply.rfc_message_id = "<reply@example.com>".into();
+            reply.in_reply_to = "<1@example.com>".into();
+            reply.references = vec!["<1@example.com>".into()];
+            reply.date = 1_800_000_000;
+            reply
+        };
+        let mut filed = message(all, account, 900, "First");
+        filed.rfc_message_id = "<1@example.com>".into();
+        store
+            .ingest(&[message(inbox, account, 1, "First"), filed, reply(all, 901), reply(sent, 7)])
+            .unwrap();
+
+        let folders = |from: MailboxId| -> Vec<MailboxId> {
+            let open = &store.envelopes(Scope::Mailbox(from), &Query::All, 100).unwrap()[0];
+            let mut thread = store.thread(open).unwrap();
+            thread.sort_by_key(|e| e.subject.clone());
+            thread.iter().map(|e| e.mailbox_id).collect()
+        };
+        assert_eq!(folders(inbox), [inbox, sent], "the inbox's copy, and the reply from Sent");
+        assert_eq!(folders(all), [all, all], "read in All Mail, it is All Mail's copies");
     }
 
     #[test]

@@ -47,19 +47,26 @@ const LEGACY_ENCODED_PREFIX: &str = "mailbox-b64:";
 #[cfg(windows)]
 const PROTECTED_PREFIX: &str = "peakmail-dpapi:";
 
-/// Which secret. An account can have three at once, so they need separate
+/// Which secret. An account can have several at once, so they need separate
 /// keys rather than one entry per address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Slot {
     /// The IMAP/SMTP password.
     Password,
-    /// The OAuth refresh token: long-lived, and the one most worth protecting.
+    /// Google's OAuth refresh token: long-lived, and the one most worth protecting.
     RefreshToken,
     /// The Google Cloud client an account signed in with, when it brought
     /// its own rather than using the app's. Belongs with
     /// [`Slot::RefreshToken`]: Google honours a token only from the client
     /// that obtained it.
     GoogleClient,
+    /// Microsoft's OAuth refresh token, apart from Google's so that neither is
+    /// ever shown the other's.
+    MicrosoftToken,
+    /// The app registration an account signed in to Microsoft with, when it
+    /// brought its own. To [`Slot::MicrosoftToken`] what
+    /// [`Slot::GoogleClient`] is to [`Slot::RefreshToken`].
+    MicrosoftClient,
     /// The ChatGPT sign-in the writing tools use. Not a mail account's, so
     /// it is kept out of [`Slot::ALL`] and stored under a fixed name.
     ChatGpt,
@@ -82,6 +89,8 @@ impl Slot {
             Slot::Password => "peakmail",
             Slot::RefreshToken => "peakmail-refresh-token",
             Slot::GoogleClient => "peakmail-google-client",
+            Slot::MicrosoftToken => "peakmail-microsoft-token",
+            Slot::MicrosoftClient => "peakmail-microsoft-client",
             Slot::ChatGpt => "peakmail-chatgpt",
             Slot::Claude => "peakmail-claude",
             Slot::ClientSource => "peakmail-client-source",
@@ -98,13 +107,24 @@ impl Slot {
         match self {
             Slot::Password => Some("mailbox"),
             Slot::RefreshToken => Some("mailbox-refresh-token"),
-            Slot::GoogleClient | Slot::ChatGpt | Slot::Claude | Slot::ClientSource => None,
+            Slot::GoogleClient
+            | Slot::MicrosoftToken
+            | Slot::MicrosoftClient
+            | Slot::ChatGpt
+            | Slot::Claude
+            | Slot::ClientSource => None,
         }
     }
 
     /// The slots a mail account can have, which removing or renaming one
     /// walks through.
-    pub const ALL: [Slot; 3] = [Slot::Password, Slot::RefreshToken, Slot::GoogleClient];
+    pub const ALL: [Slot; 5] = [
+        Slot::Password,
+        Slot::RefreshToken,
+        Slot::GoogleClient,
+        Slot::MicrosoftToken,
+        Slot::MicrosoftClient,
+    ];
 }
 
 /// Where secrets go on this machine.
@@ -385,6 +405,8 @@ mod keyring {
         match slot {
             Slot::Password => format!("PeakMail: password for {account}"),
             Slot::RefreshToken => format!("PeakMail: sign-in for {account}"),
+            Slot::MicrosoftToken => format!("PeakMail: Microsoft sign-in for {account}"),
+            Slot::MicrosoftClient => format!("PeakMail: Microsoft app for {account}"),
             Slot::GoogleClient => format!("PeakMail: Google Cloud client for {account}"),
             Slot::ChatGpt => "PeakMail: ChatGPT sign-in".to_string(),
             Slot::Claude => "PeakMail: Anthropic API key".to_string(),
@@ -674,11 +696,13 @@ mod tests {
 
     #[test]
     fn the_slots_do_not_share_a_service_name() {
-        let slots = [Slot::Password, Slot::RefreshToken, Slot::GoogleClient, Slot::ChatGpt];
-        let mut names: Vec<_> = slots.iter().map(|s| s.service()).collect();
+        let others = [Slot::ChatGpt, Slot::Claude, Slot::ClientSource];
+        let mut names: Vec<_> =
+            Slot::ALL.iter().chain(&others).map(|s| s.service()).collect();
+        let total = names.len();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), slots.len(), "one slot would overwrite another");
+        assert_eq!(names.len(), total, "one slot would overwrite another");
     }
 
     // With no keyring it names the file instead, which holds every account.

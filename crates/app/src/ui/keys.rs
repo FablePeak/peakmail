@@ -88,7 +88,13 @@ pub(super) struct Active {
 fn edits(stroke: &str, multiline: bool) -> bool {
     let key = stroke.rsplit('+').next().unwrap_or(stroke);
     let command = stroke.contains("mod+") || stroke.contains("ctrl+") || stroke.contains("cmd+");
-    if command {
+    if command && stroke.contains("shift+") {
+        // Selecting by word, redoing, pasting as plain text. The rest are the
+        // app's: discarding a draft is asked for from inside its text. Not
+        // with `a`: one shift too many while selecting a search would mark a
+        // whole mailbox read.
+        matches!(key, "a" | "z" | "v" | "left" | "right")
+    } else if command {
         matches!(key, "a" | "c" | "v" | "x" | "z" | "backspace" | "delete" | "left" | "right")
     } else {
         matches!(key, "home" | "end" | "left" | "right" | "backspace" | "delete" | "space")
@@ -194,5 +200,21 @@ pub(super) fn dispatch(app: &mut App, window: WindowId, action: &dyn Action) {
     match call {
         Some(call) => call(action, &mut Window::new(window), app),
         None => super::global_actions::run(app, action),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::edits;
+
+    #[test]
+    fn a_field_keeps_its_own_keys_and_leaves_the_apps() {
+        for kept in ["mod+a", "mod+backspace", "mod+shift+left", "mod+shift+z", "mod+shift+a", "a", "backspace"] {
+            assert!(edits(kept, true), "{kept}");
+        }
+        // Discarding a draft, opening Clients, sending.
+        for given in ["mod+shift+backspace", "mod+shift+c", "mod+enter"] {
+            assert!(!edits(given, true), "{given}");
+        }
     }
 }

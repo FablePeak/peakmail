@@ -50,16 +50,14 @@ impl ClientsWindow {
     fn columns<'a>(&self, entries: &'a [Entry], key: &str) -> Vec<Column<'a>> {
         let mut columns: Vec<Column<'a>> =
             clients::pipeline(&self.snapshot, key).into_iter().cloned().enumerate().map(|(i, s)| (i, s, Vec::new())).collect();
-        let needle = self.search_text.trim().to_lowercase();
+        let needle = peakmail_store::fold(&self.search_text);
+        let terms: Vec<&str> = needle.split_whitespace().collect();
         for entry in entries {
             let Some(client) = entry.client.as_ref().filter(|c| !c.hidden) else { continue };
             if self.book_filter.as_ref().is_some_and(|b| !b.admits(entry)) {
                 continue;
             }
-            if !needle.is_empty()
-                && !entry.name.to_lowercase().contains(&needle)
-                && !entry.detail.to_lowercase().contains(&needle)
-            {
+            if !clients::matches(entry, &terms) {
                 continue;
             }
             if let Some(stage) = client.stage

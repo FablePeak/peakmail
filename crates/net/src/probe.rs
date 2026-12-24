@@ -115,10 +115,7 @@ pub async fn test_account(config: &AccountConfig) -> Probe {
 }
 
 fn credential_label(config: &AccountConfig) -> String {
-    match config.auth {
-        crate::config::Auth::Password => "Password".to_string(),
-        crate::config::Auth::GoogleOauth => "Google".to_string(),
-    }
+    config.auth.issuer().map_or("Password", |issuer| issuer.name()).to_string()
 }
 
 fn describe_credential(credentials: &Credentials) -> String {

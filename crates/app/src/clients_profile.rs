@@ -514,7 +514,7 @@ impl ClientsWindow {
             })
             .unwrap_or_default();
         let client = entry.client.as_ref().map(|c| c.id);
-        let typed = self.tag_input.read(cx).text().trim().to_lowercase();
+        let typed = peakmail_store::fold(self.tag_input.read(cx).text().trim());
         // Tags already in the book that start with what is typed, so the
         // same tag is not made twice under two spellings.
         let suggestions: Vec<String> = match typed.is_empty() {
@@ -523,7 +523,7 @@ impl ClientsWindow {
                 .snapshot
                 .tags
                 .iter()
-                .filter(|t| t.name.to_lowercase().starts_with(typed.trim_start_matches('#')) && !tags.iter().any(|(id, _, _)| *id == t.id))
+                .filter(|t| peakmail_store::fold(&t.name).starts_with(typed.trim_start_matches('#')) && !tags.iter().any(|(id, _, _)| *id == t.id))
                 .take(4)
                 .map(|t| t.name.clone())
                 .collect(),

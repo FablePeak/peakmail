@@ -1078,7 +1078,11 @@ fn plain_document(blocks: &[Block], theme: &Theme) -> PlainDocument {
         text.push_str(&prefix);
         for span in spans {
             let from = text.len();
-            text.push_str(&span.text);
+            match block {
+                // Every line of a quote says it is one.
+                Block::Quote { .. } => text.push_str(&span.text.replace('\n', &format!("\n{prefix}"))),
+                _ => text.push_str(&span.text),
+            }
             if let Some(url) = &span.link {
                 links.push((from..text.len(), url.clone()));
                 colors.push((from..text.len(), theme.accent));

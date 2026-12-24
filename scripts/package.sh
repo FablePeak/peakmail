@@ -61,6 +61,10 @@ if [ -z "$PEAKMAIL_GOOGLE_CLIENT_ID" ] || [ -z "$PEAKMAIL_GOOGLE_CLIENT_SECRET" 
 	exit 1
 fi
 export PEAKMAIL_GOOGLE_CLIENT_ID PEAKMAIL_GOOGLE_CLIENT_SECRET
+# Microsoft's, which has no secret. Optional: without it an Outlook account needs
+# an application ID of the user's own.
+PEAKMAIL_MICROSOFT_CLIENT_ID=${PEAKMAIL_MICROSOFT_CLIENT_ID:-$(keychain_value microsoft-client-id)}
+export PEAKMAIL_MICROSOFT_CLIENT_ID
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -1)
 [ -n "$version" ] || { echo "package.sh: no version in Cargo.toml" >&2; exit 1; }

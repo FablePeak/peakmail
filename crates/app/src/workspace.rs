@@ -22,10 +22,10 @@ use crate::ui::{
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollStrategy, SharedString,
     Hsla, Subscription, Task, Window, app_signal, div, pane, panes, px,
 };
-use peakmail_core::{Account, Envelope, Flags, Mailbox, MailboxId, MailboxRole, MessageId, html};
+use peakmail_core::{folder_name, Account, Envelope, Flags, Mailbox, MailboxId, MailboxRole, MessageId, html};
 use anyhow::Context as _;
 use peakmail_net::{Config, Progress, SyncMode};
-use peakmail_store::{Query, Scope, Store};
+use peakmail_store::{Query, Scope, Store, search::Search};
 
 use crate::{
     activity::{Activities, ActivityKind},
@@ -54,6 +54,16 @@ pub(crate) const LIST_LIMIT: usize = 200_000;
 
 /// How often a copy left open asks whether there is a newer one.
 const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// How long a search of a letter or two waits for the next one.
+const SEARCH_PAUSE: Duration = Duration::from_millis(150);
+
+/// Whether the word being typed in the search box is too short to have been
+/// finished. Its answer is most of the mailbox, and cannot be interrupted once
+/// asked for: the index gathers every word that begins that way first.
+fn only_begun(text: &str) -> bool {
+    text.split_whitespace().next_back().is_some_and(|word| word.chars().count() <= 2)
+}
 
 /// What the search box says it will search.
 fn mail_search_prompt() -> &'static str {
@@ -250,7 +260,7 @@ impl OpenMessage {
     /// real work, and doing it on the main thread meant the keystroke that
     /// arrived during it — very often the one deleting the message — waited
     /// for a message the person had already decided they did not want.
-    fn new(
+    pub(crate) fn new(
         envelope: Envelope,
         body: peakmail_core::Body,
         requested: html::Source,
@@ -503,6 +513,8 @@ pub struct Workspace {
     /// list grows in steps instead.
     last_arrival_reload: Instant,
     reload_task: Option<Task<()>>,
+    /// The search waiting to see whether another letter follows.
+    search_pause: Option<Task<()>>,
     body_task: Option<Task<()>>,
     /// What `body_task` is loading: the message, and whether as a thread.
     ///
@@ -607,13 +619,23 @@ impl Workspace {
             TextInput::new(mail_search_prompt(), cx)
         });
 
-        // Re-query as the user types. Search is fast enough that debouncing it
-        // would only add latency.
+        // Re-query as the user types. Search is fast enough that waiting would
+        // only add latency — except for a letter or two, which match most of a
+        // mailbox and are nearly always on the way to a longer word.
         let subscription = cx.subscribe(&search, |this: &mut Self, _, event: &InputChanged, cx| {
             this.search_text = event.0.to_string();
             this.selected = 0;
             this.chosen = None;
-            this.reload(cx);
+            this.search_pause = None;
+            match only_begun(&this.search_text) {
+                true => {
+                    this.search_pause = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(SEARCH_PAUSE).await;
+                        this.update(cx, |this, cx| this.reload(cx)).ok();
+                    }));
+                }
+                false => this.reload(cx),
+            }
             // The field's own clear button.
             cx.notify_panes(panes::TOP);
         });
@@ -719,6 +741,7 @@ impl Workspace {
             newest_reload: Arc::new(AtomicU64::new(0)),
             last_arrival_reload: Instant::now(),
             reload_task: None,
+            search_pause: None,
             body_task: None,
             loading: None,
             sync_task: None,
@@ -825,6 +848,35 @@ impl Workspace {
                 Filter::Flagged => Query::Flagged,
                 Filter::Priority => Query::Priority,
             }
+        }
+    }
+
+    /// What the search box asks for, when there is something in it.
+    ///
+    /// For which folders it covers: the relative dates it may hold are not
+    /// worked out.
+    fn search(&self) -> Option<Search> {
+        match self.query() {
+            Query::Text(text) if !text.trim().is_empty() => Some(Search::parse(&text, 0)),
+            _ => None,
+        }
+    }
+
+    /// What the list on screen covers: the folder that is open, or while the
+    /// search box has something in it every folder, as the box says.
+    ///
+    /// That leaves out deleted mail and spam, so with one of those two open the
+    /// search stays in it: what else would it be looking for. Unless it names
+    /// a folder with `in:`, which is the answer to that.
+    fn listed_scope(&self) -> Scope {
+        let binned = || {
+            self.mailboxes.iter().any(|m| {
+                Scope::Mailbox(m.id) == self.scope && matches!(m.role, MailboxRole::Trash | MailboxRole::Junk)
+            })
+        };
+        match self.search() {
+            Some(search) if !search.folder.is_empty() || !binned() => Scope::Everything,
+            _ => self.scope,
         }
     }
 
@@ -939,7 +991,7 @@ impl Workspace {
         let generation = self.generation;
 
         let store = self.store.clone();
-        let scope = self.scope;
+        let scope = self.listed_scope();
         let query = self.query();
         let grouped = self.settings.messages.conversations;
         // An extension switched on for this mailbox sorts the list into its
@@ -1301,7 +1353,6 @@ impl Workspace {
 
         let store = self.store.clone();
         let thread_view = showing_thread;
-        let thread_id = envelope.thread_id;
         let source = self.body_source;
         let message = envelope.id;
 
@@ -1325,7 +1376,7 @@ impl Workspace {
                     // the thread, so fetch them in one hop rather than one
                     // round trip per message.
                     let envelopes = if thread_view {
-                        store.thread(thread_id).unwrap_or_default()
+                        store.thread(&envelope).unwrap_or_default()
                     } else {
                         Vec::new()
                     };
@@ -2036,18 +2087,19 @@ impl Workspace {
         let mut leaving: Vec<MessageId> = Vec::new();
         let mut staying: Vec<(usize, MailboxId)> = Vec::new();
         let mut last_subject = String::new();
-        let searching = self.query().is_search();
+        let search = self.search();
+        let listed = self.listed_scope();
 
         for (id, target) in moves {
             let Some(index) = self.envelopes.position_of(id) else { continue };
             let envelope = &self.envelopes[index];
-            if envelope.mailbox_id == target {
-                continue;
-            }
-
             // Every message of a conversation has a folder of its own to go
             // back to, and one already where it is going stays put.
             let members = envelope.message_ids();
+            if members.len() == 1 && envelope.mailbox_id == target {
+                continue;
+            }
+            let before = writes.len();
             for member in &members {
                 let home = match members.len() {
                     1 => envelope.mailbox_id,
@@ -2060,15 +2112,20 @@ impl Workspace {
                         }
                     },
                 };
-                if home != target {
+                if home != target
+                    && (members.len() == 1 || goes_along(&self.mailboxes, home, target))
+                {
                     origins.push((*member, home));
                     writes.push((*member, target));
                 }
             }
+            if writes.len() == before {
+                continue;
+            }
             last_subject = envelope.subject.clone();
             pending.push((id, target));
 
-            if scope_holds(self.scope, searching, &self.mailboxes, target) {
+            if scope_holds(listed, search.as_ref(), &self.mailboxes, target) {
                 staying.push((index, target));
             } else {
                 leaving.push(id);
@@ -2243,6 +2300,7 @@ impl Workspace {
                 // are standing in, so re-query rather than guess.
                 this.reload(cx);
                 this.refresh_folders_async(cx);
+                this.schedule_push(cx);
             })
             .ok();
         })
@@ -2260,7 +2318,9 @@ impl Workspace {
         let in_trash = self
             .mailboxes
             .iter()
-            .find(|m| Scope::Mailbox(m.id) == self.scope)
+            // The list on screen, which during a search is every folder: what
+            // it finds beyond the Trash is moved there, never deleted.
+            .find(|m| Scope::Mailbox(m.id) == self.listed_scope())
             .is_some_and(|m| m.role == MailboxRole::Trash);
 
         if !in_trash {
@@ -2321,7 +2381,10 @@ impl Workspace {
         let store = self.store.clone();
         let scope = self.scope;
 
-        self.envelopes.mark_all_read();
+        // Only the rows the store is about to mark: a search shows mail from
+        // other folders too.
+        let mailboxes = &self.mailboxes;
+        self.envelopes.mark_read(|e| scope_holds(scope, None, mailboxes, e.mailbox_id));
         self.row_revision += 1;
 
         cx.spawn(async move |this, cx| {
@@ -2361,6 +2424,9 @@ impl Workspace {
             .chosen
             .and_then(|id| self.envelopes.position_of(id))
             .unwrap_or(0);
+        // With none chosen it is on whatever is on top now, and the reader
+        // has to say so: Delete acts on the row, not on what is being read.
+        self.sync_open_message(Showing::Landed, cx);
         cx.notify();
     }
 
@@ -3558,8 +3624,17 @@ impl Workspace {
     /// Embedded images are left out for the same reason the chips leave them
     /// out — they are already in the body — and so is anything past the size
     /// cap, which kept its name and nothing else.
+    ///
+    /// With a whole conversation in the reader, the files are those of the
+    /// newest message that has any: the row shows a paperclip for all of them,
+    /// and the message on top is usually a reply without the file.
     fn open_attachments(&self) -> Option<(MessageId, Vec<(usize, String)>)> {
         let open = self.open.as_ref()?;
+        let shown: &[OpenMessage] = if self.showing_thread() { &self.thread } else { &[] };
+        let open = std::iter::once(open)
+            .chain(shown.iter().rev())
+            .find(|message| message.body.files().next().is_some())
+            .unwrap_or(open);
         let files = open
             .body
             // Not filtered by what is stored any more: an attachment past
@@ -3644,6 +3719,15 @@ impl Workspace {
 
             let (paths, failures) = saved;
             this.update(cx, |this, cx| {
+                // The chip that said it was saving says how that went, or it
+                // would go on saying so.
+                if let Some(first) = claimed.first() {
+                    let (text, tone) = match failures.is_empty() {
+                        true => (tr("Saved to Downloads"), NoteTone::Done),
+                        false => (tr("Could not save"), NoteTone::Failed),
+                    };
+                    this.note_attachment(message, *first, text, tone, cx);
+                }
                 for index in claimed {
                     this.release_attachment(message, index, claim, cx);
                 }
@@ -5231,13 +5315,13 @@ fn describe_sync(report: &peakmail_net::imap::SyncReport) -> String {
     }
     match report.removed.as_slice() {
         [] => {}
-        [one] => parts.push(trf("{folder} is gone from the server", &[("folder", one)])),
+        [one] => parts.push(trf("{folder} is gone from the server", &[("folder", &folder_name::decode(one))])),
         many => parts.push(trn(many.len(), "{n} folder gone from the server", "{n} folders gone from the server")),
     }
     match report.skipped.as_slice() {
         [] => {}
         [(folder, reason)] => {
-            parts.push(trf("Skipped {folder}: {reason}", &[("folder", folder), ("reason", reason)]));
+            parts.push(trf("Skipped {folder}: {reason}", &[("folder", &folder_name::decode(folder)), ("reason", reason)]));
         }
         many => parts.push(trn(many.len(), "Skipped {n} folder (see the log)", "Skipped {n} folders (see the log)")),
     }
@@ -5252,10 +5336,10 @@ fn describe_progress(progress: &Progress, account: Option<&str>) -> String {
         Progress::FoldersListed { count } => trn(*count, "Found {n} folder", "Found {n} folders"),
         Progress::Folder { name, done, total } => trf(
             "Syncing {name} ({done}/{total})",
-            &[("name", &name), ("done", &(done + 1).min(*total)), ("total", &total)],
+            &[("name", &folder_name::decode(name)), ("done", &(done + 1).min(*total)), ("total", &total)],
         ),
         Progress::Fetched { folder, count } => {
-            trf("{folder}: {count} new", &[("folder", &folder), ("count", &count)])
+            trf("{folder}: {count} new", &[("folder", &folder_name::decode(folder)), ("count", &count)])
         }
         // Nothing to say: a folder finishing is only interesting to the
         // sidebar, which is watching the set rather than reading the line.
@@ -5324,7 +5408,7 @@ fn move_destinations(
         .filter(|m| origins.len() > 1 || !origins.contains(&m.id))
         .map(|m| Destination {
             id: m.id,
-            path: m.path.clone().into(),
+            path: m.display_path().into(),
             account: match show_account {
                 true => account_name.clone().into(),
                 false => SharedString::default(),
@@ -5459,12 +5543,41 @@ fn arrange_accounts<'a>(accounts: &'a [Account], order: &[String]) -> Vec<&'a Ac
     arranged
 }
 
+/// Whether a message in `home` moves when its conversation is filed into
+/// `target`.
+///
+/// A search shows a conversation with your own replies in it, and archiving
+/// that puts away what was received: sent mail stays in Sent, and what was
+/// thrown away is not brought back.
+fn goes_along(mailboxes: &[Mailbox], home: MailboxId, target: MailboxId) -> bool {
+    let role = |id| mailboxes.iter().find(|m| m.id == id).map(|m| m.role);
+    role(target) != Some(MailboxRole::Archive)
+        || !matches!(
+            role(home),
+            Some(MailboxRole::Sent | MailboxRole::Drafts | MailboxRole::Trash | MailboxRole::Junk)
+        )
+}
+
 /// Whether a message filed into `mailbox` is still one of the rows `scope`
 /// lists, as the store's list query decides it.
-fn scope_holds(scope: Scope, searching: bool, mailboxes: &[Mailbox], mailbox: MailboxId) -> bool {
+fn scope_holds(scope: Scope, search: Option<&Search>, mailboxes: &[Mailbox], mailbox: MailboxId) -> bool {
+    match (scope, search) {
+        // A search covers the folders `in:` names, or every folder but the
+        // ones for deleted mail and spam.
+        (Scope::Everything, Some(search)) => mailboxes.iter().any(|m| {
+            m.id == mailbox
+                && match search.folder.is_empty() {
+                    true => !matches!(m.role, MailboxRole::Trash | MailboxRole::Junk),
+                    false => search.covers_folder(&m.name, &m.path),
+                }
+        }),
+        (scope, _) => scope_lists(scope, mailboxes, mailbox),
+    }
+}
+
+/// [`scope_holds`] with the search box empty.
+fn scope_lists(scope: Scope, mailboxes: &[Mailbox], mailbox: MailboxId) -> bool {
     match scope {
-        // A search of All Mail covers every folder.
-        Scope::Everything if searching => true,
         // All Mail lists every inbox, so archiving or deleting from it takes
         // the row out, as it does from one inbox.
         Scope::Everything => mailboxes.iter().any(|m| m.id == mailbox && m.role == MailboxRole::Inbox),
@@ -5842,7 +5955,7 @@ mod tests {
         Account, Envelope, Landing, Mailbox, MailboxId, MailboxRole, MessageId, Progress, Scope,
         Undoable, arrange_accounts, clear_preview_dir, cursor_after_removal, describe_progress,
         folder_is_syncing, fraction_within_account, move_destinations, prune_undo, row_for,
-        SETTLE, TRAVELLING, sanitize_filename, scope_holds, summarize, write_to_preview_dir,
+        SETTLE, TRAVELLING, goes_along, only_begun, sanitize_filename, scope_holds, summarize, write_to_preview_dir,
     };
 
     fn mailbox(id: i64, account: i64) -> Mailbox {
@@ -6097,30 +6210,63 @@ mod tests {
     #[test]
     fn filing_inside_a_folder_view_takes_the_message_out_of_it() {
         let boxes = [mailbox(1, 1), mailbox(2, 1)];
-        assert!(!scope_holds(Scope::Mailbox(MailboxId(1)), false, &boxes, MailboxId(2)));
-        assert!(scope_holds(Scope::Mailbox(MailboxId(1)), false, &boxes, MailboxId(1)));
+        assert!(!scope_holds(Scope::Mailbox(MailboxId(1)), None, &boxes, MailboxId(2)));
+        assert!(scope_holds(Scope::Mailbox(MailboxId(1)), None, &boxes, MailboxId(1)));
     }
 
     #[test]
     fn all_mail_holds_every_inbox_and_nothing_else() {
         let boxes = [mailbox(1, 1), mailbox(2, 2), folder(3, 1, "Archive"), folder(4, 2, "Trash")];
         // Moving mail back into any account's inbox keeps it in All Mail.
-        assert!(scope_holds(Scope::Everything, false, &boxes, MailboxId(1)));
-        assert!(scope_holds(Scope::Everything, false, &boxes, MailboxId(2)));
+        assert!(scope_holds(Scope::Everything, None, &boxes, MailboxId(1)));
+        assert!(scope_holds(Scope::Everything, None, &boxes, MailboxId(2)));
         // Archiving or deleting from All Mail takes the row out.
-        assert!(!scope_holds(Scope::Everything, false, &boxes, MailboxId(3)));
-        assert!(!scope_holds(Scope::Everything, false, &boxes, MailboxId(4)));
+        assert!(!scope_holds(Scope::Everything, None, &boxes, MailboxId(3)));
+        assert!(!scope_holds(Scope::Everything, None, &boxes, MailboxId(4)));
     }
 
     #[test]
     fn filing_inside_a_search_of_all_mail_keeps_the_row() {
-        // The search covers every folder, so the message is still one of its
-        // answers; only its folder changes.
-        let boxes = [mailbox(1, 1), folder(3, 1, "Archive")];
-        assert!(scope_holds(Scope::Everything, true, &boxes, MailboxId(3)));
+        // The search covers the archive too, so the message is still one of
+        // its answers; only its folder changes.
+        let boxes = [mailbox(1, 1), folder(3, 1, "Archive"), folder(4, 1, "Trash"), folder(5, 1, "Junk")];
+        let holds = |typed: &str, id| {
+            scope_holds(Scope::Everything, Some(&peakmail_store::search::Search::parse(typed, 0)), &boxes, MailboxId(id))
+        };
+        assert!(holds("invoice", 3));
+        // Deleting a result, or calling it junk, takes it out.
+        assert!(!holds("invoice", 4));
+        assert!(!holds("invoice", 5));
+        // With `in:`, what counts is the folder asked for.
+        assert!(!holds("invoice in:inbox", 3));
+        assert!(!holds("invoice in:junk", 4));
+        assert!(holds("invoice in:trash", 4));
     }
 
-    fn syncing(pairs: &[(&str, &str)]) -> std::collections::HashSet<(String, String)> {
+    #[test]
+    fn a_search_waits_only_for_a_word_barely_begun() {
+        assert!(only_begun("t"));
+        assert!(only_begun("cloudflare wo"));
+        assert!(!only_begun("thu"));
+        assert!(!only_begun("from:a"), "an operator is asked of one column");
+        assert!(!only_begun(""), "clearing the box shows the folder at once");
+    }
+
+    #[test]
+    fn archiving_a_conversation_leaves_what_was_sent_or_thrown_away() {
+        let mut boxes = [mailbox(1, 1), folder(2, 1, "Sent"), folder(3, 1, "Trash"), folder(4, 1, "Archive")];
+        boxes[1].role = MailboxRole::Sent;
+        boxes[2].role = MailboxRole::Trash;
+        boxes[3].role = MailboxRole::Archive;
+        let [inbox, sent, trash, archive] = [1, 2, 3, 4].map(MailboxId);
+
+        assert!(goes_along(&boxes, inbox, archive));
+        assert!(!goes_along(&boxes, sent, archive));
+        assert!(!goes_along(&boxes, trash, archive));
+        assert!(goes_along(&boxes, sent, trash), "deleting it deletes all of it");
+    }
+
+        fn syncing(pairs: &[(&str, &str)]) -> std::collections::HashSet<(String, String)> {
         pairs.iter().map(|(a, f)| ((*a).to_string(), (*f).to_string())).collect()
     }
 
@@ -6210,15 +6356,15 @@ mod tests {
     #[test]
     fn an_account_view_holds_its_own_inbox_and_nothing_else() {
         let boxes = [mailbox(1, 1), mailbox(2, 2), folder(3, 1, "Archive")];
-        assert!(scope_holds(Scope::Account(AccountId(1)), false, &boxes, MailboxId(1)));
+        assert!(scope_holds(Scope::Account(AccountId(1)), None, &boxes, MailboxId(1)));
         // Another account's inbox.
-        assert!(!scope_holds(Scope::Account(AccountId(1)), false, &boxes, MailboxId(2)));
+        assert!(!scope_holds(Scope::Account(AccountId(1)), None, &boxes, MailboxId(2)));
         // This account, but archiving from the account row takes the row out
         // of the list rather than leaving it there pointing at a folder the
         // list is not showing.
-        assert!(!scope_holds(Scope::Account(AccountId(1)), false, &boxes, MailboxId(3)));
+        assert!(!scope_holds(Scope::Account(AccountId(1)), None, &boxes, MailboxId(3)));
         // A folder the sidebar has not heard of is not in any account's view.
-        assert!(!scope_holds(Scope::Account(AccountId(1)), false, &boxes, MailboxId(99)));
+        assert!(!scope_holds(Scope::Account(AccountId(1)), None, &boxes, MailboxId(99)));
     }
 
 

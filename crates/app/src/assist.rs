@@ -675,6 +675,8 @@ impl Workspace {
                     div()
                         .flex()
                         .flex_col()
+                        // The width that is left, so a long line wraps in it.
+                        .flex_1()
                         .gap_0p5()
                         .min_w_0()
                         .child(div().text_color(theme.text).child(title))

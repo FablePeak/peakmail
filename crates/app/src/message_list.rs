@@ -352,6 +352,10 @@ impl Workspace {
                     .text_size(theme.small_text_size)
                     .text_color(theme.text_faint)
                     .child(match (searching, self.settings.messages.conversations) {
+                        // A search stops at a limit, and says that it did.
+                        (true, _) if self.search_is_cut() => {
+                            trn(count, "Newest {n} result", "Newest {n} results")
+                        }
                         (true, _) => trn(count, "{n} result", "{n} results"),
                         (false, true) => trn(count, "{n} conversation", "{n} conversations"),
                         (false, false) => trn(count, "{n} message", "{n} messages"),
@@ -373,6 +377,13 @@ impl Workspace {
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_sort(cx)))
                     .child(self.sort.label()),
             )
+    }
+
+    /// Whether a search found as many messages as one may.
+    fn search_is_cut(&self) -> bool {
+        let messages: usize =
+            self.envelopes.iter().map(|row| row.group.as_ref().map_or(1, |group| group.len())).sum();
+        messages >= peakmail_store::SEARCH_LIMIT
     }
 
     /// An extension's mailbox switch, beside the count in the header.

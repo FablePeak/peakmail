@@ -29,11 +29,14 @@ https://github.com/FablePeak/peakmail/releases/latest/download/peakmail-windows-
 To try a build without publishing it, run **Release for Windows** by hand on the
 Actions page and take the zip from the run.
 
-Two things are optional:
+Three things are optional:
 
 - **Google sign-in.** It works in downloads only if the repository has the
   secrets `PEAKMAIL_GOOGLE_CLIENT_ID` and `PEAKMAIL_GOOGLE_CLIENT_SECRET`.
   Without them people use an app password.
+- **Microsoft sign-in.** The same, with the secret
+  `PEAKMAIL_MICROSOFT_CLIENT_ID`. Without it people need an application ID of
+  their own; README.md says how to register an app.
 - **Signing.** The program is not signed, so Windows warns the first time it is
   started. That needs a code signing certificate.
 
@@ -118,7 +121,8 @@ that `scripts/release.sh`, which looks for `v*`, does not count from them.
 
 For Gmail's one-button sign-in, set the `PEAKMAIL_GOOGLE_CLIENT_ID` and
 `PEAKMAIL_GOOGLE_CLIENT_SECRET` repository secrets. Without them the build works,
-and Gmail accounts need an app password or their own client.
+and Gmail accounts need an app password or their own client. For Outlook's, set
+`PEAKMAIL_MICROSOFT_CLIENT_ID`.
 
 ## What the Mac needs, once
 

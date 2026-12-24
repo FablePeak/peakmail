@@ -22,8 +22,55 @@ gpui.
 **English and Vietnamese.** Choose in Settings → General → Appearance; the
 change shows at once.
 
+**Outlook.** Outlook.com and Microsoft 365 accounts sign in through the browser,
+as Gmail does. Outlook.com needs IMAP turned on first, in its own settings.
+
 **Fixed:**
 
+- Folder names with accents, such as Gmail's in Vietnamese, are shown as written
+  instead of as `Th&AbA- r&AOE-c`, and a folder can be given one.
+- A new account's first sync brings in the newest mail first.
+- A Gmail conversation shows each message once, not once for every folder it is
+  in.
+- Changing a message while a Gmail folder was still downloading could make the
+  next sync skip the part not downloaded yet.
+- Saving every attachment at once no longer leaves the first one at `Saving…`.
+- Saving or previewing attachments works on a conversation whose newest message
+  has none, instead of saying there is nothing to save.
+- Turning the list's order round opens the message now on top, rather than
+  leaving another one beside it.
+- The descriptions in the AI settings wrap instead of running off the window.
+- Searching looks in every folder, as the search box says, rather than only in
+  the one that is open. A message kept in several folders is found once, and
+  deleted mail and spam only when their folder is open or named with `in:`.
+  A result that is deleted or reported as junk leaves the list at once.
+- `in:` takes a folder's name as it is shown, and a search typed without
+  accents finds `đ` as well: `dang` finds Đặng.
+- Searching a large mailbox is faster and holds less in memory. `from:` and
+  `subject:` are answered from the index, by whole words or how they begin, and
+  a search brings in the newest 5,000 messages rather than everything that
+  matched.
+- Replying to or forwarding a message the moment it is selected no longer
+  quotes the message that was open before it, or answers that one's people.
+- Answering a forwarded message puts `Re:` in front of its `Fwd:`.
+- Mail missed because PeakMail was closed half way through a download is
+  fetched on the next sync, instead of staying missing.
+- A message sent from Gmail, or moved or archived in it, is no longer in the
+  folder twice after the next sync.
+- Clients finds people and tags typed without accents, and the board searches
+  companies and `#tags` as the directory does.
+- Undoing an archive, a delete, a move or a junk report undoes it on the server
+  too. It only did so here, and the message stayed where it had been sent.
+- `Ctrl+Shift+Backspace` discards a draft, and `Ctrl+Shift+C` opens Clients, with
+  the caret in a text field too.
+- Asking for Cc or Bcc puts the caret in it.
+- A reply opens with the caret above the quoted text, not at the end of it.
+- Replying to a message you sent is addressed to the people you sent it to, and
+  replying to a note to yourself to you; both used to have no recipient.
+- Line breaks in a plain-text message are kept: a name under `Regards,` is no
+  longer pulled up beside it.
+- A first sync that was interrupted carries on in batches rather than asking for
+  everything that is left at once.
 - Answers written between the quoted lines of an HTML message, and cuts made to
   the quote, now reach everybody. Before, most readers saw the original whole.
 - A saved draft that was opened and closed again unchanged is no longer deleted,

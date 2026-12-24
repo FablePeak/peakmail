@@ -24,14 +24,14 @@
 
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
-use peakmail_core::{AccountId, Flags, MailboxId, MailboxRole, MessageId, unsubscribe::ListUnsubscribe};
+use peakmail_core::{folder_name, AccountId, Flags, MailboxId, MailboxRole, MessageId, unsubscribe::ListUnsubscribe};
 use async_imap::types::{Fetch, Flag};
 use futures::Stream;
-use peakmail_store::{IncomingMessage, MessageOrigin, Store};
+use peakmail_store::{Copied, IncomingMessage, MessageOrigin, Store};
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::config::{AccountConfig, Credentials, MAX_SYNC_CONNECTIONS, Security};
+use crate::config::{AccountConfig, Auth, Credentials, MAX_SYNC_CONNECTIONS, Security};
 use crate::stream::Stream as Transport;
 use crate::{oauth, parse};
 
@@ -103,13 +103,13 @@ impl SyncReport {
 
         let mail = match self.removed.len() {
             0 => mail,
-            1 => format!("{mail} \u{00b7} dropped {}, gone from the server", self.removed[0]),
+            1 => format!("{mail} \u{00b7} dropped {}, gone from the server", folder_name::decode(&self.removed[0])),
             n => format!("{mail} \u{00b7} dropped {n} folders gone from the server"),
         };
 
         match self.skipped.len() {
             0 => mail,
-            1 => format!("{mail} \u{00b7} skipped {}: {}", self.skipped[0].0, self.skipped[0].1),
+            1 => format!("{mail} \u{00b7} skipped {}: {}", folder_name::decode(&self.skipped[0].0), self.skipped[0].1),
             n => format!("{mail} \u{00b7} skipped {n} folders (see the log)"),
         }
     }
@@ -830,8 +830,8 @@ pub async fn append_all(
 /// The fast path for something that just happened: archiving a message should
 /// reach the server in the next few seconds, not at the next full sync. A
 /// connection of its own rather than the sync's, because the sync is not
-/// running — and if it is, it drains the same queue and one of the two finds
-/// it empty.
+/// running — and if it is, it drains the same queue, one after the other, and
+/// the second finds it empty.
 ///
 /// Returns `Ok(None)` when the account owes nothing, which is the common case
 /// and costs no connection at all.
@@ -859,7 +859,8 @@ pub async fn push_account(
     report.map(Some)
 }
 
-/// What to do to a folder on the server.
+/// What to do to a folder on the server. The paths are in the server's own
+/// spelling: see [`folder_name`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FolderOp {
     /// Create `path`, and subscribe so other clients show it too.
@@ -873,10 +874,13 @@ pub enum FolderOp {
 impl FolderOp {
     /// What the status bar says while this is in flight.
     pub fn describing(&self) -> String {
+        let read = folder_name::decode;
         match self {
-            FolderOp::Create { path } => format!("Creating {path}\u{2026}"),
-            FolderOp::Rename { from, to } => format!("Renaming {from} to {to}\u{2026}"),
-            FolderOp::Delete { path } => format!("Deleting {path}\u{2026}"),
+            FolderOp::Create { path } => format!("Creating {}\u{2026}", read(path)),
+            FolderOp::Rename { from, to } => {
+                format!("Renaming {} to {}\u{2026}", read(from), read(to))
+            }
+            FolderOp::Delete { path } => format!("Deleting {}\u{2026}", read(path)),
         }
     }
 }
@@ -1107,6 +1111,12 @@ async fn authenticate(
         let reason = describe(&e);
         let message = match credentials {
             Credentials::Password(_) => format!("{user}: {reason}"),
+            // Microsoft turns away a good token in the same words as a bad one
+            // when the mailbox has IMAP switched off, which is how it starts.
+            Credentials::Bearer(_) if config.auth == Auth::MicrosoftOauth => format!(
+                "{user}: {reason} — check that IMAP is turned on for this mailbox. If it is, \
+                 sign in with Microsoft again to grant access"
+            ),
             Credentials::Bearer(_) => format!(
                 "{user}: {reason} — if this keeps failing, sign in with Google again to \
                  grant access"
@@ -1316,66 +1326,41 @@ async fn sync_folder(
     }
 
     let since = store.max_uid(mailbox_id)?;
-    let ranges = fetch_ranges(since, status.exists, config.initial_limit);
+    let ranges = match (since, status.uid_next) {
+        // More may be missing than one request should bring back: a first sync
+        // that was cut short, or a long time away. Everything in one answer
+        // would be held in memory at once, and lost at once if the connection
+        // went. An ordinary sync is well under this and asks nothing extra.
+        (1.., Some(next)) if next.saturating_sub(since) > FETCH_BATCH => {
+            let found = session.uid_search(format!("UID {}:*", since + 1)).await?;
+            later_ranges(since, found.into_iter().collect())
+        }
+        _ => fetch_ranges(since, status.exists, config.initial_limit),
+    };
 
-    // BODY.PEEK[] rather than BODY[]: syncing must not mark mail read on the
-    // server as a side effect of downloading it.
-    const ITEMS: &str = "(UID FLAGS RFC822.SIZE BODY.PEEK[])";
-    const GMAIL_ITEMS: &str = "(UID FLAGS RFC822.SIZE X-GM-MSGID BODY.PEEK[])";
     let gmail = is_gmail(config);
 
     let mut stored = 0usize;
     for range in ranges {
         let before = stored;
-        let batch = match gmail {
-            // Gmail lists a message under every label it has, All Mail
-            // included, so most of an account is in two or three folders.
-            // Its id first, then only what is not already here is downloaded;
-            // the rest is copied from where it was stored.
-            true => {
-                let listed = match &range {
-                    Range::Uid(spec) => collect_gmail_ids(session.uid_fetch(spec, "(UID FLAGS X-GM-MSGID)").await?).await?,
-                    Range::Sequence(spec) => collect_gmail_ids(session.fetch(spec, "(UID FLAGS X-GM-MSGID)").await?).await?,
-                };
-                let (copied, mut missing) = store.copy_gmail(account_id, mailbox_id, &listed.known)?;
-                missing.extend(listed.unknown);
-                stored += copied.len();
-                for copy in &copied {
-                    if ingested.len() < MAX_INGESTED {
-                        ingested.push(copy.id);
-                    }
-                    if folder.role == MailboxRole::Inbox && arrived.len() < MAX_ARRIVALS {
-                        arrived.push(Arrival {
-                            account: config.name.clone(),
-                            from: match copy.from.name.trim().is_empty() {
-                                true => copy.from.addr.clone(),
-                                false => copy.from.name.clone(),
-                            },
-                            subject: copy.subject.clone(),
-                        });
-                    }
-                }
-                match missing.is_empty() {
-                    true => Vec::new(),
-                    false => {
-                        let messages = session.uid_fetch(&uid_set(&mut missing), GMAIL_ITEMS).await?;
-                        collect_batch(messages, account_id, mailbox_id).await?
-                    }
-                }
+        let (copied, batch) =
+            fetch_range(store, session, account_id, mailbox_id, &range, gmail).await?;
+        stored += copied.len();
+        for copy in &copied {
+            if ingested.len() < MAX_INGESTED {
+                ingested.push(copy.id);
             }
-            // `uid_fetch` and `fetch` return different stream types, so each
-            // arm drains its own; `collect_batch` holds the logic they share.
-            false => match &range {
-                Range::Uid(spec) => {
-                    let messages = session.uid_fetch(spec, ITEMS).await?;
-                    collect_batch(messages, account_id, mailbox_id).await?
-                }
-                Range::Sequence(spec) => {
-                    let messages = session.fetch(spec, ITEMS).await?;
-                    collect_batch(messages, account_id, mailbox_id).await?
-                }
-            },
-        };
+            if folder.role == MailboxRole::Inbox && arrived.len() < MAX_ARRIVALS {
+                arrived.push(Arrival {
+                    account: config.name.clone(),
+                    from: match copy.from.name.trim().is_empty() {
+                        true => copy.from.addr.clone(),
+                        false => copy.from.name.clone(),
+                    },
+                    subject: copy.subject.clone(),
+                });
+            }
+        }
 
         if !batch.is_empty() {
             let new = store.ingest(&batch)?;
@@ -1429,12 +1414,100 @@ async fn sync_folder(
     // Everything above was about mail that is new here. This is the other
     // direction: mail that is already here and has changed elsewhere.
     match refresh_flags(store, session, mailbox_id, &folder.path).await {
-        Ok(n) => *reconciled += n,
+        Ok((changed, missing)) => {
+            *reconciled += changed;
+            stored += fill_holes(store, session, account_id, mailbox_id, folder, gmail, &missing, progress).await?;
+        }
         // Worth a line in the log and nothing more. The messages that were
         // fetched are stored either way, and the next sync tries again.
         Err(e) => log::warn!("could not refresh flags in {}: {e:#}", folder.path),
     }
 
+    Ok(stored)
+}
+
+/// Downloads the messages in one range that are not here yet: the ones filed
+/// from a copy already stored, and the ones to ingest.
+async fn fetch_range(
+    store: &Store,
+    session: &mut Session,
+    account_id: AccountId,
+    mailbox_id: MailboxId,
+    range: &Range,
+    gmail: bool,
+) -> Result<(Vec<Copied>, Vec<IncomingMessage>)> {
+    // BODY.PEEK[] rather than BODY[]: syncing must not mark mail read on the
+    // server as a side effect of downloading it.
+    const ITEMS: &str = "(UID FLAGS RFC822.SIZE BODY.PEEK[])";
+    const GMAIL_ITEMS: &str = "(UID FLAGS RFC822.SIZE X-GM-MSGID BODY.PEEK[])";
+
+    if gmail {
+        // Gmail lists a message under every label it has, All Mail included,
+        // so most of an account is in two or three folders. Its id first, then
+        // only what is not already here is downloaded; the rest is copied from
+        // where it was stored.
+        let listed = match range {
+            Range::Uid(spec) => {
+                collect_gmail_ids(range, session.uid_fetch(spec, "(UID FLAGS X-GM-MSGID)").await?).await?
+            }
+            Range::Sequence(spec) => {
+                collect_gmail_ids(range, session.fetch(spec, "(UID FLAGS X-GM-MSGID)").await?).await?
+            }
+        };
+        let (copied, mut missing) = store.copy_gmail(account_id, mailbox_id, &listed.known)?;
+        missing.extend(listed.unknown);
+        let batch = match missing.is_empty() {
+            true => Vec::new(),
+            false => {
+                let messages = session.uid_fetch(&uid_set(&mut missing), GMAIL_ITEMS).await?;
+                collect_batch(messages, account_id, mailbox_id).await?
+            }
+        };
+        return Ok((copied, batch));
+    }
+
+    // `uid_fetch` and `fetch` return different stream types, so each arm
+    // drains its own; `collect_batch` holds the logic they share.
+    let batch = match range {
+        Range::Uid(spec) => {
+            let messages = session.uid_fetch(spec, ITEMS).await?;
+            collect_batch(messages, account_id, mailbox_id).await?
+        }
+        Range::Sequence(spec) => {
+            let messages = session.fetch(spec, ITEMS).await?;
+            collect_batch(messages, account_id, mailbox_id).await?
+        }
+    };
+    Ok((Vec::new(), batch))
+}
+
+/// Downloads mail the server has between the oldest and newest messages here
+/// that never arrived.
+///
+/// Every other fetch looks above what is stored or below it, so what was lost
+/// in between — PeakMail closed half way through a batch — stayed lost. Not
+/// announced as arrivals: it is old mail, and was always meant to be here.
+#[allow(clippy::too_many_arguments)]
+async fn fill_holes(
+    store: &Store,
+    session: &mut Session,
+    account_id: AccountId,
+    mailbox_id: MailboxId,
+    folder: &Folder,
+    gmail: bool,
+    missing: &[u32],
+    progress: &mut impl FnMut(Progress),
+) -> Result<usize> {
+    let mut stored = 0;
+    for uids in missing.chunks(FETCH_BATCH as usize) {
+        let range = Range::Uid(uid_set(&mut uids.to_vec()));
+        let (copied, batch) = fetch_range(store, session, account_id, mailbox_id, &range, gmail).await?;
+        let found = copied.len() + store.ingest(&batch)?.len();
+        if found > 0 {
+            stored += found;
+            progress(Progress::Fetched { folder: folder.path.clone(), count: found });
+        }
+    }
     Ok(stored)
 }
 
@@ -1519,13 +1592,16 @@ const BACKFILL_BATCH: usize = 500;
 /// This is what makes reading something on your phone show up here. Without
 /// it, sync only ever looks above the highest UID it has, so a message keeps
 /// whatever flags it had on the day it arrived — for ever.
+///
+/// Returns how many messages changed, and the UIDs the server listed that are
+/// not here; see `fill_holes`.
 async fn refresh_flags(
     store: &Store,
     session: &mut Session,
     mailbox_id: MailboxId,
     folder: &str,
-) -> Result<usize> {
-    let Some((low, high)) = store.uid_range(mailbox_id)? else { return Ok(0) };
+) -> Result<(usize, Vec<u32>)> {
+    let Some((low, high)) = store.uid_range(mailbox_id)? else { return Ok((0, Vec::new())) };
 
     let mut seen: Vec<(u32, Flags)> = Vec::new();
     {
@@ -1552,12 +1628,14 @@ async fn refresh_flags(
     // from a folder somebody emptied, and this is not where that is decided:
     // `sync_folder` knows what the server said the folder holds, and handles
     // it there where the count is beside the claim.
-    if !seen.is_empty() {
-        let present: Vec<u32> = seen.iter().map(|(uid, _)| *uid).collect();
+    let present: Vec<u32> =
+        seen.iter().map(|(uid, _)| *uid).filter(|uid| (low..=high).contains(uid)).collect();
+    if !present.is_empty() {
         changed += store.remove_expunged(mailbox_id, folder, low, high, &present)?;
     }
+    let missing = store.missing_uids(mailbox_id, folder, &present)?;
 
-    Ok(changed)
+    Ok((changed, missing))
 }
 
 /// The flags on one FETCH response, in our packed form.
@@ -1616,8 +1694,15 @@ struct GmailIds {
     unknown: Vec<u32>,
 }
 
-/// Drains a `(UID FLAGS X-GM-MSGID)` response.
+/// Drains a `(UID FLAGS X-GM-MSGID)` response to a request for `range`.
+///
+/// Only what was asked for. A server says so when another connection changes a
+/// message's flags, and Gmail does it in the middle of this answer, looking
+/// just like part of it. A new message taken in that way, while a folder was
+/// still being filled from below, became the highest UID held — and the next
+/// sync, starting above that, never fetched the thousands in between.
 async fn collect_gmail_ids(
+    range: &Range,
     messages: impl Stream<Item = async_imap::error::Result<Fetch>>,
 ) -> Result<GmailIds> {
     futures::pin_mut!(messages);
@@ -1625,6 +1710,9 @@ async fn collect_gmail_ids(
     while let Some(message) = messages.next().await {
         let message = message?;
         let Some(uid) = message.uid else { continue };
+        if !range.covers(message.message, uid) {
+            continue;
+        }
         match message.gmail_msg_id() {
             Some(&id) => ids.known.push((uid, flags_of(&message), id)),
             None => ids.unknown.push(uid),
@@ -1664,11 +1752,37 @@ fn uid_set(uids: &mut [u32]) -> String {
     out
 }
 
+/// The messages above `since`, a batch to a request.
+///
+/// Oldest first, unlike a first sync: the next one asks for what is above the
+/// highest UID stored, so a gap left below that would never be filled.
+fn later_ranges(since: u32, mut found: Vec<u32>) -> Vec<Range> {
+    // `n:*` names the last message even when it is below `n`.
+    found.retain(|uid| *uid > since);
+    found.sort_unstable();
+    found.chunks_mut(FETCH_BATCH as usize).map(|batch| Range::Uid(uid_set(batch))).collect()
+}
+
 /// A FETCH range, either by UID or by sequence number.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Range {
     Uid(String),
     Sequence(String),
+}
+
+impl Range {
+    /// Whether a message, by its sequence number and UID, is in this range.
+    fn covers(&self, sequence: u32, uid: u32) -> bool {
+        let (spec, at) = match self {
+            Range::Uid(spec) => (spec, uid),
+            Range::Sequence(spec) => (spec, sequence),
+        };
+        spec.split(',').any(|part| {
+            let (from, to) = part.split_once(':').unwrap_or((part, part));
+            let end = |bound: &str| if bound == "*" { Some(u32::MAX) } else { bound.parse().ok() };
+            matches!((end(from), end(to)), (Some(from), Some(to)) if from <= at && at <= to)
+        })
+    }
 }
 
 /// Works out what to ask for.
@@ -1677,6 +1791,13 @@ pub enum Range {
 /// newest `limit` messages are addressed by sequence number. Afterwards
 /// everything is UID-based, which is stable across sessions in a way sequence
 /// numbers are not.
+///
+/// A whole folder is asked for newest batch first: today's mail is what
+/// somebody is waiting for, and in a folder of fifty thousand the oldest would
+/// keep it back for many minutes. One that is cut short is finished by
+/// `fill_backwards`, which carries on below the oldest message stored. Nothing
+/// does that for a capped folder, so that one still goes oldest first and the
+/// next sync picks up above what it holds.
 pub fn fetch_ranges(since: u32, exists: u32, limit: usize) -> Vec<Range> {
     if exists == 0 {
         return Vec::new();
@@ -1691,13 +1812,17 @@ pub fn fetch_ranges(since: u32, exists: u32, limit: usize) -> Vec<Range> {
             limit => exists.saturating_sub(limit as u32).saturating_add(1).max(1),
         };
 
-        return (first..=exists)
+        let mut ranges: Vec<Range> = (first..=exists)
             .step_by(FETCH_BATCH as usize)
             .map(|start| {
                 let end = (start + FETCH_BATCH - 1).min(exists);
                 Range::Sequence(format!("{start}:{end}"))
             })
             .collect();
+        if limit == 0 {
+            ranges.reverse();
+        }
+        return ranges;
     }
 
     // `*` is the highest UID in the folder, so this asks for everything that
@@ -1714,6 +1839,32 @@ mod tests {
         assert_eq!(super::uid_set(&mut [9, 3, 4, 5, 12, 13, 7]), "3:5,7,9,12:13");
         assert_eq!(super::uid_set(&mut [1]), "1");
         assert_eq!(super::uid_set(&mut [2, 2, 3]), "2:3");
+    }
+
+    #[test]
+    fn a_range_covers_what_it_names_and_nothing_else() {
+        use super::Range;
+
+        let uids = Range::Uid("3:5,9".into());
+        assert!([3, 4, 5, 9].iter().all(|uid| uids.covers(1, *uid)));
+        assert!([2, 6, 10].iter().all(|uid| !uids.covers(3, *uid)));
+        assert!(Range::Uid("7:*".into()).covers(1, 60_608));
+        assert!(!Range::Uid("7:*".into()).covers(1, 6));
+        assert!(Range::Sequence("1:200".into()).covers(200, 60_608));
+        assert!(!Range::Sequence("1:200".into()).covers(201, 5));
+    }
+
+    #[test]
+    fn a_long_absence_is_caught_up_in_batches_oldest_first() {
+        use super::{Range, later_ranges};
+
+        let found = (1..=450).rev().collect();
+        assert_eq!(
+            later_ranges(100, found),
+            [Range::Uid("101:300".into()), Range::Uid("301:450".into())]
+        );
+        // Nothing new: the server still names its last message.
+        assert!(later_ranges(100, vec![90]).is_empty());
     }
 
     #[test]
@@ -1817,14 +1968,14 @@ mod tests {
     }
 
     #[test]
-    fn no_cap_means_the_whole_folder_from_its_first_message() {
+    fn no_cap_means_the_whole_folder_newest_first() {
         use crate::imap::{Range, fetch_ranges};
 
         // `0` is not "fetch nothing". A first sync of a 450-message folder
-        // with no cap starts at message 1, not at 451.
+        // with no cap reaches back to message 1, and starts with today's.
         let ranges = fetch_ranges(0, 450, 0);
-        assert_eq!(ranges.first(), Some(&Range::Sequence("1:200".into())));
-        assert_eq!(ranges.last(), Some(&Range::Sequence("401:450".into())));
+        assert_eq!(ranges.first(), Some(&Range::Sequence("401:450".into())));
+        assert_eq!(ranges.last(), Some(&Range::Sequence("1:200".into())));
 
         // And a cap still caps: the newest 100 of the same folder.
         let capped = fetch_ranges(0, 450, 100);

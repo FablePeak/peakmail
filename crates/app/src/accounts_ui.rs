@@ -17,7 +17,7 @@ use crate::ui::{
     Stateful, Window, div, px, transparent_black,
 };
 use peakmail_net::{
-    AccountConfig, Auth, Config, Probe, Provider, ProviderId, Security, Slot, oauth, probe,
+    AccountConfig, Auth, Config, Issuer, Probe, Provider, ProviderId, Security, Slot, oauth, probe,
     secrets,
 };
 use peakmail_store::Scope;
@@ -33,8 +33,8 @@ use crate::{
 /// Every text field in the editor, in tab order.
 ///
 /// An enum rather than named struct members so the inputs can live in one
-/// array: constructing eleven fields, reading eleven fields and clearing
-/// eleven fields are each one line instead of eleven.
+/// array: constructing the fields, reading them and clearing them are each one
+/// line instead of one per field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
     Name,
@@ -49,10 +49,13 @@ pub enum Field {
     /// A Google Cloud client of the user's own, instead of the app's.
     ClientId,
     ClientSecret,
+    /// The same for Microsoft, which gives a desktop app no secret. A field of
+    /// its own, so that changing provider does not carry one's ID to the other.
+    ApplicationId,
 }
 
 impl Field {
-    pub const ALL: [Field; 11] = [
+    pub const ALL: [Field; 12] = [
         Field::Name,
         Field::Email,
         Field::Password,
@@ -64,7 +67,16 @@ impl Field {
         Field::SmtpUser,
         Field::ClientId,
         Field::ClientSecret,
+        Field::ApplicationId,
     ];
+
+    /// The fields a client of the user's own is typed into. The ID is first.
+    fn client(issuer: Issuer) -> &'static [Field] {
+        match issuer {
+            Issuer::Google => &[Field::ClientId, Field::ClientSecret],
+            Issuer::Microsoft => &[Field::ApplicationId],
+        }
+    }
 
     fn label(self) -> &'static str {
         match self {
@@ -79,6 +91,7 @@ impl Field {
             Field::SmtpUser => tr("Username"),
             Field::ClientId => tr("Client ID"),
             Field::ClientSecret => tr("Client secret"),
+            Field::ApplicationId => tr("Application (client) ID"),
         }
     }
 
@@ -95,6 +108,7 @@ impl Field {
             Field::SmtpUser => tr("Same as IMAP"),
             Field::ClientId => "\u{2026}.apps.googleusercontent.com",
             Field::ClientSecret => "GOCSPX-\u{2026}",
+            Field::ApplicationId => "00000000-0000-0000-0000-000000000000",
         }
     }
 
@@ -111,7 +125,7 @@ pub enum ProbeState {
     Done(Probe),
 }
 
-/// How the last tr("Sign in with Google") went.
+/// How the last sign-in through the browser went.
 pub enum SignInState {
     Idle,
     /// The browser is open and the loopback listener is waiting.
@@ -120,7 +134,7 @@ pub enum SignInState {
     Failed(String),
 }
 
-/// Which Google client the account's stored sign-in belongs to.
+/// Which OAuth client the account's stored sign-in belongs to.
 ///
 /// Read from the keychain off the UI thread, so an existing account starts
 /// out not knowing.
@@ -169,10 +183,11 @@ pub struct AccountEditor {
     pub sign_in: SignInState,
     /// Set once a sign-in has stored a refresh token for this draft, so Save
     /// knows the account is usable even though nothing in the form shows it.
-    pub signed_in: bool,
-    /// Whether the account already had a token when the editor opened.
+    /// Holds who with, since the provider can still be changed afterwards.
+    pub signed_in: Option<Issuer>,
+    /// Whether the account already had its credential when the editor opened.
     ///
-    /// Kept separate from `signed_in` so that editing a working Google
+    /// Kept separate from `signed_in` so that editing a working OAuth
     /// account — to rename it, say — does not demand a fresh trip through the
     /// browser, while a brand new one does.
     pub had_token: bool,
@@ -212,7 +227,10 @@ impl AccountEditor {
                 Field::SmtpUser => account.smtp_user.clone().unwrap_or_default(),
                 // The client ID arrives from the keychain once it has been
                 // read; see `Workspace::stored_client_loaded`.
-                Field::Password | Field::ClientId | Field::ClientSecret => String::new(),
+                Field::Password
+                | Field::ClientId
+                | Field::ClientSecret
+                | Field::ApplicationId => String::new(),
             };
             if !value.is_empty() {
                 input.update(cx, |input, cx| input.set_content(value, cx));
@@ -238,12 +256,15 @@ impl AccountEditor {
             signature,
             probe: ProbeState::Idle,
             sign_in: SignInState::Idle,
-            signed_in: false,
+            signed_in: None,
             had_token,
             // A build with no client of its own can only sign in with the
             // user's, so the fields are simply there.
-            own_client: !oauth::ClientCredentials::is_available(),
-            stored_client: match index.is_some() && account.auth == Auth::GoogleOauth {
+            own_client: account
+                .auth
+                .issuer()
+                .is_some_and(|issuer| !oauth::ClientCredentials::is_available(issuer)),
+            stored_client: match index.is_some() && account.auth.issuer().is_some() {
                 true => StoredClient::Unknown,
                 false => StoredClient::BuiltIn,
             },
@@ -254,7 +275,33 @@ impl AccountEditor {
 
     /// The client ID the form says to sign in with, or `None` for the app's.
     fn chosen_client_id(&self, cx: &Context<Workspace>) -> Option<String> {
-        self.own_client.then(|| self.value(Field::ClientId, cx)).filter(|id| !id.is_empty())
+        let field = Field::client(self.auth.issuer()?)[0];
+        self.own_client.then(|| self.value(field, cx)).filter(|id| !id.is_empty())
+    }
+
+    /// Who `stored_client` is a client of: whoever was last signed in with.
+    fn stored_issuer(&self) -> Option<Issuer> {
+        self.signed_in.or(self.carried.auth.issuer())
+    }
+
+    /// Whether there is a sign-in stored for the way the form now signs in.
+    ///
+    /// A password, or the other issuer's token, is not one.
+    fn connected(&self) -> bool {
+        has_sign_in(self.auth, self.signed_in, self.had_token.then_some(self.carried.auth))
+    }
+
+    /// Starts the sign-in part of the form over, after a change of how the
+    /// account signs in: what it said was about the other way.
+    fn auth_changed(&mut self) {
+        self.sign_in = SignInState::Idle;
+        self.probe = ProbeState::Idle;
+        self.problems.clear();
+        self.own_client = self.auth.issuer().is_some_and(|issuer| {
+            !oauth::ClientCredentials::is_available(issuer)
+                || (self.stored_issuer() == Some(issuer)
+                    && matches!(self.stored_client, StoredClient::Own(_)))
+        });
     }
 
     /// Whether the form names a different client from the one the stored
@@ -492,14 +539,15 @@ impl Workspace {
         // Which client the sign-in belongs to decides what the form shows and
         // whether Save has to ask for a new sign-in. A keychain read, so not
         // on this thread.
-        if unknown {
+        if unknown && let Some(issuer) = account.auth.issuer() {
             let email = account.email.clone();
             cx.spawn(async move |this, cx| {
                 let stored = cx
                     .background_executor()
-                    .spawn(async move { oauth::ClientCredentials::stored(&email) })
+                    .spawn(async move { oauth::ClientCredentials::stored(issuer, &email) })
                     .await;
-                this.update(cx, |this, cx| this.stored_client_loaded(index, stored, cx)).ok();
+                this.update(cx, |this, cx| this.stored_client_loaded(index, issuer, stored, cx))
+                    .ok();
             })
             .detach();
         }
@@ -508,6 +556,7 @@ impl Workspace {
     fn stored_client_loaded(
         &mut self,
         index: usize,
+        issuer: Issuer,
         stored: anyhow::Result<Option<oauth::ClientCredentials>>,
         cx: &mut Context<Self>,
     ) {
@@ -522,8 +571,11 @@ impl Workspace {
 
         match stored {
             Ok(Some(client)) => {
-                editor.own_client = true;
-                let field = editor.input(Field::ClientId).clone();
+                // Unless the form has moved on to another way of signing in.
+                if editor.auth.issuer() == Some(issuer) {
+                    editor.own_client = true;
+                }
+                let field = editor.input(Field::client(issuer)[0]).clone();
                 let id = client.client_id.clone();
                 editor.stored_client = StoredClient::Own(client);
                 field.update(cx, |input, cx| input.set_content(id, cx));
@@ -531,18 +583,19 @@ impl Workspace {
             Ok(None) => editor.stored_client = StoredClient::BuiltIn,
             // Left unknown, which never blocks a save; the next sync reports
             // the same failure with the account's name on it.
-            Err(e) => log::warn!("could not read the account's Google client: {e:#}"),
+            Err(e) => log::warn!("could not read the account's {} client: {e:#}", issuer.name()),
         }
         cx.notify();
     }
 
     /// Shows or hides the client fields. Hiding them clears them, so
     /// nothing typed there can go on to matter without being seen.
-    pub fn use_own_google_client(&mut self, own: bool, cx: &mut Context<Self>) {
+    pub fn use_own_client(&mut self, own: bool, cx: &mut Context<Self>) {
         let Some(editor) = self.editor_mut() else { return };
         editor.own_client = own;
-        if !own {
-            let inputs = [Field::ClientId, Field::ClientSecret].map(|f| editor.input(f).clone());
+        if !own && let Some(issuer) = editor.auth.issuer() {
+            let inputs: Vec<_> =
+                Field::client(issuer).iter().map(|f| editor.input(*f).clone()).collect();
             for input in inputs {
                 input.update(cx, |input, cx| input.set_content("", cx));
             }
@@ -577,7 +630,7 @@ impl Workspace {
         editor.smtp_security = draft.smtp_security;
         // A preset that changed the servers invalidates whatever the last
         // test said about the old ones.
-        editor.probe = ProbeState::Idle;
+        editor.auth_changed();
 
         let host = draft.imap_host.clone();
         let smtp = draft.smtp_host.clone().unwrap_or_default();
@@ -612,7 +665,7 @@ impl Workspace {
     pub fn choose_account_auth(&mut self, auth: Auth, cx: &mut Context<Self>) {
         if let Some(editor) = self.editor_mut() {
             editor.auth = auth;
-            editor.probe = ProbeState::Idle;
+            editor.auth_changed();
         }
         cx.notify();
     }
@@ -643,7 +696,7 @@ impl Workspace {
         let draft = editor.to_config(cx);
         let index = editor.index;
         let password = editor.value(Field::Password, cx);
-        let signed_in = editor.signed_in;
+        let signed_in = editor.signed_in.is_some() && editor.signed_in == draft.auth.issuer();
 
         let mut problems: Vec<String> = draft
             .problems()
@@ -656,19 +709,25 @@ impl Workspace {
                 None => crate::i18n::translated(problem),
             })
             .collect();
-        // A Google account with no token would save happily and then fail on
+        // An OAuth account with no token would save happily and then fail on
         // every sync, so the one thing the button cannot do for you is
         // required before it lets you leave.
-        if draft.auth == Auth::GoogleOauth && !editor.signed_in && !editor.had_token {
-            problems.push(tr("Press \u{201c}Sign in with Google\u{201d} to finish this account.").into());
-        } else if draft.auth == Auth::GoogleOauth && editor.client_changed(cx) {
-            // The client only takes effect through a sign-in, which is what
-            // stores it beside a token it can refresh.
-            problems.push(
-                tr("Press \u{201c}Sign in with Google\u{201d} again to switch clients \u{2014} \
-                 Google only accepts a sign-in from the client that made it.")
-                    .into(),
-            );
+        if let Some(issuer) = draft.auth.issuer() {
+            let action = tr(draft.auth.label());
+            if !editor.connected() {
+                problems.push(trf(
+                    "Press \u{201c}{action}\u{201d} to finish this account.",
+                    &[("action", &action)],
+                ));
+            } else if editor.client_changed(cx) {
+                // The client only takes effect through a sign-in, which is
+                // what stores it beside a token it can refresh.
+                problems.push(trf(
+                    "Press \u{201c}{action}\u{201d} again to switch clients \u{2014} {issuer} \
+                     only accepts a sign-in from the client that made it.",
+                    &[("action", &action), ("issuer", &issuer.name())],
+                ));
+            }
         }
         if !problems.is_empty() {
             if let Some(editor) = self.editor_mut() {
@@ -1019,12 +1078,15 @@ impl Workspace {
         .detach();
     }
 
-    /// Runs the Google sign-in flow and stores the refresh token.
-    pub fn sign_in_with_google(&mut self, cx: &mut Context<Self>) {
+    /// Runs the browser sign-in the form is set to, and stores the refresh
+    /// token.
+    pub fn sign_in(&mut self, cx: &mut Context<Self>) {
         let Some(editor) = self.settings_ui.as_ref().and_then(|s| s.accounts.editor.as_ref())
         else {
             return;
         };
+
+        let Some(issuer) = editor.auth.issuer() else { return };
 
         let hint = editor.value(Field::Email, cx);
         let own = editor.own_client;
@@ -1034,7 +1096,10 @@ impl Workspace {
         // be missing from a build that was never given one, and then the
         // fields are showing anyway.
         let client = match own {
-            false => oauth::ClientCredentials::bundled(),
+            false => oauth::ClientCredentials::bundled(issuer),
+            true if issuer == Issuer::Microsoft => {
+                oauth::ClientCredentials::own_microsoft(&editor.value(Field::ApplicationId, cx))
+            }
             true => {
                 let id = editor.value(Field::ClientId, cx);
                 let secret = editor.value(Field::ClientSecret, cx);
@@ -1069,13 +1134,14 @@ impl Workspace {
                 .background_executor()
                 .spawn(async move {
                     let grant = oauth::authorize(
+                        issuer,
                         &client,
                         Some(hint.as_str()).filter(|h| !h.is_empty()),
                         open_in_browser,
                     )
                     .await?;
 
-                    // Google names the account; the form's address is only a
+                    // The issuer names the account; the form's address is only a
                     // hint, and signing in as somebody else is a mistake
                     // worth catching before it becomes a mislabelled inbox.
                     let email = grant
@@ -1084,16 +1150,17 @@ impl Workspace {
                         .or(Some(hint).filter(|h| !h.is_empty()))
                         .ok_or_else(|| {
                             anyhow::anyhow!(
-                                "Google did not say which address this is — type it in \
-                                 and sign in again"
+                                "{} did not say which address this is — type it in \
+                                 and sign in again",
+                                issuer.name()
                             )
                         })?;
 
                     // The client first: the token is no use without it, and if
                     // the keychain refuses, it refuses before anything that
                     // worked has been replaced.
-                    oauth::ClientCredentials::remember(&email, own.then_some(&client))?;
-                    secrets::store(Slot::RefreshToken, &email, &grant.refresh_token)?;
+                    oauth::ClientCredentials::remember(issuer, &email, own.then_some(&client))?;
+                    secrets::store(issuer.token_slot(), &email, &grant.refresh_token)?;
                     // A stale token cached for this address would outlive the
                     // sign-in that just replaced it.
                     oauth::forget(&email);
@@ -1107,12 +1174,14 @@ impl Workspace {
                 .await;
 
             this.update(cx, |this, cx| {
+                // Only for a form still set to sign in this way: another
+                // provider may have been picked while the browser was open.
+                let editor = this.editor_mut().filter(|e| e.auth.issuer() == Some(issuer));
                 match result {
                     Ok((email, stored)) => {
-                        let fields = this.editor_mut().map(|editor| {
+                        let fields = editor.map(|editor| {
                             editor.sign_in = SignInState::Done(email.clone());
-                            editor.signed_in = true;
-                            editor.auth = Auth::GoogleOauth;
+                            editor.signed_in = Some(issuer);
                             editor.probe = ProbeState::Idle;
                             editor.stored_client = stored;
                             (editor.input(Field::Email).clone(), editor.input(Field::ClientSecret).clone())
@@ -1125,7 +1194,7 @@ impl Workspace {
                         }
                     }
                     Err(e) => {
-                        if let Some(editor) = this.editor_mut() {
+                        if let Some(editor) = editor {
                             editor.sign_in = SignInState::Failed(format!("{e:#}"));
                         }
                     }
@@ -1174,6 +1243,12 @@ fn client_differs(stored: &StoredClient, chosen: Option<&str>) -> bool {
         StoredClient::Unknown => false,
         stored => stored.id() != chosen,
     }
+}
+
+/// Whether an account set to sign in as `auth` has a sign-in to do it with:
+/// one made while editing, or the one it had, given as how it signed in then.
+fn has_sign_in(auth: Auth, made: Option<Issuer>, had: Option<Auth>) -> bool {
+    auth.issuer().is_some() && (made == auth.issuer() || had == Some(auth))
 }
 
 /// Hands a URL to the platform's browser. Not through a shell: see [`crate::links`].
@@ -1433,7 +1508,11 @@ impl Workspace {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let provider = Provider::for_email(&account.email);
+        // By its servers first: a work account's domain says nothing.
+        let provider = match Provider::for_account(account) {
+            preset if preset.is_preset() => preset,
+            _ => Provider::for_email(&account.email),
+        };
 
         // Armed by the first press. The label says what the second one costs,
         // counted from the folders already in memory rather than by asking the
@@ -1459,16 +1538,16 @@ impl Workspace {
         if provider.id != ProviderId::Other {
             summary.push(tr(provider.label).to_string());
         }
-        summary.push(match account.auth {
-            Auth::GoogleOauth => tr("Google sign-in").to_string(),
-            Auth::Password => format!("{}:{}", account.imap_host, account.imap_port),
+        summary.push(match account.auth.issuer() {
+            Some(issuer) => trf("{issuer} sign-in", &[("issuer", &issuer.name())]),
+            None => format!("{}:{}", account.imap_host, account.imap_port),
         });
 
         // Only a definite "missing" is worth a warning; while the keychain is
         // still being read, saying nothing beats saying the wrong thing.
-        let warning = (credential == CredentialStatus::Missing).then_some(match account.auth {
-            Auth::GoogleOauth => tr("Not signed in"),
-            Auth::Password => tr("No password stored"),
+        let warning = (credential == CredentialStatus::Missing).then_some(match account.auth.issuer() {
+            Some(_) => tr("Not signed in"),
+            None => tr("No password stored"),
         });
 
         div()
@@ -1632,12 +1711,12 @@ impl Workspace {
                     ),
                 )
             })
-            .child(match editor.auth {
-                Auth::Password => self.render_password_auth(theme, window, cx),
-                Auth::GoogleOauth => self.render_google_auth(theme, window, cx),
+            .child(match editor.auth.issuer() {
+                None => self.render_password_auth(theme, window, cx),
+                Some(issuer) => self.render_oauth(issuer, theme, window, cx),
             })
             // Servers. A preset's hosts and ports are not a decision anyone
-            // is making; they are four facts about Gmail, and four fields
+            // is making; they are four facts about the provider, and four fields
             // that must not be edited read as four fields that could be.
             // Stated as a line of text instead, so the form is short without
             // being a black box about what it connects to.
@@ -1827,7 +1906,13 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn render_google_auth(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_oauth(
+        &self,
+        issuer: Issuer,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(editor) = self.settings_ui.as_ref().and_then(|s| s.accounts.editor.as_ref())
         else {
             return div().into_any_element();
@@ -1835,17 +1920,24 @@ impl Workspace {
 
         // Already connected, and nothing was done in this session: say so
         // rather than showing a button that implies something is missing.
-        let connected = editor.had_token && !editor.signed_in;
-        let stored_own = matches!(editor.stored_client, StoredClient::Own(_));
+        let connected = editor.connected() && editor.signed_in != Some(issuer);
+        let stored_own = editor.stored_issuer() == Some(issuer)
+            && matches!(editor.stored_client, StoredClient::Own(_));
+        let name = issuer.name();
 
         let (status, color) = match &editor.sign_in {
             SignInState::Idle if connected => (
                 match stored_own {
-                    true => tr("Connected through your own Google Cloud client. Sign in again only \
-                             if Google has revoked access."),
-                    false => tr("Connected. Sign in again only if Google has revoked access."),
-                }
-                .to_string(),
+                    true => trf(
+                        "Connected through your own client. Sign in again only if {issuer} has \
+                         revoked access.",
+                        &[("issuer", &name)],
+                    ),
+                    false => trf(
+                        "Connected. Sign in again only if {issuer} has revoked access.",
+                        &[("issuer", &name)],
+                    ),
+                },
                 theme.text_faint,
             ),
             SignInState::Idle => (String::new(), theme.text_faint),
@@ -1861,32 +1953,40 @@ impl Workspace {
         let waiting = matches!(editor.sign_in, SignInState::Waiting);
         // Without a client of the app's own there is nothing to switch back
         // to, so the fields stay and the switch is not offered.
-        let available = oauth::ClientCredentials::is_available();
+        let available = oauth::ClientCredentials::is_available(issuer);
         let own = editor.own_client;
 
-        let fields_hint = match (available, stored_own) {
-            (false, _) => tr("This build has no Google client of its own, so signing in needs one \
+        let fields_hint = match (issuer, available, stored_own) {
+            (Issuer::Google, false, _) => tr("This build has no Google client of its own, so signing in needs one \
                            from your own Google Cloud project: a Desktop app client, with the \
                            Gmail API turned on. PeakMail\u{2019}s README walks through making one."),
-            (true, false) => tr("A Desktop app client from your own Google Cloud project, with the \
+            (Issuer::Google, true, false) => tr("A Desktop app client from your own Google Cloud project, with the \
                               Gmail API turned on. PeakMail\u{2019}s README walks through making \
                               one."),
-            (true, true) => tr("Leave the secret blank to keep the one already stored. Changing \
+            (Issuer::Google, true, true) => tr("Leave the secret blank to keep the one already stored. Changing \
                              the client means signing in again."),
+            (Issuer::Microsoft, false, _) => tr("This build has no Microsoft client of its own, so signing in needs \
+                             an app you register in Microsoft Entra. PeakMail\u{2019}s README walks \
+                             through it."),
+            (Issuer::Microsoft, true, _) => tr("An app you registered in Microsoft Entra. PeakMail\u{2019}s README \
+                             walks through it. Changing it means signing in again."),
         };
+        let fields: Vec<_> = Field::client(issuer)
+            .iter()
+            .map(|field| {
+                let width = (*field == Field::ClientSecret).then_some(px(200.));
+                self.render_field(*field, width, theme, window, cx)
+            })
+            .collect();
 
-        group(theme, tr("Google account"))
+        group(theme, trf("{issuer} account", &[("issuer", &name)]))
             // No hint when it works: the heading above already says the
             // browser opens and that PeakMail never sees the password, and
             // saying it twice on one short form is the redundancy this pane
             // is trying to shed.
             .when(own, |this| {
                 this.child(
-                    div()
-                        .flex()
-                        .gap_3()
-                        .child(self.render_field(Field::ClientId, None, theme, window, cx))
-                        .child(self.render_field(Field::ClientSecret, Some(px(200.)), theme, window, cx)),
+                    div().flex().gap_3().children(fields),
                 )
                 .child(hint(theme, fields_hint))
             })
@@ -1900,11 +2000,13 @@ impl Workspace {
                     .gap_3()
                     .child(
                         button("accounts-signin", theme, ButtonKind::Primary)
-                            .on_click(cx.listener(|this, _, _, cx| this.sign_in_with_google(cx)))
+                            .on_click(cx.listener(|this, _, _, cx| this.sign_in(cx)))
                             .child(match (waiting, connected) {
-                                (true, _) => tr("Waiting for Google\u{2026}"),
-                                (false, true) => tr("Sign in again"),
-                                (false, false) => tr("Sign in with Google"),
+                                (true, _) => {
+                                    trf("Waiting for {issuer}\u{2026}", &[("issuer", &name)])
+                                }
+                                (false, true) => tr("Sign in again").to_string(),
+                                (false, false) => tr(editor.auth.label()).to_string(),
                             }),
                     )
                     // A link rather than a button: almost nobody needs it,
@@ -1918,11 +2020,12 @@ impl Workspace {
                                 .text_color(theme.text_faint)
                                 .hover(|s| s.underline())
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.use_own_google_client(!own, cx)
+                                    this.use_own_client(!own, cx)
                                 }))
-                                .child(match own {
-                                    true => tr("Use PeakMail\u{2019}s client instead"),
-                                    false => tr("Use your own Google Cloud client"),
+                                .child(match (own, issuer) {
+                                    (true, _) => tr("Use PeakMail\u{2019}s client instead"),
+                                    (false, Issuer::Google) => tr("Use your own Google Cloud client"),
+                                    (false, Issuer::Microsoft) => tr("Use your own Microsoft Entra app"),
                                 }),
                         )
                     }),
@@ -2067,13 +2170,13 @@ fn heading(theme: &Theme, title: &'static str, description: impl Into<SharedStri
 }
 
 /// A labelled block of controls inside the editor.
-fn group(theme: &Theme, label: &'static str) -> Div {
+fn group(theme: &Theme, label: impl Into<SharedString>) -> Div {
     div().flex().flex_col().gap_2().child(
         div()
             .text_size(theme.small_text_size)
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.text_muted)
-            .child(label),
+            .child(label.into()),
     )
 }
 
@@ -2220,15 +2323,17 @@ mod tests {
     }
 
     #[test]
-    fn a_new_google_account_must_be_signed_in_before_it_can_be_saved() {
-        // The rule Save enforces, stated once so it cannot drift from the
-        // branch that implements it: a Google account is only complete when a
-        // token exists, either from this session or from before.
-        let complete = |signed_in: bool, had_token: bool| signed_in || had_token;
+    fn an_oauth_account_must_be_signed_in_before_it_can_be_saved() {
+        let (google, microsoft) = (Auth::GoogleOauth, Auth::MicrosoftOauth);
 
-        assert!(!complete(false, false), "a brand new account needs the browser trip");
-        assert!(complete(true, false), "signing in just now is enough");
-        assert!(complete(false, true), "editing a connected account is not a re-auth");
+        assert!(!has_sign_in(google, None, None), "a brand new account needs the browser trip");
+        assert!(has_sign_in(google, Some(Issuer::Google), None), "signing in just now is enough");
+        assert!(has_sign_in(microsoft, None, Some(microsoft)), "editing is not a re-auth");
+
+        // Neither the other issuer's sign-in nor a password will do.
+        assert!(!has_sign_in(microsoft, Some(Issuer::Google), Some(google)));
+        assert!(!has_sign_in(microsoft, None, Some(Auth::Password)));
+        assert!(!has_sign_in(Auth::Password, None, Some(Auth::Password)), "nothing to sign in to");
     }
 
     #[test]

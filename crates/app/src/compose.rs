@@ -2193,15 +2193,23 @@ impl Render for Composer {
                     .z_index(4)
                     .child(
                         link("compose-cc", tr("Cc"), show_cc, if show_cc { tr("Hide Cc") } else { tr("Add Cc") })
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.show_cc = !this.show_cc;
+                                // Asked for to be written in; put away, and
+                                // the caret goes back to the line it was by.
+                                let field = if this.show_cc { &this.cc } else { &this.to };
+                                window.focus(&field.read(cx).focus_handle(cx));
                                 cx.notify();
                             })),
                     )
                     .child(
                         link("compose-bcc", tr("Bcc"), show_bcc, if show_bcc { tr("Hide Bcc") } else { tr("Add Bcc") })
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.show_bcc = !this.show_bcc;
+                                // Asked for to be written in; put away, and
+                                // the caret goes back to the line it was by.
+                                let field = if this.show_bcc { &this.bcc } else { &this.to };
+                                window.focus(&field.read(cx).focus_handle(cx));
                                 cx.notify();
                             })),
                     )
@@ -2340,13 +2348,60 @@ impl Workspace {
 
     /// Opens a reply to the selected message.
     pub fn open_reply(&mut self, kind: ReplyKind, cx: &mut Context<Self>) {
-        let Some(envelope) = self.selected_envelope().cloned() else { return };
-
         // The reply needs the original's recipients and its Message-ID, none of
         // which the envelope carries — the body is where they live.
-        let body = self.open.as_ref().map(|open| open.body.clone()).unwrap_or_default();
-        let html = self.quotable_html(&body);
-        self.reply_to_message(envelope, body, html, kind, cx);
+        self.with_selected_message(cx, move |this, envelope, body, html, cx| {
+            this.reply_to_message(envelope, body, html, kind, cx);
+        });
+    }
+
+    /// Hands over the selected message with its own body, and its HTML to
+    /// quote when it is read as HTML.
+    ///
+    /// The reader follows the cursor a moment behind, so what it holds may
+    /// still be the message before. Answering with that would quote one
+    /// message under another's name, and address it to the wrong people.
+    fn with_selected_message(
+        &mut self,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(
+            &mut Self,
+            peakmail_core::Envelope,
+            peakmail_core::Body,
+            Option<String>,
+            &mut Context<Self>,
+        ) + 'static,
+    ) {
+        let Some(envelope) = self.selected_envelope().cloned() else { return };
+        if let Some(open) = self.open.as_ref().filter(|open| open.envelope.id == envelope.id) {
+            let body = open.body.clone();
+            let html = quotable_html(open.source, &body);
+            return then(self, envelope, body, html, cx);
+        }
+
+        let store = self.store.clone();
+        let source = self.body_source;
+        cx.spawn(async move |this, cx| {
+            let read = cx
+                .background_executor()
+                .spawn(async move {
+                    let body = store.body(envelope.id)?.unwrap_or_default();
+                    anyhow::Ok(crate::workspace::OpenMessage::new(envelope, body, source, Vec::new()))
+                })
+                .await;
+            this.update(cx, |this, cx| match read {
+                Ok(open) => {
+                    let html = quotable_html(open.source, &open.body);
+                    then(this, open.envelope, open.body, html, cx);
+                }
+                Err(e) => {
+                    this.status = trf("Could not open: {error}", &[("error", &format!("{e:#}"))]);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Opens a reply to the open message with `text` already written in it —
@@ -2355,7 +2410,7 @@ impl Workspace {
         let Some(open) = self.open.as_ref() else { return };
         let envelope = open.envelope.clone();
         let body = open.body.clone();
-        let html = self.quotable_html(&body);
+        let html = quotable_html(open.source, &body);
         self.reply_written(envelope, body, html, ReplyKind::Sender, Some(text), cx);
     }
 
@@ -2368,7 +2423,7 @@ impl Workspace {
         nudge: String,
         cx: &mut Context<Self>,
     ) {
-        let html = self.quotable_html(&body);
+        let html = self.open.as_ref().and_then(|open| quotable_html(open.source, &body));
         self.reply_written(envelope, body, html, ReplyKind::All, Some(nudge), cx);
     }
 
@@ -2484,27 +2539,19 @@ impl Workspace {
     }
 
     /// Opens a forward of the selected message.
-    /// The open message's HTML, sanitized to go under a reply or forward —
-    /// when it is read as HTML at all.
-    ///
-    /// Only when the reader shows it as HTML: a message whose HTML part is a
-    /// wrapper round one line of text is read as text, and answered as text.
-    /// What executes or loads a document of its own is taken out; remote
-    /// images are kept, because what the recipient's client loads is theirs to
-    /// decide and a logo missing from their own message looks like breakage.
-    fn quotable_html(&self, body: &peakmail_core::Body) -> Option<String> {
-        let open = self.open.as_ref()?;
-        if open.source != peakmail_core::html::Source::Rich || body.html.trim().is_empty() {
-            return None;
-        }
-        let inline = crate::message_view::inline_data_urls(body);
-        Some(peakmail_core::sanitize::for_web_view(&body.html, peakmail_core::sanitize::Remote::Allowed, &inline))
+    pub fn open_forward(&mut self, cx: &mut Context<Self>) {
+        self.with_selected_message(cx, |this, envelope, body, html, cx| {
+            this.forward_message(envelope, body, html, cx);
+        });
     }
 
-    pub fn open_forward(&mut self, cx: &mut Context<Self>) {
-        let Some(envelope) = self.selected_envelope().cloned() else { return };
-        let body = self.open.as_ref().map(|open| open.body.clone()).unwrap_or_default();
-
+    fn forward_message(
+        &mut self,
+        envelope: peakmail_core::Envelope,
+        body: peakmail_core::Body,
+        html: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         // The same rule as a reply: a message forwarded on goes out from the
         // address it came to.
         let Some(from) = self.reply_identity(&envelope, &body) else {
@@ -2520,7 +2567,7 @@ impl Workspace {
         // one being forwarded.
         let mut draft = draft::forward(Original::new(&envelope), &from, &quoted);
         draft.body = draft::sign(&draft.body, &self.signature_for(&draft.from));
-        if let Some(html) = self.quotable_html(&body) {
+        if let Some(html) = html {
             draft.format = Format::Html;
             draft.quoted_html = Some(draft::forward_quote_html(&envelope, &date, &body.to, &html));
         }
@@ -3029,6 +3076,22 @@ pub(crate) async fn file_sent_copies(
     peakmail_net::append_all(account, credentials, &sent.path, &messages)
         .await
         .context("filing the copy on the server")
+}
+
+/// A message's HTML, sanitized to go under a reply or forward — when it is
+/// read as HTML at all.
+///
+/// Only when the reader shows it as HTML: a message whose HTML part is a
+/// wrapper round one line of text is read as text, and answered as text.
+/// What executes or loads a document of its own is taken out; remote images
+/// are kept, because what the recipient's client loads is theirs to decide
+/// and a logo missing from their own message looks like breakage.
+fn quotable_html(source: peakmail_core::html::Source, body: &peakmail_core::Body) -> Option<String> {
+    if source != peakmail_core::html::Source::Rich || body.html.trim().is_empty() {
+        return None;
+    }
+    let inline = crate::message_view::inline_data_urls(body);
+    Some(peakmail_core::sanitize::for_web_view(&body.html, peakmail_core::sanitize::Remote::Allowed, &inline))
 }
 
 #[cfg(test)]

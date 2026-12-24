@@ -43,6 +43,7 @@ impl FakeServer {
                 let mut writer = socket.clone();
                 let mut lines = BufReader::new(socket).lines();
                 let mut idle_tag = String::new();
+                let mut selected = String::new();
 
                 writer.write_all(b"* OK scripted server ready\r\n").await.ok();
 
@@ -99,6 +100,10 @@ impl FakeServer {
                         continue;
                     }
 
+                    if verb == "SELECT" {
+                        selected = line.clone();
+                    }
+
                     let reply = match verb.as_str() {
                         "CAPABILITY" => {
                             format!("* CAPABILITY IMAP4rev1{capabilities}\r\n{tag} OK done\r\n")
@@ -130,6 +135,11 @@ impl FakeServer {
                                  * 2 FETCH (UID 11 FLAGS (\\Seen \\Flagged))\r\n\
                                  {tag} OK done\r\n"
                             )
+                        }
+                        // Two messages that are not everywhere: one is only
+                        // in the inbox, the other nowhere.
+                        _ if line.contains("gone@") || line.contains("inboxed@") && !selected.contains("INBOX") => {
+                            format!("* SEARCH\r\n{tag} OK done\r\n")
                         }
                         // `UID SEARCH …` also arrives as verb `UID`, so it
                         // has to be picked out before the catch-all below.
@@ -219,6 +229,16 @@ fn store() -> (Store, peakmail_core::AccountId, peakmail_core::MailboxId, Vec<pe
 
 /// Connects to the scripted server and drains the queue over it.
 fn drain(store: &Store, account: peakmail_core::AccountId, server: &FakeServer) -> usize {
+    let report = drain_report(store, account, server);
+    assert_eq!(report.failed, 0, "nothing should fail against a server saying OK");
+    report.done
+}
+
+fn drain_report(
+    store: &Store,
+    account: peakmail_core::AccountId,
+    server: &FakeServer,
+) -> peakmail_net::outbox::PushReport {
     smol::block_on(async {
         let transport = Transport::connect("127.0.0.1", server.port, Security::Plaintext)
             .await
@@ -233,9 +253,66 @@ fn drain(store: &Store, account: peakmail_core::AccountId, server: &FakeServer) 
 
         let report = push_pending(store, &mut session, account).await.expect("drain");
         session.logout().await.ok();
-        assert_eq!(report.failed, 0, "nothing should fail against a server saying OK");
-        report.done
+        report
     })
+}
+
+/// A message in the archive that has not heard its UID there: moved from the
+/// inbox, and that move sent.
+fn archived(id: &str) -> (Store, peakmail_core::AccountId, peakmail_core::MailboxId, peakmail_core::MailboxId, peakmail_core::MessageId) {
+    let (store, account, inbox, before) = store();
+    store
+        .ingest(&[IncomingMessage {
+            account_id: account,
+            mailbox_id: inbox,
+            uid: Some(12),
+            rfc_message_id: format!("<{id}@example.com>"),
+            date: 1_700_000_100,
+            ..Default::default()
+        }])
+        .unwrap();
+    let message = store
+        .envelopes(peakmail_store::Scope::Mailbox(inbox), &Default::default(), 10)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.id)
+        .find(|id| !before.contains(id))
+        .unwrap();
+    let archive =
+        store.mailboxes().unwrap().into_iter().find(|m| m.role == MailboxRole::Archive).unwrap().id;
+    store.move_message(message, archive).unwrap();
+    assert_eq!(drain(&store, account, &FakeServer::start(" MOVE UIDPLUS")), 1);
+    (store, account, inbox, archive, message)
+}
+
+#[test]
+fn a_move_that_was_made_already_is_not_made_again() {
+    // Sent, and cut off before it could be noted. The message is where it was
+    // to go, which is all that was asked.
+    let (store, account, inbox, _, message) = archived("inboxed");
+    store.move_message(message, inbox).unwrap();
+
+    let server = FakeServer::start(" MOVE UIDPLUS");
+    assert_eq!(drain(&store, account, &server), 1);
+    let commands = server.commands();
+    assert!(!commands.iter().any(|c| c.starts_with("UID MOVE")), "{commands:?}");
+    assert_eq!(store.pending_count(account).unwrap(), 0);
+}
+
+#[test]
+fn what_follows_a_failed_move_of_the_same_message_waits_for_it() {
+    // Run without it, the second would come first once the first is retried,
+    // and the message would end up where it was put before.
+    let (store, account, inbox, archive, message) = archived("gone");
+    store.move_message(message, inbox).unwrap();
+    store.move_message(message, archive).unwrap();
+
+    let server = FakeServer::start(" MOVE UIDPLUS");
+    let report = drain_report(&store, account, &server);
+    assert_eq!((report.done, report.failed), (0, 2));
+    let looked = server.commands().iter().filter(|c| c.starts_with("UID SEARCH")).count();
+    assert_eq!(looked, 2, "in the archive and the inbox for the first, nothing for the second");
+    assert_eq!(store.pending_count(account).unwrap(), 2, "both are still owed");
 }
 
 #[test]
@@ -304,6 +381,27 @@ fn archiving_two_messages_is_one_uid_move() {
         1,
         "one folder, one SELECT: {commands:?}"
     );
+}
+
+#[test]
+fn an_undone_move_is_undone_on_the_server() {
+    let server = FakeServer::start(" MOVE UIDPLUS");
+    let (store, account, inbox, ids) = store();
+    let archive =
+        store.mailboxes().unwrap().into_iter().find(|m| m.role == MailboxRole::Archive).unwrap().id;
+    store.move_message(ids[0], archive).unwrap();
+    store.move_message(ids[0], inbox).unwrap();
+
+    assert_eq!(drain(&store, account, &server), 2);
+
+    let commands = server.commands();
+    let position =
+        |needle: &str| commands.iter().position(|c| c == needle).unwrap_or_else(|| panic!("{needle}: {commands:?}"));
+    let there = position("UID MOVE 10 \"Archive\"");
+    let looked = position("UID SEARCH HEADER Message-ID \"10@example.com\"");
+    // The highest of what the scripted server says it found.
+    let back = position("UID MOVE 5 \"INBOX\"");
+    assert!(there < position("SELECT \"Archive\"") && position("SELECT \"Archive\"") < looked && looked < back);
 }
 
 #[test]
@@ -462,6 +560,42 @@ fn a_full_sync_still_lists_the_account_and_walks_it() {
     assert!(
         commands.iter().any(|c| c.to_ascii_uppercase().starts_with("SELECT") && c.contains("Archive")),
         "and it goes into the folders it found: {commands:?}",
+    );
+}
+
+#[test]
+fn a_message_missing_from_the_middle_is_fetched() {
+    // A batch cut short leaves mail on both sides of what never arrived. The
+    // server lists 10 and 11; 11 is not here, and neither above nor below
+    // what is.
+    let server = FakeServer::start(" MOVE UIDPLUS");
+    let store = Store::in_memory().unwrap();
+    let account = store.add_account("Test", "me@example.com", 0).unwrap();
+    let inbox = store.upsert_mailbox(account, "INBOX", MailboxRole::Inbox).unwrap();
+    let held: Vec<IncomingMessage> = [10u32, 12]
+        .into_iter()
+        .map(|uid| IncomingMessage {
+            account_id: account,
+            mailbox_id: inbox,
+            uid: Some(uid),
+            rfc_message_id: format!("<{uid}@example.com>"),
+            ..Default::default()
+        })
+        .collect();
+    store.ingest(&held).unwrap();
+
+    smol::block_on(peakmail_net::sync_account(
+        store,
+        account_at(server.port),
+        peakmail_net::SyncMode::Inboxes,
+        |_| {},
+    ))
+    .expect("the inbox check should finish");
+
+    let commands = server.commands();
+    assert!(
+        commands.iter().any(|c| c.starts_with("UID FETCH 11 ") && c.contains("BODY.PEEK[]")),
+        "the one in between is asked for: {commands:?}",
     );
 }
 
@@ -724,7 +858,7 @@ fn a_sync_takes_the_servers_word_on_flags_for_mail_already_here() {
     // for ever, because fetching only ever looks *above* the highest UID
     // stored. This asks about the range already held, flags only.
     let server = FakeServer::start(" IDLE");
-    let account = account_at(server.port);
+    let _account = account_at(server.port);
     let (store, account_id, inbox, ids) = store();
 
     // Both messages arrived unread and are still unread here.

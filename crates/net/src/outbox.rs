@@ -16,6 +16,11 @@
 //!   select must not strand the work owed to every other folder, so each batch
 //!   reports for itself and the drain carries on.
 
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, LazyLock, Mutex},
+};
+
 use anyhow::{Result, anyhow};
 use futures::StreamExt;
 use peakmail_core::{AccountId, Flags};
@@ -64,8 +69,21 @@ pub struct Batch {
     pub folder: String,
     pub kind: OpKind,
     pub uids: Vec<u32>,
+    /// Whose they are, by `Message-ID`.
+    pub messages: Vec<String>,
     /// The queue rows this batch settles, so they can be retired together.
     pub ids: Vec<i64>,
+}
+
+impl Batch {
+    /// The one message to look up first, when its UID was not known. Such an
+    /// operation is a batch by itself: whether it was found is its own answer.
+    fn sought(&self) -> Option<&str> {
+        match self.uids[..] {
+            [0] => self.messages.first().map(String::as_str),
+            _ => None,
+        }
+    }
 }
 
 /// Merges adjacent operations that would issue the same command.
@@ -80,14 +98,21 @@ pub fn group(ops: &[PendingOp]) -> Vec<Batch> {
 
     for op in ops {
         match batches.last_mut() {
-            Some(batch) if batch.folder == op.folder && batch.kind == op.kind => {
+            Some(batch)
+                if batch.folder == op.folder
+                    && batch.kind == op.kind
+                    && batch.sought().is_none()
+                    && op.uid != 0 =>
+            {
                 batch.uids.push(op.uid);
+                batch.messages.push(op.rfc_message_id.clone());
                 batch.ids.push(op.id);
             }
             _ => batches.push(Batch {
                 folder: op.folder.clone(),
                 kind: op.kind.clone(),
                 uids: vec![op.uid],
+                messages: vec![op.rfc_message_id.clone()],
                 ids: vec![op.id],
             }),
         }
@@ -177,6 +202,17 @@ pub struct ServerAbilities {
     pub uidplus: bool,
 }
 
+/// The one drain an account has at a time.
+///
+/// The push that follows an action and the one at the front of a sync read the
+/// same queue, and reading it does not empty it: both would run the same
+/// operations. For a move that has been undone since, the second time round
+/// would redo it.
+fn turn(account_id: AccountId) -> Arc<smol::lock::Mutex<()>> {
+    static TURNS: LazyLock<Mutex<HashMap<i64, Arc<smol::lock::Mutex<()>>>>> = LazyLock::new(Default::default);
+    TURNS.lock().unwrap_or_else(|e| e.into_inner()).entry(account_id.0).or_default().clone()
+}
+
 /// Replays what is owed for one account over an already-authenticated session.
 ///
 /// Takes the session rather than opening one: this runs at the front of a
@@ -187,6 +223,9 @@ pub async fn push_pending(
     session: &mut super::imap::Session,
     account_id: AccountId,
 ) -> Result<PushReport> {
+    let turn = turn(account_id);
+    let _turn = turn.lock().await;
+
     let ops = store.claim_pending(account_id, DRAIN_LIMIT)?;
     if ops.is_empty() {
         return Ok(PushReport::default());
@@ -197,9 +236,16 @@ pub async fn push_pending(
     // The folder the session has selected, so a run of batches in one folder
     // costs one SELECT.
     let mut selected: Option<String> = None;
+    // Messages something could not be done to. What was asked of them after
+    // that waits for it: run now, an undo would come before the move it undoes.
+    let mut stuck: HashSet<String> = HashSet::new();
 
     for batch in group(&ops) {
-        match run_batch(session, &batch, abilities, &mut selected).await {
+        let outcome = match batch.sought() {
+            Some(message) if stuck.contains(message) => Err(anyhow!("waiting for an earlier change")),
+            _ => run_batch(session, &batch, abilities, &mut selected).await,
+        };
+        match outcome {
             Ok(()) => {
                 for id in &batch.ids {
                     store.op_done(*id)?;
@@ -214,6 +260,7 @@ pub async fn push_pending(
                 for id in &batch.ids {
                     store.op_failed(*id, &message)?;
                 }
+                stuck.extend(batch.messages.iter().filter(|id| !id.is_empty()).cloned());
                 report.failed += batch.ids.len();
             }
         }
@@ -245,21 +292,41 @@ async fn abilities(session: &mut super::imap::Session) -> ServerAbilities {
     }
 }
 
+/// Selects a folder, unless it is the one selected.
+async fn select(session: &mut super::imap::Session, folder: &str, selected: &mut Option<String>) -> Result<()> {
+    if selected.as_deref() != Some(folder) {
+        session.select(folder).await.map_err(|e| anyhow!("selecting {folder}: {e}"))?;
+        *selected = Some(folder.to_string());
+    }
+    Ok(())
+}
+
 async fn run_batch(
     session: &mut super::imap::Session,
     batch: &Batch,
     abilities: ServerAbilities,
     selected: &mut Option<String>,
 ) -> Result<()> {
-    if selected.as_deref() != Some(batch.folder.as_str()) {
-        session
-            .select(&batch.folder)
-            .await
-            .map_err(|e| anyhow!("selecting {}: {e}", batch.folder))?;
-        *selected = Some(batch.folder.clone());
-    }
+    select(session, &batch.folder, selected).await?;
 
-    let set = sequence_set(&batch.uids);
+    let set = match batch.sought() {
+        None => sequence_set(&batch.uids),
+        Some(id) => match (find(session, id).await?, &batch.kind) {
+            (Some(uid), _) => sequence_set(&[uid]),
+            // Gone is what was asked for.
+            (None, OpKind::Delete) => return Ok(()),
+            // There already: a drain cut off between the move and noting it.
+            (None, OpKind::Move { to }) => {
+                select(session, to, selected).await?;
+                return match find(session, id).await? {
+                    Some(_) => Ok(()),
+                    // Tried again next time: the server may not list it yet.
+                    None => Err(anyhow!("the message is not in {}", batch.folder)),
+                };
+            }
+            (None, OpKind::Flags(_)) => return Err(anyhow!("the message is not in {}", batch.folder)),
+        },
+    };
 
     match &batch.kind {
         OpKind::Flags(flags) => {
@@ -299,6 +366,22 @@ async fn run_batch(
             expunge(session, &set, abilities).await
         }
     }
+}
+
+/// The UID a message has in the selected folder, found by its `Message-ID`.
+///
+/// The highest when there are several: the copy that was just put there.
+async fn find(session: &mut super::imap::Session, rfc_message_id: &str) -> Result<Option<u32>> {
+    let id = rfc_message_id.trim().trim_start_matches('<').trim_end_matches('>');
+    // It goes into a quoted string, and a header can hold anything.
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_graphic() && c != '"' && c != '\\') {
+        return Err(anyhow!("the message has no usable Message-ID"));
+    }
+    let found = session
+        .uid_search(format!("HEADER Message-ID \"{id}\""))
+        .await
+        .map_err(|e| anyhow!("looking for a moved message: {e}"))?;
+    Ok(found.into_iter().max())
 }
 
 /// Issues a `UID STORE` and drains its response.
@@ -356,6 +439,7 @@ mod tests {
             account_id: AccountId(1),
             folder: folder.into(),
             uid,
+            rfc_message_id: String::new(),
             kind,
             attempts: 1,
         }

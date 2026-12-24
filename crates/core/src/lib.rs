@@ -9,6 +9,7 @@ pub mod address;
 pub mod assist;
 pub mod contacts;
 pub mod draft;
+pub mod folder_name;
 pub mod follow_up;
 pub mod html;
 pub mod mailto;
@@ -145,7 +146,7 @@ impl MailboxRole {
             "drafts" | "draft" => Self::Drafts,
             "archive" | "all mail" | "archived" => Self::Archive,
             "trash" | "deleted" | "deleted items" | "bin" => Self::Trash,
-            "junk" | "spam" | "bulk mail" => Self::Junk,
+            "junk" | "junk email" | "junk e-mail" | "spam" | "bulk mail" => Self::Junk,
             _ => Self::Other,
         }
     }
@@ -220,7 +221,8 @@ pub struct Account {
 pub struct Mailbox {
     pub id: MailboxId,
     pub account_id: AccountId,
-    /// Server path, e.g. `INBOX.Lists.rust`.
+    /// Server path, e.g. `INBOX.Lists.rust`, spelled as the server spells it.
+    /// See [`Mailbox::display_path`] for one to show.
     pub path: String,
     /// Display name, e.g. `rust`.
     pub name: String,
@@ -237,6 +239,11 @@ pub struct Mailbox {
 }
 
 impl Mailbox {
+    /// The path as a person would write it. See [`folder_name`].
+    pub fn display_path(&self) -> String {
+        folder_name::decode(&self.path)
+    }
+
     /// How many messages are on the server and not here.
     ///
     /// `None` when there is no reason to think anything is missing, which
@@ -688,6 +695,7 @@ mod tests {
         assert_eq!(MailboxRole::guess("inbox"), MailboxRole::Inbox, "the name is case-insensitive");
         assert_eq!(MailboxRole::guess("INBOX.Sent Items"), MailboxRole::Sent);
         assert_eq!(MailboxRole::guess("[Gmail]/All Mail"), MailboxRole::Archive);
+        assert_eq!(MailboxRole::guess("Junk Email"), MailboxRole::Junk, "Outlook's name for it");
         assert_eq!(MailboxRole::guess("Lists/rust"), MailboxRole::Other);
 
         // Only the top-level INBOX is the inbox. A folder nested under

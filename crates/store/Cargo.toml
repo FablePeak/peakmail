@@ -8,4 +8,4 @@ license.workspace = true
 peakmail-core.workspace = true
 anyhow.workspace = true
 log.workspace = true
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.40", features = ["bundled", "functions"] }

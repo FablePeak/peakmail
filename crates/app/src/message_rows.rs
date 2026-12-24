@@ -90,9 +90,9 @@ impl MessageRows {
         (0..self.len()).map(|i| &self[i])
     }
 
-    /// Order does not matter for marking the entire mailbox read.
-    pub fn mark_all_read(&mut self) {
-        for e in &mut self.rows {
+    /// Order does not matter for marking many rows read.
+    pub fn mark_read(&mut self, included: impl Fn(&Envelope) -> bool) {
+        for e in self.rows.iter_mut().filter(|e| included(e)) {
             e.flags = e.flags.with(peakmail_core::Flags::SEEN, true);
             if let Some(group) = &mut e.group {
                 group.unread = 0;

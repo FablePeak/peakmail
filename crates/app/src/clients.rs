@@ -24,7 +24,7 @@ use std::{
 use crate::ui::{App, AsyncApp, Global, SharedString, Task, WindowHandle};
 use peakmail_core::{AccountId, address};
 use peakmail_store::{
-    Store,
+    Store, fold,
     book::{Book, Client, Kind, Snapshot, Source, Stage, StageKind},
     people::{Correspondent, PeopleReader},
 };
@@ -319,20 +319,21 @@ fn haystack<'a>(
     tags: &[i64],
     tag_names: &HashMap<i64, String>,
 ) -> String {
-    let mut text = name.to_lowercase();
+    let mut text = name.to_owned();
     for addr in addrs {
         text.push(' ');
         text.push_str(addr);
     }
     text.push(' ');
-    text.push_str(&company.to_lowercase());
+    text.push_str(company);
     for tag in tags {
         if let Some(name) = tag_names.get(tag) {
             text.push_str(" #");
-            text.push_str(&name.to_lowercase());
+            text.push_str(name);
         }
     }
-    text
+    // Found whichever way it is typed, as mail is.
+    fold(&text)
 }
 
 /// The company an address suggests: its domain without the TLD, capitalized,
@@ -492,7 +493,7 @@ pub fn filter(
     hidden_books: &HashSet<AccountId>,
     now: i64,
 ) -> (Vec<usize>, Counts) {
-    let needle = search.trim().to_lowercase();
+    let needle = fold(search);
     let terms: Vec<&str> = needle.split_whitespace().collect();
     let mut counts = Counts::default();
     let mut shown: Vec<usize> = Vec::new();
@@ -562,7 +563,7 @@ pub fn filter(
     (shown, counts)
 }
 
-fn matches(entry: &Entry, terms: &[&str]) -> bool {
+pub(crate) fn matches(entry: &Entry, terms: &[&str]) -> bool {
     terms.iter().all(|term| entry.haystack.contains(term))
 }
 
@@ -1164,6 +1165,19 @@ mod tests {
         assert_eq!(find("ruiz acme"), 1);
         assert_eq!(find("#vip"), 1);
         assert_eq!(find("ruiz globex"), 0);
+    }
+
+    #[test]
+    fn a_vietnamese_name_or_tag_is_found_with_or_without_its_accents() {
+        let mut anh = client(1, "Đặng Ánh", &["anh@acme.com"]);
+        anh.tags = vec![9];
+        let tags: HashMap<i64, String> = [(9, "Thử".to_string())].into_iter().collect();
+        let entries = everyone(&[], &snapshot(vec![anh]), &me(), &tags);
+        let find = |q: &str| filter(&entries, Section::Everyone, None, q, true, Sort::Recent, &HashSet::new(), &HashSet::new(), NOW).0.len();
+        for typed in ["dang", "Đặng", "ÁNH đặng", "#thu", "#thử"] {
+            assert_eq!(find(typed), 1, "{typed}");
+        }
+        assert_eq!(find("#moi"), 0);
     }
 
     #[test]

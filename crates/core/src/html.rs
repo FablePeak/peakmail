@@ -295,7 +295,7 @@ pub fn plain_to_blocks(text: &str) -> Vec<Block> {
         if para.is_empty() {
             return;
         }
-        let joined = para.join(" ");
+        let joined = join_lines(para);
         para.clear();
         let spans = linkify(&joined, SpanStyle::default());
         blocks.push(if depth > 0 {
@@ -343,6 +343,37 @@ pub fn plain_to_blocks(text: &str) -> Vec<Block> {
     flush(&mut blocks, &mut para, para_depth);
 
     blocks
+}
+
+/// How long a line has to be before the break after it can be a mail program
+/// wrapping it. They wrap at 65 to 80; under this, somebody pressed Enter.
+const WRAPPED_FROM: usize = 60;
+
+/// The longest line a mail program that wraps would have left.
+const WRAPPED_TO: usize = 80;
+
+/// The lines of one paragraph, as they were meant.
+///
+/// Old mail is cut at seventy-odd characters, and those breaks are undone so
+/// the text fits the window. The others stay: an address, a verse and a name
+/// under `Regards,` are lines because somebody wrote lines.
+fn join_lines(lines: &[String]) -> String {
+    let length = |text: &str| text.chars().count();
+    // One line longer than any wrapping leaves, and nothing here was wrapped.
+    let wrapped = lines.iter().all(|line| length(line) <= WRAPPED_TO);
+
+    let mut out = String::new();
+    let mut previous = 0;
+    for line in lines {
+        if !out.is_empty() {
+            // Cut because the next word did not fit, or before it had to be.
+            let word = line.split_whitespace().next().map_or(0, length);
+            out.push(if wrapped && previous + 1 + word > WRAPPED_FROM { ' ' } else { '\n' });
+        }
+        out.push_str(line);
+        previous = length(line);
+    }
+    out
 }
 
 /// Counts and removes leading `>` quote markers.
@@ -1786,6 +1817,19 @@ mod tests {
         assert!(matches!(blocks[0], Block::Paragraph(_)));
         assert!(matches!(blocks[1], Block::Quote { depth: 1, .. }));
         assert!(matches!(blocks[2], Block::Quote { depth: 2, .. }));
+    }
+
+    #[test]
+    fn lines_somebody_wrote_stay_lines_and_wrapped_ones_are_joined() {
+        assert_eq!(text_of(&plain_to_blocks("Trân trọng,\r\nDương")), "Trân trọng,\nDương");
+
+        let wrapped = "This is a paragraph that some mail program has cut at about seventy\n\
+                       characters, which says nothing about where it should break here.";
+        assert_eq!(text_of(&plain_to_blocks(wrapped)), wrapped.replace('\n', " "));
+
+        // Never wrapped: its longest line would not have been left that long.
+        let long = format!("{}\nnext", "word ".repeat(30).trim());
+        assert_eq!(text_of(&plain_to_blocks(&long)), long);
     }
 
     #[test]

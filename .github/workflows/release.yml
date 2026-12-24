@@ -101,6 +101,7 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           PEAKMAIL_GOOGLE_CLIENT_ID: ${{ secrets.PEAKMAIL_GOOGLE_CLIENT_ID }}
           PEAKMAIL_GOOGLE_CLIENT_SECRET: ${{ secrets.PEAKMAIL_GOOGLE_CLIENT_SECRET }}
+          PEAKMAIL_MICROSOFT_CLIENT_ID: ${{ secrets.PEAKMAIL_MICROSOFT_CLIENT_ID }}
         run: scripts/package.sh
 
       - name: Name the artifact

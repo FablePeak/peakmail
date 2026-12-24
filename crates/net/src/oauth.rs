@@ -1,20 +1,22 @@
-//! Google's OAuth 2.0 flow for desktop apps.
+//! The OAuth 2.0 flow for desktop apps, as Google and Microsoft run it.
 //!
-//! Gmail no longer accepts a password over IMAP for most accounts, so the only
-//! way in is a bearer token. The shape of getting one:
+//! Neither accepts an ordinary password over IMAP any more, so the only way in
+//! is a bearer token. What differs between the two is held by [`Issuer`]; the
+//! shape of getting a token is the same:
 //!
 //! 1. Open a loopback listener on a port the OS picks.
-//! 2. Send the user's browser to Google with that port as the redirect.
-//! 3. Google redirects back to the listener with a one-time code.
+//! 2. Send the user's browser to the issuer with that port as the redirect.
+//! 3. The issuer redirects back to the listener with a one-time code.
 //! 4. Exchange the code for an access token and a refresh token.
 //!
 //! The refresh token is the durable credential and goes straight to the
 //! keychain; the access token lives about an hour and is kept only in memory,
 //! because writing an hour-long secret to disk buys nothing.
 //!
-//! PKCE is used even though the flow has a client secret. A desktop client's
-//! secret is not actually secret — it ships inside the app — so the proof key
-//! is what really binds the redirect to this process.
+//! PKCE is used even though Google's flow has a client secret. A desktop
+//! client's secret is not actually secret — it ships inside the app — so the
+//! proof key is what really binds the redirect to this process. Microsoft
+//! gives a desktop client no secret at all, and refuses one that is sent.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -29,18 +31,108 @@ use crate::encoding::{base64_url, base64_decode, random_bytes, sha256};
 use crate::http;
 use crate::secrets::{self, Slot};
 
-const AUTH_ENDPOINT: &str = "https://accounts.google.com/o/oauth2/v2/auth";
-const TOKEN_HOST: &str = "oauth2.googleapis.com";
-const TOKEN_PATH: &str = "/token";
+/// Who a sign-in is made with.
+///
+/// Everything about the flow that is not the same for both lives in this
+/// type's methods, so adding a third is filling them in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Issuer {
+    Google,
+    Microsoft,
+}
 
-/// `https://mail.google.com/` is the scope that grants IMAP and SMTP; the
-/// narrower gmail.* scopes only reach the REST API. `email` comes along so the
-/// returned identity can fill in the address rather than asking for it twice.
-const SCOPE: &str = "https://mail.google.com/ email";
+impl Issuer {
+    pub fn name(self) -> &'static str {
+        match self {
+            Issuer::Google => "Google",
+            Issuer::Microsoft => "Microsoft",
+        }
+    }
+
+    fn auth_endpoint(self) -> &'static str {
+        match self {
+            Issuer::Google => "https://accounts.google.com/o/oauth2/v2/auth",
+            // `common` takes personal accounts and work or school ones alike.
+            Issuer::Microsoft => "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+        }
+    }
+
+    /// The host and path a code or a refresh token is traded at.
+    fn token_endpoint(self) -> (&'static str, &'static str) {
+        match self {
+            Issuer::Google => ("oauth2.googleapis.com", "/token"),
+            Issuer::Microsoft => ("login.microsoftonline.com", "/common/oauth2/v2.0/token"),
+        }
+    }
+
+    /// What is asked for: IMAP, SMTP, and the address.
+    ///
+    /// `https://mail.google.com/` is Google's scope that grants IMAP and SMTP;
+    /// the narrower gmail.* scopes only reach the REST API. Microsoft's are on
+    /// `outlook.office.com`, not on Graph, for the same reason, and
+    /// `offline_access` is what makes it return a refresh token. The identity
+    /// scopes come along so the address can be filled in rather than asked for
+    /// twice.
+    fn scope(self) -> &'static str {
+        match self {
+            Issuer::Google => "https://mail.google.com/ email",
+            Issuer::Microsoft => {
+                "https://outlook.office.com/IMAP.AccessAsUser.All \
+                 https://outlook.office.com/SMTP.Send \
+                 offline_access openid email profile"
+            }
+        }
+    }
+
+    /// The parameters of the consent URL only this issuer wants.
+    fn consent_params(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            // Without `offline` Google returns no refresh token, and without
+            // `consent` it returns one only the very first time — so a user
+            // who re-added an account would get a session that dies in an
+            // hour.
+            Issuer::Google => &[("access_type", "offline"), ("prompt", "consent")],
+            // Not `consent`: that asks again even where an administrator has
+            // already approved the app for everybody, and somebody who is not
+            // one cannot answer. The picker keeps the browser from quietly
+            // using whichever account it is signed in to.
+            Issuer::Microsoft => &[("prompt", "select_account")],
+        }
+    }
+
+    /// Where the browser is sent back to.
+    ///
+    /// Microsoft ignores the port of a registered redirect only for the name
+    /// `localhost`; Google recommends the address.
+    fn redirect_uri(self, port: u16) -> String {
+        match self {
+            Issuer::Google => format!("http://127.0.0.1:{port}"),
+            Issuer::Microsoft => format!("http://localhost:{port}"),
+        }
+    }
+
+    /// Where an account's refresh token is kept.
+    ///
+    /// One slot each, so that an address that has been signed in both ways
+    /// never has one issuer's token presented to the other.
+    pub fn token_slot(self) -> Slot {
+        match self {
+            Issuer::Google => Slot::RefreshToken,
+            Issuer::Microsoft => Slot::MicrosoftToken,
+        }
+    }
+
+    fn client_slot(self) -> Slot {
+        match self {
+            Issuer::Google => Slot::GoogleClient,
+            Issuer::Microsoft => Slot::MicrosoftClient,
+        }
+    }
+}
 
 /// How long to wait for the browser round trip before giving up.
 ///
-/// Long enough to find the right Google account and read a consent screen,
+/// Long enough to find the right account and read a consent screen,
 /// short enough that an abandoned attempt does not leave a socket and a task
 /// alive for the rest of the session.
 const CONSENT_TIMEOUT: Duration = Duration::from_secs(300);
@@ -73,10 +165,17 @@ const EXPIRY_MARGIN: Duration = Duration::from_secs(60);
 const BUILT_IN_CLIENT_ID: &str = "";
 const BUILT_IN_CLIENT_SECRET: &str = "";
 
-/// The credentials identifying *the app* to Google, as opposed to the user.
+/// The same for Microsoft: the *Application (client) ID* of an app registered
+/// in Microsoft Entra, or `PEAKMAIL_MICROSOFT_CLIENT_ID`. There is no secret to
+/// go with it. README.md says how to register one.
+const BUILT_IN_MICROSOFT_CLIENT_ID: &str = "";
+
+/// The credentials identifying *the app* to an issuer, as opposed to the user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientCredentials {
     pub client_id: String,
+    /// Empty for Microsoft, whose desktop clients have none.
+    #[serde(default)]
     pub client_secret: String,
 }
 
@@ -109,37 +208,56 @@ impl ClientCredentials {
         Ok(Self { client_id: client_id.to_string(), client_secret: client_secret.to_string() })
     }
 
+    /// An app someone registered in Microsoft Entra themselves.
+    ///
+    /// Checked for the same reason as [`ClientCredentials::own`]. The usual
+    /// mistake is the secret's value, or the app's name; an ID is a GUID.
+    pub fn own_microsoft(client_id: &str) -> Result<Self> {
+        let client_id = client_id.trim();
+        if client_id.is_empty() {
+            bail!("enter the application (client) ID from your Microsoft Entra app registration");
+        }
+        if !is_guid(client_id) {
+            bail!(
+                "that application ID does not look right — it is 32 letters and digits in five \
+                 groups, like 00000000-0000-0000-0000-000000000000"
+            );
+        }
+        Ok(Self { client_id: client_id.to_string(), client_secret: String::new() })
+    }
+
     /// The client an account signed in with, when it was not the built-in one.
     ///
-    /// Google ties a refresh token to the client that obtained it: present it
-    /// with any other and the refresh fails. So a client of one's own is kept
-    /// next to the token, under the same address, and written at the same
+    /// An issuer ties a refresh token to the client that obtained it: present
+    /// it with any other and the refresh fails. So a client of one's own is
+    /// kept next to the token, under the same address, and written at the same
     /// moment — never in `accounts.toml`, where a draft that was never saved
     /// could leave the file naming one client and the keychain holding a token
     /// from another.
     ///
     /// `None` means the account uses [`ClientCredentials::bundled`].
-    pub fn stored(account: &str) -> Result<Option<Self>> {
-        let Some(json) = secrets::load(Slot::GoogleClient, account)? else {
+    pub fn stored(issuer: Issuer, account: &str) -> Result<Option<Self>> {
+        let Some(json) = secrets::load(issuer.client_slot(), account)? else {
             return Ok(None);
         };
+        let name = issuer.name();
         serde_json::from_str(&json).map(Some).with_context(|| {
             format!(
-                "the Google client stored for {account} could not be read — sign in with \
-                 Google again in Settings \u{203a} Accounts"
+                "the {name} client stored for {account} could not be read — sign in with \
+                 {name} again in Settings \u{203a} Accounts"
             )
         })
     }
 
     /// Records which client a sign-in used. `None` is the built-in one, which
     /// is recorded by storing nothing.
-    pub fn remember(account: &str, client: Option<&Self>) -> Result<()> {
+    pub fn remember(issuer: Issuer, account: &str, client: Option<&Self>) -> Result<()> {
         match client {
             Some(client) => {
                 let json = serde_json::to_string(client).context("serializing the client")?;
-                secrets::store(Slot::GoogleClient, account, &json)
+                secrets::store(issuer.client_slot(), account, &json)
             }
-            None => secrets::delete(Slot::GoogleClient, account),
+            None => secrets::delete(issuer.client_slot(), account),
         }
     }
 
@@ -147,32 +265,55 @@ impl ClientCredentials {
     ///
     /// Three places, in order: the environment at run time, the environment at
     /// build time, then the constants above. The run-time variables let
-    /// someone use their own Google project without rebuilding; the build-time
-    /// ones let a release pipeline inject credentials without committing them.
-    pub fn bundled() -> Result<Self> {
-        let client_id = resolve("PEAKMAIL_GOOGLE_CLIENT_ID", BUILT_IN_CLIENT_ID);
-        let client_secret = resolve("PEAKMAIL_GOOGLE_CLIENT_SECRET", BUILT_IN_CLIENT_SECRET);
-
-        match (client_id, client_secret) {
-            (Some(client_id), Some(client_secret)) => Ok(Self { client_id, client_secret }),
-            // Named precisely, because the person reading this is a developer
-            // holding a build that cannot sign in, not a user who typed
-            // something wrong.
-            _ => bail!(
-                "this build has no Google OAuth client — set BUILT_IN_CLIENT_ID and \
-                 BUILT_IN_CLIENT_SECRET in crates/net/src/oauth.rs, or set \
-                 PEAKMAIL_GOOGLE_CLIENT_ID and PEAKMAIL_GOOGLE_CLIENT_SECRET"
-            ),
+    /// someone use their own project without rebuilding; the build-time ones
+    /// let a release pipeline inject credentials without committing them.
+    ///
+    /// The errors are named precisely, because the person reading one is a
+    /// developer holding a build that cannot sign in, not a user who typed
+    /// something wrong.
+    pub fn bundled(issuer: Issuer) -> Result<Self> {
+        match issuer {
+            Issuer::Google => {
+                let client_id = resolve("PEAKMAIL_GOOGLE_CLIENT_ID", BUILT_IN_CLIENT_ID);
+                let client_secret =
+                    resolve("PEAKMAIL_GOOGLE_CLIENT_SECRET", BUILT_IN_CLIENT_SECRET);
+                match (client_id, client_secret) {
+                    (Some(client_id), Some(client_secret)) => {
+                        Ok(Self { client_id, client_secret })
+                    }
+                    _ => bail!(
+                        "this build has no Google OAuth client — set BUILT_IN_CLIENT_ID and \
+                         BUILT_IN_CLIENT_SECRET in crates/net/src/oauth.rs, or set \
+                         PEAKMAIL_GOOGLE_CLIENT_ID and PEAKMAIL_GOOGLE_CLIENT_SECRET"
+                    ),
+                }
+            }
+            Issuer::Microsoft => {
+                match resolve("PEAKMAIL_MICROSOFT_CLIENT_ID", BUILT_IN_MICROSOFT_CLIENT_ID) {
+                    Some(client_id) => Ok(Self { client_id, client_secret: String::new() }),
+                    None => bail!(
+                        "this build has no Microsoft client — set BUILT_IN_MICROSOFT_CLIENT_ID \
+                         in crates/net/src/oauth.rs, or set PEAKMAIL_MICROSOFT_CLIENT_ID"
+                    ),
+                }
+            }
         }
     }
 
-    /// Whether signing in with Google can work at all here.
+    /// Whether this build can sign in with an issuer by itself.
     ///
     /// Lets the pane say so up front rather than after someone presses a
     /// button and waits for a browser that never opens.
-    pub fn is_available() -> bool {
-        Self::bundled().is_ok()
+    pub fn is_available(issuer: Issuer) -> bool {
+        Self::bundled(issuer).is_ok()
     }
+}
+
+/// Whether a string is written like `00000000-0000-0000-0000-000000000000`.
+fn is_guid(text: &str) -> bool {
+    let groups: Vec<&str> = text.split('-').collect();
+    groups.iter().map(|group| group.len()).eq([8, 4, 4, 4, 12])
+        && groups.iter().all(|group| group.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
 /// A credential from the environment at run time, then at build time, then the
@@ -187,6 +328,7 @@ fn resolve(variable: &str, built_in: &str) -> Option<String> {
         .or_else(|| match variable {
             "PEAKMAIL_GOOGLE_CLIENT_ID" => option_env!("PEAKMAIL_GOOGLE_CLIENT_ID"),
             "PEAKMAIL_GOOGLE_CLIENT_SECRET" => option_env!("PEAKMAIL_GOOGLE_CLIENT_SECRET"),
+            "PEAKMAIL_MICROSOFT_CLIENT_ID" => option_env!("PEAKMAIL_MICROSOFT_CLIENT_ID"),
             _ => None,
         }
         .and_then(non_empty))
@@ -196,10 +338,11 @@ fn resolve(variable: &str, built_in: &str) -> Option<String> {
 /// What a completed sign-in yields.
 pub struct Grant {
     /// The credential worth keeping. Google returns it only on the first
-    /// consent, which is why the flow forces the consent screen.
+    /// consent, which is why its flow forces the consent screen; Microsoft
+    /// returns a new one on every refresh too. Empty when there was none.
     pub refresh_token: String,
     pub access_token: AccessToken,
-    /// The address Google says this is, from the id token. Used to fill the
+    /// The address the issuer says this is, from the id token. Used to fill the
     /// form in, and to catch signing in as the wrong account.
     pub email: Option<String>,
 }
@@ -216,7 +359,8 @@ impl AccessToken {
     }
 }
 
-/// The SASL initial response for `AUTHENTICATE XOAUTH2`, per Google's spec.
+/// The SASL initial response for `AUTHENTICATE XOAUTH2`, per Google's spec,
+/// which Microsoft follows.
 ///
 /// The `\x01` separators are part of the format, not a typo. The result is
 /// base64-encoded by whatever sends it, so this returns the raw bytes.
@@ -230,14 +374,16 @@ pub fn xoauth2(user: &str, access_token: &str) -> String {
 /// decides how the browser is launched, and so a test can drive the flow
 /// without one.
 pub async fn authorize(
+    issuer: Issuer,
     client: &ClientCredentials,
     login_hint: Option<&str>,
     open_url: impl FnOnce(&str),
 ) -> Result<Grant> {
     if client.client_id.trim().is_empty() {
         bail!(
-            "this build has no Google OAuth client ID — see BUILT_IN_CLIENT_ID in \
-             crates/net/src/oauth.rs"
+            "this build has no {} client ID — see the BUILT_IN constants in \
+             crates/net/src/oauth.rs",
+            issuer.name()
         );
     }
 
@@ -250,7 +396,7 @@ pub async fn authorize(
         .local_addr()
         .context("reading the local redirect port")?
         .port();
-    let redirect_uri = format!("http://127.0.0.1:{port}");
+    let redirect_uri = issuer.redirect_uri(port);
 
     let verifier = base64_url(&random_bytes(32)?);
     let challenge = base64_url(&sha256(verifier.as_bytes()));
@@ -260,25 +406,22 @@ pub async fn authorize(
         ("client_id", client.client_id.as_str()),
         ("redirect_uri", redirect_uri.as_str()),
         ("response_type", "code"),
-        ("scope", SCOPE),
+        ("scope", issuer.scope()),
         ("code_challenge", challenge.as_str()),
         ("code_challenge_method", "S256"),
         ("state", state.as_str()),
-        // Without `offline` Google returns no refresh token, and without
-        // `consent` it returns one only the very first time — so a user who
-        // re-added an account would get a session that dies in an hour.
-        ("access_type", "offline"),
-        ("prompt", "consent"),
     ];
+    params.extend_from_slice(issuer.consent_params());
     if let Some(hint) = login_hint {
         params.push(("login_hint", hint));
     }
 
-    let url = format!("{AUTH_ENDPOINT}?{}", http::encode_form(&params));
+    let url = format!("{}?{}", issuer.auth_endpoint(), http::encode_form(&params));
     open_url(&url);
 
-    let code = wait_for_redirect(&listener, &state, "Google").await?;
-    exchange(
+    let code = wait_for_redirect(&listener, &state, issuer.name()).await?;
+    let grant = exchange(
+        issuer,
         client,
         &[
             ("grant_type", "authorization_code"),
@@ -287,60 +430,100 @@ pub async fn authorize(
             ("code_verifier", &verifier),
         ],
     )
-    .await
+    .await?;
+
+    // Without one the account would work for an hour and then stop.
+    if grant.refresh_token.is_empty() {
+        bail!("{} did not grant lasting access — sign in again", issuer.name());
+    }
+    Ok(grant)
 }
 
-/// Trades a refresh token for a fresh access token.
-pub async fn refresh(client: &ClientCredentials, refresh_token: &str) -> Result<AccessToken> {
-    let grant = exchange(
+/// Trades a refresh token for a fresh access token, and for a new refresh
+/// token where the issuer hands one out.
+pub async fn refresh(
+    issuer: Issuer,
+    client: &ClientCredentials,
+    refresh_token: &str,
+) -> Result<Grant> {
+    exchange(
+        issuer,
         client,
         &[("grant_type", "refresh_token"), ("refresh_token", refresh_token)],
     )
-    .await?;
-    Ok(grant.access_token)
+    .await
 }
 
 /// The access token for an account, refreshing only when the cached one is
 /// about to expire.
 ///
 /// A sync runs every few minutes and a token lasts an hour, so without this
-/// nearly every sync would open a second connection to Google before it opened
-/// the first one to the mail server.
+/// nearly every sync would open a second connection to the issuer before it
+/// opened the first one to the mail server.
 pub async fn access_token(
+    issuer: Issuer,
     account: &str,
     client: &ClientCredentials,
     refresh_token: &str,
 ) -> Result<String> {
-    if let Some(cached) = cache().lock().ok().and_then(|c| c.get(account).cloned())
+    let key = (issuer, account.to_string());
+    if let Some(cached) = cache().lock().ok().and_then(|c| c.get(&key).cloned())
         && cached.is_fresh()
     {
         return Ok(cached.token);
     }
 
-    let token = refresh(client, refresh_token)
+    let grant = refresh(issuer, client, refresh_token)
         .await
-        .with_context(|| format!("refreshing the Google token for {account}"))?;
+        .with_context(|| format!("refreshing the {} token for {account}", issuer.name()))?;
 
-    if let Ok(mut cache) = cache().lock() {
-        cache.insert(account.to_string(), token.clone());
+    if !grant.refresh_token.is_empty() && grant.refresh_token != refresh_token {
+        replace_refresh_token(issuer, account, refresh_token, &grant.refresh_token);
     }
-    Ok(token.token)
+    if let Ok(mut cache) = cache().lock() {
+        cache.insert(key, grant.access_token.clone());
+    }
+    Ok(grant.access_token.token)
+}
+
+/// Keeps the refresh token that came with a refresh.
+///
+/// Microsoft's run out some time after they were issued, so holding on to the
+/// first one would sign the account out months later for no visible reason.
+/// Stored only over the one it was traded for: somebody may have signed in
+/// again, or removed the account, while the request was out.
+///
+/// Failing to store it is not a failure to refresh. The old one still works.
+fn replace_refresh_token(issuer: Issuer, account: &str, old: &str, new: &str) {
+    let slot = issuer.token_slot();
+    let stored = match secrets::load(slot, account) {
+        Ok(Some(current)) if current == old => secrets::store(slot, account, new),
+        Ok(_) => Ok(()),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = stored {
+        log::warn!("could not keep the renewed sign-in for {account}: {e:#}");
+    }
 }
 
 /// Drops a cached token, so the next sync re-reads whatever was just stored.
 pub fn forget(account: &str) {
     if let Ok(mut cache) = cache().lock() {
-        cache.remove(account);
+        cache.retain(|(_, cached), _| cached != account);
     }
 }
 
-fn cache() -> &'static Mutex<HashMap<String, AccessToken>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, AccessToken>>> = OnceLock::new();
+/// Keyed by issuer as well as address, since an address can have been signed in
+/// with both.
+type Cache = Mutex<HashMap<(Issuer, String), AccessToken>>;
+
+fn cache() -> &'static Cache {
+    static CACHE: OnceLock<Cache> = OnceLock::new();
     CACHE.get_or_init(Default::default)
 }
 
-/// Google's token response. `refresh_token` is absent on a refresh, and
-/// `id_token` is absent unless the `email` scope was granted.
+/// The token response. Google leaves `refresh_token` out of a refresh, and
+/// `id_token` is absent unless an identity scope was granted.
 #[derive(Deserialize)]
 struct TokenResponse {
     access_token: String,
@@ -356,7 +539,7 @@ fn default_expiry() -> u64 {
     3600
 }
 
-/// The error shape Google returns with a 4xx.
+/// The error shape both return with a 4xx.
 #[derive(Deserialize)]
 struct TokenError {
     error: String,
@@ -364,23 +547,25 @@ struct TokenError {
     error_description: Option<String>,
 }
 
-async fn exchange(client: &ClientCredentials, extra: &[(&str, &str)]) -> Result<Grant> {
-    let mut fields = vec![
-        ("client_id", client.client_id.as_str()),
-        ("client_secret", client.client_secret.as_str()),
-    ];
-    fields.extend_from_slice(extra);
+async fn exchange(
+    issuer: Issuer,
+    client: &ClientCredentials,
+    extra: &[(&str, &str)],
+) -> Result<Grant> {
+    let (host, path) = issuer.token_endpoint();
+    let fields = token_fields(issuer, client, extra);
 
-    let response = http::post_form(TOKEN_HOST, TOKEN_PATH, &fields)
+    let name = issuer.name();
+    let response = http::post_form(host, path, &fields)
         .await
-        .context("talking to Google's token endpoint")?;
+        .with_context(|| format!("talking to {name}'s token endpoint"))?;
 
     if !response.is_success() {
-        bail!("{}", describe_failure(response.status, &response.body));
+        bail!("{}", describe_failure(issuer, response.status, &response.body));
     }
 
     let token: TokenResponse = serde_json::from_str(&response.body)
-        .context("Google's token response was not the JSON we expected")?;
+        .with_context(|| format!("{name}'s token response was not the JSON we expected"))?;
 
     Ok(Grant {
         refresh_token: token.refresh_token.unwrap_or_default(),
@@ -392,48 +577,89 @@ async fn exchange(client: &ClientCredentials, extra: &[(&str, &str)]) -> Result<
     })
 }
 
+fn token_fields<'a>(
+    issuer: Issuer,
+    client: &'a ClientCredentials,
+    extra: &[(&'a str, &'a str)],
+) -> Vec<(&'a str, &'a str)> {
+    let mut fields = vec![("client_id", client.client_id.as_str())];
+    match issuer {
+        Issuer::Google => fields.push(("client_secret", client.client_secret.as_str())),
+        // A desktop client that sends a secret, even a blank one, is refused.
+        Issuer::Microsoft => fields.push(("scope", issuer.scope())),
+    }
+    fields.extend_from_slice(extra);
+    fields
+}
+
 /// Turns a token-endpoint refusal into a sentence worth showing.
 ///
-/// `invalid_grant` on its own is the single least helpful string Google
+/// `invalid_grant` on its own is the single least helpful string an issuer
 /// returns, and it is also the most common — it is what a revoked or expired
 /// refresh token looks like.
-fn describe_failure(status: u16, body: &str) -> String {
+fn describe_failure(issuer: Issuer, status: u16, body: &str) -> String {
     let Ok(error) = serde_json::from_str::<TokenError>(body) else {
-        return format!("Google returned HTTP {status}: {}", body.trim());
+        return format!("{} returned HTTP {status}: {}", issuer.name(), body.trim());
     };
 
-    let hint = match error.error.as_str() {
-        "invalid_grant" => Some("sign in again — the saved authorization has expired or been revoked"),
-        "invalid_client" => Some("check the client ID and secret against the Google Cloud console"),
-        "unauthorized_client" | "access_denied" => {
+    let description = error.error_description.as_deref().map(without_trace);
+    let hint = match (issuer, error.error.as_str()) {
+        (_, "invalid_grant") => {
+            Some("sign in again — the saved authorization has expired or been revoked")
+        }
+        (Issuer::Google, "invalid_client") => {
+            Some("check the client ID and secret against the Google Cloud console")
+        }
+        (Issuer::Google, "unauthorized_client" | "access_denied") => {
             Some("the OAuth client may still be in testing, with this address not added as a test user")
         }
+        // What an app registered as a website answers a desktop one.
+        (Issuer::Microsoft, "invalid_client") => Some(
+            "in the app's registration, add http://localhost under Mobile and desktop \
+             applications and allow public client flows",
+        ),
+        (Issuer::Microsoft, "unauthorized_client") => Some(
+            "check the application ID, and that the app's registration accepts this kind of \
+             account",
+        ),
         _ => None,
     };
 
-    match (error.error_description, hint) {
+    match (description, hint) {
         (Some(description), Some(hint)) => format!("{description} ({hint})"),
-        (Some(description), None) => description,
+        (Some(description), None) => description.to_string(),
         (None, Some(hint)) => format!("{}: {hint}", error.error),
         (None, None) => error.error,
     }
 }
 
+/// Microsoft's explanation without the identifiers it ends in, which are for
+/// its support staff.
+fn without_trace(description: &str) -> &str {
+    let end = description.find("Trace ID:").unwrap_or(description.len());
+    description[..end].trim()
+}
+
 /// Pulls the address out of an id token without verifying its signature.
 ///
 /// Safe here, and only here: the token arrived over a verified TLS connection
-/// directly from Google in response to our own request, so there is no third
-/// party who could have substituted it. It is used to label an account, never
-/// to decide access.
+/// directly from the issuer in response to our own request, so there is no
+/// third party who could have substituted it. It is used to label an account,
+/// never to decide access.
+///
+/// Microsoft leaves `email` out for many work accounts. The name they sign in
+/// with is then the address, unless it has no `@` in it.
 fn email_from_id_token(id_token: &str) -> Option<String> {
     #[derive(Deserialize)]
     struct Claims {
         email: Option<String>,
+        preferred_username: Option<String>,
     }
 
     let payload = id_token.split('.').nth(1)?;
     let json = base64_decode(payload)?;
-    serde_json::from_slice::<Claims>(&json).ok()?.email
+    let claims = serde_json::from_slice::<Claims>(&json).ok()?;
+    claims.email.or(claims.preferred_username).filter(|address| address.contains('@'))
 }
 
 /// Waits for the browser to come back with a code. `provider` names who the
@@ -467,7 +693,10 @@ pub(crate) async fn wait_for_redirect(
             let outcome = if let Some(error) = find("error") {
                 Err(match error.as_str() {
                     "access_denied" => anyhow!("sign-in was declined in the browser"),
-                    other => anyhow!("{provider} refused the sign-in: {other}"),
+                    other => match find("error_description") {
+                        Some(why) => anyhow!("{provider} refused the sign-in: {}", without_trace(&why)),
+                        None => anyhow!("{provider} refused the sign-in: {other}"),
+                    },
                 })
             } else if let Some(code) = find("code") {
                 // The state check is what stops another page on this machine
@@ -562,7 +791,7 @@ mod tests {
         // The gmail.readonly / gmail.modify scopes authenticate against the
         // REST API but are rejected by imap.gmail.com, with an error that
         // does not say so.
-        assert!(SCOPE.contains("https://mail.google.com/"));
+        assert!(Issuer::Google.scope().contains("https://mail.google.com/"));
     }
 
     #[test]
@@ -611,10 +840,10 @@ mod tests {
 
     #[test]
     fn a_refusal_is_explained_rather_than_echoed() {
-        let message = describe_failure(400, r#"{"error":"invalid_grant"}"#);
+        let message = describe_failure(Issuer::Google, 400, r#"{"error":"invalid_grant"}"#);
         assert!(message.contains("sign in again"), "{message}");
 
-        let message = describe_failure(
+        let message = describe_failure(Issuer::Google, 
             401,
             r#"{"error":"invalid_client","error_description":"The OAuth client was not found."}"#,
         );
@@ -622,7 +851,7 @@ mod tests {
         assert!(message.contains("Google Cloud console"), "{message}");
 
         // Anything unparseable still surfaces the server's own words.
-        let message = describe_failure(502, "<html>bad gateway</html>");
+        let message = describe_failure(Issuer::Google, 502, "<html>bad gateway</html>");
         assert!(message.contains("502"), "{message}");
         assert!(message.contains("bad gateway"), "{message}");
     }
@@ -633,7 +862,7 @@ mod tests {
         // *web* client instead of a desktop one — fails at the consent screen
         // with an error that does not say which of them is wrong. Cheaper to
         // notice here.
-        let Ok(client) = ClientCredentials::bundled() else {
+        let Ok(client) = ClientCredentials::bundled(Issuer::Google) else {
             return; // No client compiled in; that case is covered below.
         };
 
@@ -651,13 +880,13 @@ mod tests {
     fn a_build_with_no_client_says_where_to_put_one() {
         // Only meaningful when nothing is configured — which is the state of
         // a fresh checkout, and the state this message is written for.
-        if ClientCredentials::bundled().is_ok() {
+        if ClientCredentials::bundled(Issuer::Google).is_ok() {
             return;
         }
-        let error = ClientCredentials::bundled().unwrap_err().to_string();
+        let error = ClientCredentials::bundled(Issuer::Google).unwrap_err().to_string();
         assert!(error.contains("oauth.rs"), "{error}");
         assert!(error.contains("PEAKMAIL_GOOGLE_CLIENT_ID"), "{error}");
-        assert!(!ClientCredentials::is_available());
+        assert!(!ClientCredentials::is_available(Issuer::Google));
     }
 
     #[test]
@@ -705,14 +934,14 @@ mod tests {
         let account = format!("peakmail-oauth-test-{}@example.invalid", std::process::id());
         let client = ClientCredentials::own("1234-abc.apps.googleusercontent.com", "s").unwrap();
 
-        assert_eq!(ClientCredentials::stored(&account).unwrap(), None, "starts on the built-in");
+        assert_eq!(ClientCredentials::stored(Issuer::Google, &account).unwrap(), None, "starts on the built-in");
 
-        ClientCredentials::remember(&account, Some(&client)).unwrap();
-        assert_eq!(ClientCredentials::stored(&account).unwrap(), Some(client));
+        ClientCredentials::remember(Issuer::Google, &account, Some(&client)).unwrap();
+        assert_eq!(ClientCredentials::stored(Issuer::Google, &account).unwrap(), Some(client));
 
         // Signing in again with the built-in client takes it away.
-        ClientCredentials::remember(&account, None).unwrap();
-        assert_eq!(ClientCredentials::stored(&account).unwrap(), None);
+        ClientCredentials::remember(Issuer::Google, &account, None).unwrap();
+        assert_eq!(ClientCredentials::stored(Issuer::Google, &account).unwrap(), None);
     }
 
     #[test]
@@ -721,11 +950,111 @@ mod tests {
         let client = ClientCredentials { client_id: "  ".into(), client_secret: "s".into() };
         // Matched rather than unwrapped: `Grant` deliberately has no `Debug`,
         // so that a refresh token cannot reach a log line by accident.
-        let Err(error) = smol::block_on(authorize(&client, None, |_| opened = true)) else {
+        let Err(error) = smol::block_on(authorize(Issuer::Google, &client, None, |_| opened = true)) else {
             panic!("a blank client ID must not produce a grant");
         };
 
         assert!(error.to_string().contains("client ID"), "{error}");
         assert!(!opened, "no browser should open when the request cannot succeed");
+    }
+
+    #[test]
+    fn microsofts_scopes_reach_imap_and_smtp_and_last() {
+        let scopes: Vec<&str> = Issuer::Microsoft.scope().split(' ').collect();
+        assert!(scopes.contains(&"https://outlook.office.com/IMAP.AccessAsUser.All"), "{scopes:?}");
+        assert!(scopes.contains(&"https://outlook.office.com/SMTP.Send"), "{scopes:?}");
+        assert!(scopes.contains(&"offline_access"), "no refresh token without it: {scopes:?}");
+        // The string is written over several lines; a stray space would be an
+        // empty scope.
+        assert!(scopes.iter().all(|scope| !scope.is_empty()), "{scopes:?}");
+    }
+
+    #[test]
+    fn microsoft_is_never_sent_a_client_secret() {
+        let client = ClientCredentials { client_id: "id".into(), client_secret: "s".into() };
+        let has_secret = |issuer| {
+            token_fields(issuer, &client, &[]).iter().any(|(name, _)| *name == "client_secret")
+        };
+        assert!(has_secret(Issuer::Google));
+        assert!(!has_secret(Issuer::Microsoft), "a public client that sends one is refused");
+    }
+
+    #[test]
+    fn microsofts_redirect_is_the_name_whose_port_it_ignores() {
+        assert_eq!(Issuer::Microsoft.redirect_uri(50123), "http://localhost:50123");
+    }
+
+    #[test]
+    fn a_work_accounts_address_comes_from_its_sign_in_name() {
+        let token = |claims: &str| format!("a.{}.c", base64_url(claims.as_bytes()));
+
+        let work = token(r#"{"preferred_username":"me@contoso.com"}"#);
+        assert_eq!(email_from_id_token(&work).as_deref(), Some("me@contoso.com"));
+
+        let both = token(r#"{"email":"me@outlook.com","preferred_username":"other@x.com"}"#);
+        assert_eq!(email_from_id_token(&both).as_deref(), Some("me@outlook.com"));
+
+        // It can be a phone number, which is no address.
+        assert_eq!(email_from_id_token(&token(r#"{"preferred_username":"+84900"}"#)), None);
+    }
+
+    #[test]
+    fn an_application_id_is_checked_before_it_reaches_microsoft() {
+        let id = "1b730954-1685-4b74-9bfd-dac224a7b894";
+        let client = ClientCredentials::own_microsoft(&format!(" {id}\n")).unwrap();
+        assert_eq!(client.client_id, id);
+        assert!(client.client_secret.is_empty());
+
+        assert!(ClientCredentials::own_microsoft("").is_err());
+        assert!(ClientCredentials::own_microsoft("PeakMail").is_err());
+        // A secret's value, pasted in place of the ID.
+        assert!(ClientCredentials::own_microsoft("abc8Q~x-1-2-3-zzzzzzzzzzzz").is_err());
+    }
+
+    #[test]
+    fn microsofts_refusal_loses_the_support_identifiers() {
+        let body = r#"{"error":"invalid_grant","error_description":"AADSTS70000: The grant is expired. Trace ID: abc Correlation ID: def Timestamp: 2026"}"#;
+        let message = describe_failure(Issuer::Microsoft, 400, body);
+        assert!(message.contains("The grant is expired."), "{message}");
+        assert!(message.contains("sign in again"), "{message}");
+        assert!(!message.contains("Trace ID"), "{message}");
+    }
+
+    #[test]
+    fn a_browser_round_trip_with_microsoft_carries_what_it_needs() {
+        // Stops at the consent page: the callback answers with a refusal, the
+        // way the browser does when somebody presses Cancel.
+        let client = ClientCredentials { client_id: "id".into(), client_secret: String::new() };
+        let mut opened = String::new();
+        let result = smol::block_on(authorize(
+            Issuer::Microsoft,
+            &client,
+            Some("me@outlook.com"),
+            |url| {
+                opened = url.to_string();
+                let (_, query) = url.split_once('?').unwrap();
+                let redirect = http::parse_query(query)
+                    .into_iter()
+                    .find(|(name, _)| name == "redirect_uri")
+                    .unwrap()
+                    .1;
+                let port: u16 = redirect.rsplit(':').next().unwrap().parse().unwrap();
+                std::thread::spawn(move || {
+                    use std::io::{Read as _, Write as _};
+                    let mut browser = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                    browser
+                        .write_all(b"GET /?error=access_denied HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                        .unwrap();
+                    browser.read_to_end(&mut Vec::new()).ok();
+                });
+            },
+        ));
+
+        let Err(error) = result else { panic!("a refusal must not produce a grant") };
+        assert!(error.to_string().contains("declined"), "{error}");
+        assert!(opened.starts_with("https://login.microsoftonline.com/common/"), "{opened}");
+        assert!(opened.contains("code_challenge_method=S256"), "{opened}");
+        assert!(opened.contains("prompt=select_account"), "{opened}");
+        assert!(!opened.contains("access_type"), "that one is Google's: {opened}");
     }
 }

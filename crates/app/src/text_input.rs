@@ -109,15 +109,9 @@ impl TextInput {
     }
 
     pub fn select_all_text(&mut self, _cx: &mut Context<Self>) {
-        let element = self.focus_handle.element();
         let (start, end) = utf16_range(&self.content, 0..self.content.len());
         self.selection = (start, end);
-        crate::ui::spawn_local(async move {
-            if element.node().is_some() {
-                element.set_selection(start, end);
-            }
-        })
-        .detach();
+        crate::ui::select_in(&self.focus_handle, start, end);
     }
 
     /// The native field, wired back to this state.

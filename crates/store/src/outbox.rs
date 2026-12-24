@@ -66,7 +66,14 @@ pub struct PendingOp {
     pub account_id: AccountId,
     /// The folder the UID lives in, as the server spells it.
     pub folder: String,
+    /// Zero when it was not known, which is the case for a message that had been
+    /// moved and not yet heard its new UID. Undoing an archive is the everyday
+    /// one: the message is in the archive on the server by the time this runs,
+    /// under a number nobody here has been told.
     pub uid: u32,
+    /// The message's `Message-ID`, which finds it when the UID cannot, and
+    /// says which operations are about the same message.
+    pub rfc_message_id: String,
     pub kind: OpKind,
     /// How many times this has been handed out, including now.
     pub attempts: u32,
@@ -88,12 +95,12 @@ impl Store {
     /// UID is read off the row being changed, and after `move_message` or
     /// `delete_message` there is no row left to read it from.
     pub(crate) fn queue_flags(tx: &Transaction<'_>, id: MessageId, flags: Flags) -> Result<()> {
-        let Some((account_id, folder, uid)) = coordinates(tx, id)? else { return Ok(()) };
-        queue(tx, account_id, &folder, uid, OpKind::Flags(flags))
+        let Some(at) = coordinates(tx, id)?.filter(|at| at.uid > 0) else { return Ok(()) };
+        queue(tx, &at, OpKind::Flags(flags))
     }
 
     pub(crate) fn queue_move(tx: &Transaction<'_>, id: MessageId, to: MailboxId) -> Result<()> {
-        let Some((account_id, folder, uid)) = coordinates(tx, id)? else { return Ok(()) };
+        let Some(at) = coordinates(tx, id)? else { return Ok(()) };
         let target: Option<String> = tx
             .query_row("SELECT path FROM mailboxes WHERE id = ?1", [to.0], |r| r.get(0))
             .optional()?;
@@ -101,15 +108,15 @@ impl Store {
         // into; the local move still stands, and the next sync will correct
         // it.
         let Some(target) = target else { return Ok(()) };
-        if target == folder {
+        if target == at.folder {
             return Ok(());
         }
-        queue(tx, account_id, &folder, uid, OpKind::Move { to: target })
+        queue(tx, &at, OpKind::Move { to: target })
     }
 
     pub(crate) fn queue_delete(tx: &Transaction<'_>, id: MessageId) -> Result<()> {
-        let Some((account_id, folder, uid)) = coordinates(tx, id)? else { return Ok(()) };
-        queue(tx, account_id, &folder, uid, OpKind::Delete)
+        let Some(at) = coordinates(tx, id)? else { return Ok(()) };
+        queue(tx, &at, OpKind::Delete)
     }
 
     /// Hands out the work owed for one account, oldest first, and counts each
@@ -124,7 +131,7 @@ impl Store {
 
         let ops = {
             let mut stmt = tx.prepare(
-                "SELECT id, account_id, folder, uid, kind, flags, target, attempts
+                "SELECT id, account_id, folder, uid, kind, flags, target, attempts, rfc_message_id
                  FROM outbox
                  WHERE account_id = ?1 AND attempts < ?2
                  ORDER BY id
@@ -187,7 +194,7 @@ impl Store {
     pub fn failed_ops(&self) -> Result<Vec<FailedOp>> {
         let this = self.lock();
         let mut stmt = this.conn.prepare(
-            "SELECT id, account_id, folder, uid, kind, flags, target, attempts, last_error
+            "SELECT id, account_id, folder, uid, kind, flags, target, attempts, rfc_message_id, last_error
              FROM outbox
              WHERE attempts >= ?1
              ORDER BY id",
@@ -198,7 +205,7 @@ impl Store {
                 account_id: op.account_id,
                 folder: op.folder,
                 kind: op.kind,
-                last_error: row.get(8)?,
+                last_error: row.get(9)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -215,29 +222,42 @@ impl Store {
     }
 }
 
-/// Where a message lives on the server, or `None` if it does not live there.
+/// Where a message lives on the server.
+struct Coordinates {
+    account_id: AccountId,
+    folder: String,
+    /// Zero when only the `Message-ID` is known.
+    uid: u32,
+    rfc_message_id: String,
+}
+
+/// Where a message lives on the server, or `None` if nothing can say.
 ///
-/// A row with no UID is one that has never been to the server or has already
-/// been moved locally and not yet re-synced. There is nothing to address it
-/// with, so nothing is queued — the local change stands, and the next sync is
-/// what makes it agree.
-fn coordinates(tx: &Transaction<'_>, id: MessageId) -> Result<Option<(AccountId, String, u32)>> {
-    let row: Option<(i64, String, Option<i64>)> = tx
+/// A row with no UID has been moved here and its new folder not synced since,
+/// or was sent a moment ago. Its folder is still right by the time an
+/// operation queued now runs, because the move that put it there is ahead in
+/// the queue; within the folder its `Message-ID` finds it.
+fn coordinates(tx: &Transaction<'_>, id: MessageId) -> Result<Option<Coordinates>> {
+    let row: Option<(i64, String, Option<i64>, String)> = tx
         .query_row(
-            "SELECT m.account_id, b.path, m.uid
+            "SELECT m.account_id, b.path, m.uid, m.rfc_message_id
              FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id
              WHERE m.id = ?1",
             [id.0],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
 
-    Ok(match row {
-        Some((account_id, folder, Some(uid))) if uid > 0 => {
-            Some((AccountId(account_id), folder, uid as u32))
+    Ok(row.and_then(|(account_id, folder, uid, rfc_message_id)| {
+        let account_id = AccountId(account_id);
+        match uid {
+            Some(uid) if uid > 0 => {
+                Some(Coordinates { account_id, folder, uid: uid as u32, rfc_message_id })
+            }
+            _ if !rfc_message_id.is_empty() => Some(Coordinates { account_id, folder, uid: 0, rfc_message_id }),
+            _ => None,
         }
-        _ => None,
-    })
+    }))
 }
 
 /// Appends an operation, or folds it into the one already at the end.
@@ -246,13 +266,8 @@ fn coordinates(tx: &Transaction<'_>, id: MessageId) -> Result<Option<(AccountId,
 /// queued for that message is also a flag change: pressing `u` five times owes
 /// the server one `STORE`, but a flag change queued *after* a move belongs in
 /// the destination folder and must not be folded back into the source.
-fn queue(
-    tx: &Transaction<'_>,
-    account_id: AccountId,
-    folder: &str,
-    uid: u32,
-    kind: OpKind,
-) -> Result<()> {
+fn queue(tx: &Transaction<'_>, at: &Coordinates, kind: OpKind) -> Result<()> {
+    let Coordinates { account_id, folder, uid, rfc_message_id } = at;
     if let OpKind::Flags(flags) = &kind {
         let folded = tx.execute(
             "UPDATE outbox SET flags = ?3, queued_at = ?4
@@ -276,9 +291,9 @@ fn queue(
     };
 
     tx.execute(
-        "INSERT INTO outbox (account_id, folder, uid, kind, flags, target, queued_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![account_id.0, folder, uid, kind.tag(), flags, target, now()],
+        "INSERT INTO outbox (account_id, folder, uid, kind, flags, target, queued_at, rfc_message_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![account_id.0, folder, uid, kind.tag(), flags, target, now(), rfc_message_id],
     )?;
     Ok(())
 }
@@ -301,6 +316,7 @@ fn read_op(row: &Row<'_>) -> rusqlite::Result<PendingOp> {
         uid: row.get::<_, i64>(3)? as u32,
         kind,
         attempts: row.get::<_, i64>(7)? as u32,
+        rfc_message_id: row.get(8)?,
     })
 }
 
@@ -457,6 +473,22 @@ mod tests {
         assert_eq!(ops.len(), 1);
         assert_eq!((ops[0].folder.as_str(), ops[0].uid), ("INBOX", 42));
         assert_eq!(ops[0].kind, OpKind::Move { to: "Archive".into() });
+    }
+
+    #[test]
+    fn undoing_a_move_is_owed_to_the_server_too() {
+        // The archive may have reached the server already. Putting the message
+        // back only here would leave it archived everywhere else, and here as
+        // well once the folders are next compared.
+        let (store, account, inbox, archive, id) = store();
+        store.move_message(id, archive).unwrap();
+        store.move_message(id, inbox).unwrap();
+
+        let ops = claim(&store, account);
+        assert_eq!(ops.len(), 2);
+        assert_eq!((ops[1].folder.as_str(), ops[1].uid), ("Archive", 0));
+        assert!(!ops[1].rfc_message_id.is_empty(), "the only name it has there");
+        assert_eq!(ops[1].kind, OpKind::Move { to: "INBOX".into() });
     }
 
     #[test]

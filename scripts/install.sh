@@ -68,6 +68,10 @@ if [ -z "$PEAKMAIL_GOOGLE_CLIENT_ID" ] || [ -z "$PEAKMAIL_GOOGLE_CLIENT_SECRET" 
 	echo "  See \"The Google OAuth client\" in README.md."
 fi
 export PEAKMAIL_GOOGLE_CLIENT_ID PEAKMAIL_GOOGLE_CLIENT_SECRET
+# Microsoft's, which has no secret. Optional: without it an Outlook account needs
+# an application ID of the user's own.
+PEAKMAIL_MICROSOFT_CLIENT_ID=${PEAKMAIL_MICROSOFT_CLIENT_ID:-$(keychain_value microsoft-client-id)}
+export PEAKMAIL_MICROSOFT_CLIENT_ID
 
 if [ "$build" = "1" ]; then
 	PEAKMAIL_IDENTITY="$identity" sh "$root/scripts/bundle.sh"

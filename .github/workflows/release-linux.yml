@@ -54,6 +54,7 @@ jobs:
           PEAKMAIL_LINUX_TAG: ${{ github.ref_name }}
           PEAKMAIL_GOOGLE_CLIENT_ID: ${{ secrets.PEAKMAIL_GOOGLE_CLIENT_ID }}
           PEAKMAIL_GOOGLE_CLIENT_SECRET: ${{ secrets.PEAKMAIL_GOOGLE_CLIENT_SECRET }}
+          PEAKMAIL_MICROSOFT_CLIENT_ID: ${{ secrets.PEAKMAIL_MICROSOFT_CLIENT_ID }}
         run: scripts/package-linux.sh
       - uses: actions/upload-artifact@v4
         with:

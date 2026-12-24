@@ -6,6 +6,7 @@ use std::ops::Range;
 use nsh_core::color::Hsla;
 
 use super::window::{self, WindowId};
+use super::app::{BackgroundExecutor, spawn_local};
 use super::{App, FocusHandle, app};
 
 /// The colours a native field draws with, taken from the theme.
@@ -66,6 +67,24 @@ pub fn replace_text(focus: &FocusHandle, text: &str) {
         element.set_selection(0, i32::MAX as u32);
         element.insert_text(text);
     }
+}
+
+/// Selects a range of a field, in UTF-16 units, once the field is there.
+///
+/// In a window still opening it is not, for a few frames: a reply's caret,
+/// put above the quote before the composer was drawn, used to end up below it.
+pub fn select_in(focus: &FocusHandle, start: u32, end: u32) {
+    let element = focus.element();
+    spawn_local(async move {
+        for _ in 0..60 {
+            if element.node().is_some() {
+                element.set_selection(start, end);
+                return;
+            }
+            BackgroundExecutor.timer(std::time::Duration::from_millis(16)).await;
+        }
+    })
+    .detach();
 }
 
 /// Lends the app to `f`, now or on the next turn.

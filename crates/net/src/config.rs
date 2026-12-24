@@ -8,15 +8,15 @@
 //!
 //! Two ways in are supported. A **password** account is the standard
 //! IMAP/SMTP arrangement, where the secret is a password or an app-specific
-//! password. A **Google OAuth** account holds a refresh token instead, because
-//! Gmail stopped accepting passwords for most accounts; the token is traded
-//! for a short-lived bearer token at sync time.
+//! password. An **OAuth** account, Google's or Microsoft's, holds a refresh
+//! token instead, because neither accepts passwords for most accounts any
+//! more; the token is traded for a short-lived bearer token at sync time.
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-use crate::oauth::{self, ClientCredentials};
+use crate::oauth::{self, ClientCredentials, Issuer};
 use crate::secrets::{self, Slot};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -65,15 +65,27 @@ pub enum Auth {
     Password,
     /// `XOAUTH2` with a bearer token from Google.
     GoogleOauth,
+    /// `XOAUTH2` with a bearer token from Microsoft.
+    MicrosoftOauth,
 }
 
 impl Auth {
-    pub const ALL: [Auth; 2] = [Auth::Password, Auth::GoogleOauth];
+    pub const ALL: [Auth; 3] = [Auth::Password, Auth::GoogleOauth, Auth::MicrosoftOauth];
+
+    /// Who the sign-in is made with, when it is not a password.
+    pub fn issuer(self) -> Option<Issuer> {
+        match self {
+            Auth::Password => None,
+            Auth::GoogleOauth => Some(Issuer::Google),
+            Auth::MicrosoftOauth => Some(Issuer::Microsoft),
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
             Auth::Password => "Password",
             Auth::GoogleOauth => "Sign in with Google",
+            Auth::MicrosoftOauth => "Sign in with Microsoft",
         }
     }
 }
@@ -309,9 +321,9 @@ impl Config {
 #   security add-generic-password -s peakmail -a me@example.com -w
 #
 # Most providers reject your normal login password over IMAP and want an
-# app-specific password instead. Gmail is the exception worth knowing: set
-# auth = "google-oauth" and sign in from the settings pane, and there is no
-# password to manage at all.
+# app-specific password instead. Gmail and Outlook are the exceptions worth
+# knowing: set auth = "google-oauth" or "microsoft-oauth" and sign in from the
+# settings pane, and there is no password to manage at all.
 
 [[accounts]]
 name = "Work"
@@ -355,6 +367,18 @@ color = 0
 # auth = "google-oauth"
 # imap_host = "imap.gmail.com"
 # smtp_host = "smtp.gmail.com"
+
+# Outlook.com works the same way, with "Sign in with Microsoft". A work or
+# school account on Microsoft 365 sends through smtp.office365.com instead.
+#
+# [[accounts]]
+# name = "Outlook"
+# email = "me@outlook.com"
+# auth = "microsoft-oauth"
+# imap_host = "outlook.office365.com"
+# smtp_host = "smtp-mail.outlook.com"
+# smtp_port = 587
+# smtp_security = "starttls"
 "#
     }
 }
@@ -417,9 +441,18 @@ impl AccountConfig {
     /// a copy as well produces two. Keyed on the submission host rather than
     /// on the provider, because a Gmail address relaying through somebody
     /// else's SMTP gets no such favour and does need the copy.
+    ///
+    /// Microsoft's servers do the same, unless an administrator has turned it
+    /// off for the mailbox.
     pub fn files_sent_mail_itself(&self) -> bool {
         let host = self.smtp_host.as_deref().unwrap_or_default().trim().to_ascii_lowercase();
-        host == "smtp.gmail.com" || host == "smtp.googlemail.com"
+        matches!(
+            host.as_str(),
+            "smtp.gmail.com"
+                | "smtp.googlemail.com"
+                | "smtp-mail.outlook.com"
+                | "smtp.office365.com"
+        )
     }
 
     /// The OAuth client this account's refresh token belongs to.
@@ -428,10 +461,10 @@ impl AccountConfig {
     /// instead of a trip to a cloud console. An account signed in with a
     /// client of the user's own has it stored beside its token, and that one
     /// wins — the token is useless with any other.
-    pub fn oauth_client(&self) -> Result<ClientCredentials> {
-        match ClientCredentials::stored(&self.email)? {
+    pub fn oauth_client(&self, issuer: Issuer) -> Result<ClientCredentials> {
+        match ClientCredentials::stored(issuer, &self.email)? {
             Some(own) => Ok(own),
-            None => ClientCredentials::bundled(),
+            None => ClientCredentials::bundled(issuer),
         }
     }
 
@@ -440,39 +473,41 @@ impl AccountConfig {
     /// Used to mark an account as needing attention in the list, so a revoked
     /// sign-in is visible before the next sync fails.
     pub fn has_stored_credential(&self) -> bool {
-        match self.auth {
-            Auth::Password => {
+        match self.auth.issuer() {
+            None => {
                 self.password_command.is_some()
                     || self.password_env.is_some()
                     || self.password.is_some()
                     || matches!(secrets::load(Slot::Password, &self.email), Ok(Some(_)))
             }
-            Auth::GoogleOauth => {
-                matches!(secrets::load(Slot::RefreshToken, &self.email), Ok(Some(_)))
+            Some(issuer) => {
+                matches!(secrets::load(issuer.token_slot(), &self.email), Ok(Some(_)))
             }
         }
     }
 
     /// Resolves whatever this account authenticates with.
     ///
-    /// Async because the OAuth path may have to go to Google for a fresh
+    /// Async because the OAuth path may have to go to the issuer for a fresh
     /// bearer token. The password path shells out and blocks, so both must run
     /// off the UI thread regardless.
     pub async fn credentials(&self) -> Result<Credentials> {
-        match self.auth {
-            Auth::Password => Ok(Credentials::Password(self.resolve_password()?)),
-            Auth::GoogleOauth => {
-                let client = self.oauth_client()?;
-                let refresh_token = secrets::load(Slot::RefreshToken, &self.email)?
+        match self.auth.issuer() {
+            None => Ok(Credentials::Password(self.resolve_password()?)),
+            Some(issuer) => {
+                let client = self.oauth_client(issuer)?;
+                let refresh_token = secrets::load(issuer.token_slot(), &self.email)?
                     .with_context(|| {
                         format!(
                             "{} is not signed in — open Settings \u{203a} Accounts and \
-                             sign in with Google",
-                            self.email
+                             sign in with {}",
+                            self.email,
+                            issuer.name()
                         )
                     })?;
 
-                let token = oauth::access_token(&self.email, &client, &refresh_token).await?;
+                let token = oauth::access_token(issuer, &self.email, &client, &refresh_token)
+                    .await?;
                 Ok(Credentials::Bearer(token))
             }
         }
@@ -573,6 +608,10 @@ pub struct Provider {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProviderId {
     Google,
+    /// Microsoft's personal accounts.
+    Outlook,
+    /// Work and school accounts, which are on any domain at all.
+    Microsoft365,
     /// Anything else: a standard IMAP/SMTP server, entered by hand.
     Other,
 }
@@ -594,6 +633,42 @@ pub const PROVIDERS: &[Provider] = &[
         password_note: "Gmail rejects your Google password. Turn on 2-Step Verification, then \
                         generate an app password at myaccount.google.com/apppasswords \u{2014} \
                         or sign in with Google instead, which is easier.",
+    },
+    Provider {
+        id: ProviderId::Outlook,
+        label: "Outlook.com",
+        // Microsoft also has one per country, outlook.com.vn and hotmail.fr
+        // among them. An address on one of those picks this by hand.
+        domains: &["outlook.com", "hotmail.com", "live.com", "msn.com"],
+        imap_host: "outlook.office365.com",
+        imap_port: 993,
+        imap_security: Security::Tls,
+        smtp_host: "smtp-mail.outlook.com",
+        smtp_port: 587,
+        smtp_security: Security::Starttls,
+        auth: Auth::MicrosoftOauth,
+        note: "Signing in opens your browser. PeakMail never sees your Microsoft password. First \
+               turn on IMAP at outlook.com, under Settings \u{203a} Mail \u{203a} Forwarding and \
+               IMAP: Microsoft leaves it off.",
+        password_note: "Outlook.com does not accept passwords from mail apps. Sign in with \
+                        Microsoft instead.",
+    },
+    Provider {
+        id: ProviderId::Microsoft365,
+        label: "Microsoft 365",
+        domains: &[],
+        imap_host: "outlook.office365.com",
+        imap_port: 993,
+        imap_security: Security::Tls,
+        smtp_host: "smtp.office365.com",
+        smtp_port: 587,
+        smtp_security: Security::Starttls,
+        auth: Auth::MicrosoftOauth,
+        note: "For a work or school account. Signing in opens your browser, and PeakMail never \
+               sees your password. Your organization may have to approve PeakMail first, and to \
+               allow IMAP and SMTP for your mailbox.",
+        password_note: "Microsoft 365 does not accept passwords from mail apps. Sign in with \
+                        Microsoft instead.",
     },
     Provider {
         id: ProviderId::Other,
@@ -628,16 +703,6 @@ pub const PROVIDERS: &[Provider] = &[
     //     auth: Auth::Password,
     //     note / password_note: iCloud rejects your Apple ID password; generate
     //     an app-specific password at account.apple.com.
-    // },
-    // Provider {
-    //     id: ProviderId::Outlook,
-    //     label: "Outlook",
-    //     domains: &["outlook.com", "hotmail.com", "live.com", "msn.com"],
-    //     imap_host: "outlook.office365.com",  imap_port: 993, Tls,
-    //     smtp_host: "smtp.office365.com",     smtp_port: 587, Starttls,
-    //     Personal accounts need an app password, and many Microsoft 365
-    //     tenants disable password IMAP entirely — those need OAuth, which
-    //     PeakMail only implements for Google so far.
     // },
     // Provider {
     //     id: ProviderId::Fastmail,
@@ -712,12 +777,18 @@ impl Provider {
 
     /// The preset an existing account is set up as, or `Other` when it
     /// deviates from every one of them.
+    ///
+    /// Microsoft's are told by their servers alone, which say it whatever the
+    /// domain: a work account is on its company's own.
     pub fn for_account(account: &AccountConfig) -> &'static Provider {
         let guess = Provider::for_email(&account.email);
-        match guess.is_preset() && guess.matches(account) {
-            true => guess,
-            false => Provider::get(ProviderId::Other),
+        if guess.is_preset() && guess.matches(account) {
+            return guess;
         }
+        PROVIDERS
+            .iter()
+            .find(|p| p.auth == Auth::MicrosoftOauth && p.matches(account))
+            .unwrap_or_else(|| Provider::get(ProviderId::Other))
     }
 
     /// The servers this preset uses, in one line, for a form that no longer
@@ -738,7 +809,7 @@ impl Provider {
     pub fn note_for(&self, auth: Auth) -> &'static str {
         match auth {
             Auth::Password => self.password_note,
-            Auth::GoogleOauth => self.note,
+            Auth::GoogleOauth | Auth::MicrosoftOauth => self.note,
         }
     }
 
@@ -950,6 +1021,13 @@ mod tests {
             .unwrap()
             .contains("google-oauth")
         );
+        assert!(
+            toml::to_string(&Config {
+                accounts: vec![AccountConfig { auth: Auth::MicrosoftOauth, ..base() }]
+            })
+            .unwrap()
+            .contains("microsoft-oauth")
+        );
     }
 
     #[test]
@@ -1068,6 +1146,7 @@ mod tests {
     fn a_domain_picks_its_provider() {
         assert_eq!(Provider::for_email("me@gmail.com").id, ProviderId::Google);
         assert_eq!(Provider::for_email("me@GoogleMail.COM").id, ProviderId::Google);
+        assert_eq!(Provider::for_email("me@hotmail.com").id, ProviderId::Outlook);
         assert_eq!(Provider::for_email("me@me.com").id, ProviderId::Other);
         assert_eq!(Provider::for_email("me@example.com").id, ProviderId::Other);
         assert_eq!(Provider::for_email("").id, ProviderId::Other);
@@ -1137,6 +1216,28 @@ mod tests {
 
         let none = AccountConfig { smtp_host: None, ..base() };
         assert!(!none.files_sent_mail_itself());
+    }
+
+    #[test]
+    fn microsoft_files_its_own_sent_mail_too() {
+        for id in [ProviderId::Outlook, ProviderId::Microsoft365] {
+            let mut account = base();
+            Provider::get(id).apply_to(&mut account);
+            assert!(account.files_sent_mail_itself(), "{id:?}");
+        }
+    }
+
+    #[test]
+    fn a_microsoft_account_is_recognised_whatever_its_domain() {
+        for id in [ProviderId::Outlook, ProviderId::Microsoft365] {
+            for email in ["me@contoso.com", "me@outlook.com", "me@outlook.com.vn"] {
+                let mut account = AccountConfig { email: email.into(), ..base() };
+                Provider::get(id).apply_to(&mut account);
+                assert_eq!(Provider::for_account(&account).id, id, "{email}");
+                assert_eq!(account.smtp_port, 587);
+                assert_eq!(account.smtp_security, Security::Starttls);
+            }
+        }
     }
 
     #[test]

@@ -357,7 +357,16 @@ pub fn reply(original: Original<'_>, me: &Address, kind: ReplyKind, quoted_body:
     // Replying to your own sent message has nobody left in `to`; the original
     // recipients are the right audience.
     if to.is_empty() {
-        to = std::mem::take(&mut cc);
+        to = match kind {
+            ReplyKind::All => std::mem::take(&mut cc),
+            ReplyKind::Sender => original.to.to_vec(),
+        };
+        dedupe(&mut to, &[]);
+        to.retain(|a| !same_address(a, me));
+    }
+    // A note to oneself has no other audience, and is answered to oneself.
+    if to.is_empty() && same_address(&envelope.from, me) {
+        to.push(me.clone());
     }
 
     // The chain is the original's own references plus the original itself,
@@ -562,8 +571,11 @@ pub fn reply_subject(subject: &str) -> String {
     if trimmed.is_empty() {
         return "Re:".into();
     }
-    if normalize_subject(trimmed) != trimmed.to_lowercase() {
-        // Something was stripped, so a prefix is already present.
+    let lower = trimmed.to_lowercase();
+    let forwarded = lower.starts_with("fwd:") || lower.starts_with("fw:");
+    if normalize_subject(trimmed) != lower && !forwarded {
+        // Something was stripped, so a prefix is already present. Not when it
+        // was `Fwd:`: an answer to a forward is still an answer.
         return trimmed.to_string();
     }
     format!("Re: {trimmed}")
@@ -1082,6 +1094,21 @@ mod tests {
 
         assert_eq!(draft.to, vec![addr("Ana", "ana@example.com")]);
         assert!(draft.cc.is_empty());
+
+        // And the plain reply, which has no copies to fall back on.
+        let draft = reply(original, &me(), ReplyKind::Sender, "");
+        assert_eq!(draft.to, vec![addr("Ana", "ana@example.com")]);
+    }
+
+    #[test]
+    fn a_note_to_myself_is_answered_to_myself() {
+        let envelope = envelope(me(), "Shopping");
+        let to = vec![me()];
+        let original = Original { to: &to, ..from_message(&envelope, "abc@x") };
+
+        for kind in [ReplyKind::Sender, ReplyKind::All] {
+            assert_eq!(reply(original, &me(), kind, "").to, vec![me()]);
+        }
     }
 
     #[test]
@@ -1090,6 +1117,7 @@ mod tests {
         assert_eq!(reply_subject("Re: Launch"), "Re: Launch");
         assert_eq!(reply_subject("RE: Launch"), "RE: Launch");
         assert_eq!(reply_subject("Re: Re: Launch"), "Re: Re: Launch");
+        assert_eq!(reply_subject("Fwd: Launch"), "Re: Fwd: Launch");
         assert_eq!(reply_subject(""), "Re:");
         // "Regarding" is not a prefix.
         assert_eq!(reply_subject("Regarding launch"), "Re: Regarding launch");

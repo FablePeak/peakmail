@@ -10,7 +10,7 @@ use nsh_core::element::{self, Element as _, Interactive as _, IntoElement as _, 
 use crate::ui::{
     AnyElement, App, Context, Embed, EventEmitter, FocusHandle, Focusable, Hsla, Image,
     ImageFormat, Pixels, SharedString, WeakEntity, byte_offset, field_colors, px, set_focused,
-    spawn_local, utf16_range, with_app_soon,
+    utf16_range, with_app_soon,
 };
 
 /// Emitted on every content change, so an owner can react without polling.
@@ -126,13 +126,7 @@ impl TextArea {
         let end = crate::text_input::floor_boundary(&self.content, range.end).max(start);
         self.selected = start..end;
         let (start, end) = utf16_range(&self.content, start..end);
-        let element = self.focus_handle.element();
-        spawn_local(async move {
-            if element.node().is_some() {
-                element.set_selection(start, end);
-            }
-        })
-        .detach();
+        crate::ui::select_in(&self.focus_handle, start, end);
         cx.notify();
     }
 

@@ -52,8 +52,8 @@ view, virtualized message list, full-text search, conversation threading,
 HTML mail, flags/archive/move/delete written back to the server through a queue
 that survives being offline, command palette, light and dark themes,
 IMAP sync against real servers, [composing](#composing) — replies, forwards,
-attachments, signatures and drafts, as text or HTML — Gmail sign-in with
-Google or an app password for any IMAP server, `mailto:` links, optional AI
+attachments, signatures and drafts, as text or HTML — Gmail and Outlook
+sign-in through the browser or an app password for any IMAP server, `mailto:` links, optional AI
 through ChatGPT or Claude (writing tools, a priority sort with quick replies,
 and reminders when nobody replies), [Clients](#clients) — a client book and
 sales board built from your mail — and [extensions](#extensions) — WebAssembly components
@@ -234,8 +234,11 @@ files mail into by role.
 
 ### Search
 
+A search covers every folder but Trash and Junk, whichever one is open; open one
+of those two to search it, or name any folder with `in:`.
 Words match subject, sender and body, quoted and prefix-wildcarded so results
-narrow as you type. Operators narrow further:
+narrow as you type. Accents do not matter: `dang` finds Đặng. The newest 5,000
+messages are shown when more than that match. Operators narrow further:
 
 | | | | |
 |---|---|---|---|
@@ -422,12 +425,23 @@ and click handlers all dispatch the same action. Adding a command to
 
 ## Connecting a real account
 
-Press `ctrl-,` and go to **Accounts**. There are two kinds:
+Press `ctrl-,` and go to **Accounts**. There are three kinds:
 
 **Gmail** is one button. Pick *Gmail*, name the account, press **Sign in with
 Google** — your browser opens, you approve, and that is the setup. PeakMail
 never sees your Google password, and access is revocable from your Google
 account's security settings at any time.
+
+**Outlook** works the same way, with **Sign in with Microsoft**. Pick
+*Outlook.com* for a personal account (outlook.com, hotmail.com, live.com,
+msn.com) or *Microsoft 365* for a work or school one. Two things can be in the
+way, and neither is in PeakMail:
+
+- Outlook.com leaves IMAP off. Turn it on at outlook.com, under **Settings →
+  Mail → Forwarding and IMAP**.
+- An organization can require an administrator to approve an app, and can switch
+  off IMAP or SMTP for its mailboxes. **Test connection** shows which of the two
+  servers refused.
 
 **Everything else** is a standard IMAP/SMTP server: host, port, SSL/TLS or
 STARTTLS, and a password. **Test connection** authenticates against IMAP *and*
@@ -507,6 +521,32 @@ sign-in, so other accounts keep using PeakMail's. A sign-in only works with the
 client that made it, so changing the client, or going back to PeakMail's with
 **Use PeakMail's client instead**, means pressing **Sign in with Google** again.
 
+### The Microsoft client
+
+Microsoft sign-in needs a client too, and a build without one asks for an
+application ID in the pane. Registering an app takes a few minutes in the
+[Microsoft Entra admin center](https://entra.microsoft.com/):
+
+1. Under **App registrations**, press **New registration**. Any name will do.
+2. For supported account types, choose the one with **any organizational
+   directory and personal Microsoft accounts**. A narrower one shuts out the
+   accounts it leaves off.
+3. Under **Authentication**, add the platform **Mobile and desktop
+   applications** with the redirect `http://localhost`, and turn on **Allow
+   public client flows**.
+4. Copy the **Application (client) ID** from the overview page. There is no
+   secret to make: Microsoft refuses one from a desktop app.
+
+Paste the ID in **Settings → Accounts**, or give it to a build in
+`PEAKMAIL_MICROSOFT_CLIENT_ID`, read at run time if set and otherwise baked in at
+compile time. `BUILT_IN_MICROSOFT_CLIENT_ID` in `crates/net/src/oauth.rs` works
+too.
+
+PeakMail asks for `IMAP.AccessAsUser.All` and `SMTP.Send` on
+`outlook.office.com`, the address, and `offline_access`, without which the
+sign-in would last an hour. Microsoft hands out a new refresh token with each
+renewal, and PeakMail keeps the newest.
+
 ### The file
 
 Still editable by hand, and `peakmail --write-config` writes a commented
@@ -517,7 +557,7 @@ example. The pane rewrites it when you change an account, which drops comments
 [[accounts]]
 name = "Work"
 email = "me@example.com"
-auth = "password"                 # or "google-oauth"
+auth = "password"                 # or "google-oauth", "microsoft-oauth"
 imap_host = "imap.example.com"
 imap_port = 993
 imap_security = "tls"             # tls | starttls | plaintext
@@ -534,7 +574,7 @@ initial_limit = 2000
 # password_command = "secret-tool lookup service peakmail account me@example.com"
 ```
 
-Presets for iCloud, Outlook, Fastmail and Yahoo are written but commented out
+Presets for iCloud, Fastmail and Yahoo are written but commented out
 in `crates/net/src/config.rs`; those accounts work today through *Other*, and
 turning a preset back on is uncommenting it.
 

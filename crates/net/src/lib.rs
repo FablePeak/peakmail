@@ -29,7 +29,7 @@ pub use imap::{
     hierarchy_delimiter, is_login_refused, push_account, sync_account,
 };
 pub use idle::{WatchEvent, watch};
-pub use oauth::ClientCredentials;
+pub use oauth::{ClientCredentials, Issuer};
 pub use outbox::PushReport;
 pub use probe::{Outcome, Probe, Step, test_account};
 pub use secrets::Slot;
