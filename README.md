@@ -93,6 +93,14 @@ hundred thousand cost the same per frame. The rule this imposes on
 allocation of the full list, no database access. Everything a row draws is
 already in the `Envelope` struct.
 
+[![Scrolling through a PeakMail inbox with 100,000 demo messages](docs/scroll-100k.webp)](docs/scroll-100k.mp4)
+
+[Watch the 60 fps recording](docs/scroll-100k.mp4) · [Run the scroll test](#stress-testing-the-message-list)
+
+The query worker builds the ID index and selection totals once. Select All
+shares that snapshot, so mail arriving later stays outside the selection.
+The header and footer update separately from the recycled rows.
+
 **2. `render` never touches the database.** Every query runs on a background
 thread and writes its result back into the workspace. A slow query can delay a
 sync; it cannot drop a frame. Each reload carries a generation number, so a
@@ -814,6 +822,52 @@ cargo test --workspace
 The extension tests build real WebAssembly components first, so they take
 longer than the rest. GitHub runs the same tests, and `cargo clippy`, on every
 push to `master` and every pull request.
+
+### Stress testing the message list
+
+The in-memory test checks row identities and selection order through 200,000
+rows. It times index construction, 100 key snapshots, sorting and bulk removal.
+
+```
+cargo test -p peakmail stress_message_rows -- --ignored --nocapture
+```
+
+On Windows with PowerShell 7.4 or later, the following run samples process
+CPU (as a percentage of all logical processors), working set and private
+memory every 200 ms. It writes a CSV, NSH frame statistics and the synthetic
+database to a fresh temporary directory. Short actions can fall between
+samples. Use the app's own timings for those.
+
+```powershell
+cargo build --locked -p peakmail
+./scripts/measure-scroll.ps1 -Messages 100000
+```
+
+To exercise the native window without the sampler, run this in PowerShell.
+Use a fresh directory because `--demo` replaces its database and companion
+address book. Keep the window visible until it closes automatically.
+
+```powershell
+$dir = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid().ToString()))
+$env:PEAKMAIL_STRESS_SCROLL = '1'
+try {
+    cargo run --locked -p peakmail -- --demo 100000 --db (Join-Path $dir.FullName 'demo.db')
+} finally {
+    Remove-Item Env:PEAKMAIL_STRESS_SCROLL
+}
+```
+
+This run places all the messages in one inbox with conversation grouping
+off. The first line reports the actual list length, capped at 200,000. A
+seven-second scroll measures frame cadence. The following phases exercise
+large jumps, header redraws, selection and sorting. The log includes row
+builds, header builds, mean header construction time and intervals between
+NSH frame callbacks. `over25` counts intervals of at least 25 ms. The
+Select All line separates the action time from the next frame callback.
+Frame intervals include scheduling and display pacing.
+They do not measure GPU presentation. Compare runs on the same display and
+build profile. The last check issues two conflicting scrolls in a single turn
+and verifies that the final request wins.
 
 ### macOS and Linux
 

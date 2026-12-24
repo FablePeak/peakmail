@@ -458,7 +458,10 @@ impl Workspace {
                 cx.background_executor().spawn(async move { host.decorate(&messages) }).await;
 
             if changed {
-                this.update(cx, |_, cx| cx.notify()).ok();
+                this.update(cx, |this, cx| {
+                    this.row_revision += 1;
+                    cx.notify();
+                }).ok();
             }
         }));
     }
@@ -611,6 +614,7 @@ impl Workspace {
                 Some(messages) => host.forget_decorations_of(messages),
                 None => host.forget_decorations(),
             }
+            self.row_revision += 1;
         }
         self.decorate_messages(cx);
 
@@ -633,7 +637,7 @@ impl Workspace {
     ) -> Option<String> {
         match effect {
             Effect::SetFlags { message, add, remove } => {
-                let envelope = self.envelopes.iter().find(|e| e.id == message)?;
+                let envelope = self.envelopes.by_id(message)?;
                 // A flag in both is turned off, which is the more conservative
                 // reading and the one the contract promises.
                 let ids = envelope.message_ids();
@@ -886,7 +890,7 @@ impl Workspace {
     /// Per message rather than per window: archiving from the unified view
     /// must not file work mail into a personal folder.
     fn role_mailbox_for(&self, message: MessageId, role: MailboxRole) -> Option<MailboxId> {
-        let envelope = self.envelopes.iter().find(|e| e.id == message)?;
+        let envelope = self.envelopes.by_id(message)?;
         self.mailboxes
             .iter()
             .find(|m| m.account_id == envelope.account_id && m.role == role)

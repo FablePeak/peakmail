@@ -1301,17 +1301,26 @@ impl Store {
     /// one set of flags, and writing the newest one's over the rest would
     /// drop a star from one and claim an answer to another.
     pub fn change_flags(&self, id: MessageId, set: u32, clear: u32) -> Result<()> {
+        self.change_flags_batch(&[id], set, clear)
+    }
+
+    /// Apply a batch atomically, keeping each message's own unrelated bits
+    /// and its IMAP outbox entry in the same transaction.
+    pub fn change_flags_batch(&self, ids: &[MessageId], set: u32, clear: u32) -> Result<()> {
         let mut this = self.lock();
         let tx = this.conn.transaction()?;
-        let Some(flags) = tx
-            .query_row("SELECT flags FROM messages WHERE id = ?1", [id.0], |r| r.get::<_, u32>(0))
-            .optional()?
-        else {
-            return Ok(());
-        };
-        let flags = Flags((flags | set) & !clear);
-        Store::queue_flags(&tx, id, flags)?;
-        tx.execute("UPDATE messages SET flags = ?2 WHERE id = ?1", params![id.0, flags.0])?;
+        {
+            let mut read = tx.prepare_cached("SELECT flags FROM messages WHERE id = ?1")?;
+            let mut write = tx.prepare_cached("UPDATE messages SET flags = ?2 WHERE id = ?1")?;
+            for &id in ids {
+                let Some(flags) = read.query_row([id.0], |r| r.get::<_, u32>(0)).optional()? else {
+                    continue;
+                };
+                let flags = Flags((flags | set) & !clear);
+                Store::queue_flags(&tx, id, flags)?;
+                write.execute(params![id.0, flags.0])?;
+            }
+        }
         tx.commit()?;
         Ok(())
     }

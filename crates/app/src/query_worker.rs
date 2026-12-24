@@ -12,33 +12,23 @@
 //! was. So typing ten characters costs, at worst, whatever query was already
 //! running plus the last one.
 
-use std::sync::{Arc, Condvar, Mutex};
+use smol::channel;
 
 type Job = Box<dyn FnOnce() + Send>;
 
 #[derive(Clone)]
 pub struct QueryWorker {
-    slot: Arc<(Mutex<Option<Job>>, Condvar)>,
+    slot: channel::Sender<Job>,
 }
 
 impl QueryWorker {
     pub fn new() -> Self {
-        let slot: Arc<(Mutex<Option<Job>>, Condvar)> = Arc::new((Mutex::new(None), Condvar::new()));
-        let worker = slot.clone();
+        let (slot, worker) = channel::bounded::<Job>(1);
         std::thread::Builder::new()
             .name("peakmail-list-query".into())
             .spawn(move || {
-                let (lock, ready) = &*worker;
-                loop {
-                    let job = {
-                        let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        loop {
-                            if let Some(job) = pending.take() {
-                                break job;
-                            }
-                            pending = ready.wait(pending).unwrap_or_else(|e| e.into_inner());
-                        }
-                    };
+                // Closing the last workspace handle also retires its thread.
+                while let Ok(job) = worker.recv_blocking() {
                     job();
                 }
             })
@@ -59,11 +49,9 @@ impl QueryWorker {
             // Nobody waiting any more — the request was dropped — is fine.
             let _ = send.try_send(query());
         });
-        let (lock, ready) = &*self.slot;
         // Dropping the job this replaces drops its sender, which is what
         // tells its caller it was superseded.
-        *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(job);
-        ready.notify_one();
+        let _ = self.slot.force_send(job);
         async move { receive.recv().await.ok() }
     }
 }
@@ -72,22 +60,27 @@ impl QueryWorker {
 mod tests {
     use super::*;
     use std::sync::mpsc;
-    use std::time::Duration;
 
     #[test]
     fn a_request_replaced_while_waiting_never_runs() {
         let worker = QueryWorker::new();
         // Hold the worker busy so the next two requests both have to wait.
         let (release, hold) = mpsc::channel::<()>();
-        let busy = worker.run(move || hold.recv().ok());
-        std::thread::sleep(Duration::from_millis(20));
+        let (started, ready) = mpsc::channel();
+        let busy = worker.run(move || {
+            started.send(()).unwrap();
+            hold.recv().ok()
+        });
+        ready.recv().unwrap();
 
-        let replaced = worker.run(|| "replaced");
+        let skipped: Vec<_> = (0..1000).map(|_| worker.run(|| "replaced")).collect();
         let newest = worker.run(|| "newest");
         release.send(()).unwrap();
 
         assert_eq!(smol::block_on(busy), Some(Some(())));
-        assert_eq!(smol::block_on(replaced), None, "superseded before it ran");
+        for replaced in skipped {
+            assert_eq!(smol::block_on(replaced), None, "superseded before it ran");
+        }
         assert_eq!(smol::block_on(newest), Some("newest"));
     }
 

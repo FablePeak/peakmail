@@ -1,0 +1,187 @@
+//! Debug-only, opt-in exercise of the real window and NSH recycling pool.
+//! Run with PEAKMAIL_STRESS_SCROLL=1 and --demo 100000.
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use crate::ui::{self, Entity, ScrollStrategy, panes};
+use crate::workspace::Workspace;
+use nsh_core::element::next_frame;
+
+static FAILED: AtomicBool = AtomicBool::new(false);
+
+pub fn failed() -> bool {
+    FAILED.load(Ordering::Relaxed)
+}
+
+thread_local! {
+    static ROWS: Cell<usize> = const { Cell::new(0) };
+    static PANES: Cell<usize> = const { Cell::new(0) };
+    static PANE_TIME: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+}
+
+pub fn row() {
+    ROWS.set(ROWS.get() + 1);
+}
+
+pub fn pane(elapsed: Duration) {
+    PANES.set(PANES.get() + 1);
+    PANE_TIME.set(PANE_TIME.get() + elapsed);
+}
+
+pub fn run(workspace: Entity<Workspace>) {
+    ui::spawn_local(async move {
+        if let Err(e) = exercise(workspace).await {
+            FAILED.store(true, Ordering::Relaxed);
+            eprintln!("scroll-stress FAILED: {e}");
+        }
+        ui::with_app(|cx| cx.quit());
+    })
+    .detach();
+}
+
+async fn exercise(workspace: Entity<Workspace>) -> anyhow::Result<()> {
+    let start = Instant::now();
+    let (list, count) = loop {
+        next_frame().await;
+        let (list, count) = ui::with_app(|app| {
+            workspace.update(app, |w, _| (w.list_scroll.clone(), w.perf.last_query_rows))
+        })
+        .ok_or_else(|| anyhow::anyhow!("window closed before list loaded"))?;
+        if count > 0 && list.visible_range().is_some() {
+            break (list, count);
+        }
+        anyhow::ensure!(start.elapsed() < Duration::from_secs(30), "list did not load");
+    };
+    anyhow::ensure!(count >= 1000, "use a larger demo");
+    println!("scroll-stress loaded {count} rows");
+    // Time-based motion keeps the same speed on high-refresh displays.
+    // A short pause on either end gives the recording a clean loop.
+    for _ in 0..60 {
+        next_frame().await;
+    }
+    let start = Instant::now();
+    let mut last = start;
+    let mut intervals = Vec::with_capacity(1200);
+    let mut furthest = 0;
+    loop {
+        next_frame().await;
+        let now = Instant::now();
+        intervals.push(now.duration_since(last));
+        last = now;
+        let t = (now.duration_since(start).as_secs_f32() / 7.).min(1.);
+        let distance = 2800. * (1. - (std::f32::consts::TAU * t).cos());
+        list.scroll_pixels(distance);
+        if let Some((first, _)) = list.visible_range() {
+            furthest = furthest.max(first);
+        }
+        if t >= 1. {
+            break;
+        }
+    }
+    intervals.sort_unstable();
+    let n = intervals.len();
+    println!(
+        "scroll-stress smooth frames={n} hz={:.2} p95={:.2}ms max={:.2}ms over25={} furthest={furthest}",
+        n as f64 / last.duration_since(start).as_secs_f64(),
+        intervals[(n * 95 - 1) / 100].as_secs_f64() * 1000.,
+        intervals[n - 1].as_secs_f64() * 1000.,
+        intervals.iter().filter(|d| d.as_millis() >= 25).count()
+    );
+    anyhow::ensure!(furthest > 20, "pixel scroll did not advance");
+    for _ in 0..30 {
+        next_frame().await;
+    }
+    if std::env::var_os("PEAKMAIL_SCROLL_CLIP").is_some() {
+        return Ok(());
+    }
+    for phase in ["scroll", "jump", "redraw", "cursor", "marked", "marked-redraw", "sort"] {
+        if phase == "marked" {
+            let started = Instant::now();
+            ui::with_app(|app| workspace.update(app, |w, cx| w.select_all_messages(cx)));
+            let apply = started.elapsed();
+            next_frame().await;
+            println!("scroll-stress select-all apply={apply:?} next_frame={:?}", started.elapsed());
+            let selected = ui::with_app(|app| workspace.update(app, |w, _| {
+                w.marked.len() == count && w.is_selected(0) && w.is_selected(count - 1)
+            }));
+            anyhow::ensure!(selected == Some(true), "Select All missed messages");
+        }
+        list.scroll_to_item(0, ScrollStrategy::Center);
+        for _ in 0..12 {
+            next_frame().await;
+        }
+        ROWS.set(0);
+        PANES.set(0);
+        PANE_TIME.set(Duration::ZERO);
+        let mut times = Vec::new();
+        let mut last = Instant::now();
+        let mut target = None;
+        let steps = if phase == "sort" { 10 } else { 120 };
+        for i in 1..=steps {
+            match phase {
+                "redraw" | "marked-redraw" => {
+                    ui::with_app(|app| workspace.update(app, |_, cx| cx.notify_panes(panes::LIST)));
+                }
+                "cursor" => {
+                    ui::with_app(|app| workspace.update(app, |w, cx| w.select(i % 5, cx)));
+                }
+                "sort" => {
+                    ui::with_app(|app| workspace.update(app, |w, cx| w.toggle_sort(cx)));
+                }
+                _ => {
+                    let index = match phase {
+                        "scroll" => i,
+                        "jump" => (count - 1) * i / steps,
+                        _ => count - 1 - i,
+                    };
+                    list.scroll_to_item(index, ScrollStrategy::Center);
+                    target = Some(index);
+                }
+            }
+            next_frame().await;
+            let now = Instant::now();
+            times.push(now.duration_since(last));
+            last = now;
+        }
+        for _ in 0..6 {
+            next_frame().await;
+        }
+        times.sort_unstable();
+        let ms = |i: usize| times[i].as_secs_f64() * 1000.;
+        println!(
+            "scroll-stress {phase} steps={steps} p50={:.2}ms p95={:.2}ms max={:.2}ms over25={} rows={} panes={} pane_avg_us={} visible={:?}",
+            ms(steps / 2),
+            ms((steps * 95 - 1) / 100),
+            ms(steps - 1),
+            times.iter().filter(|d| d.as_millis() >= 25).count(),
+            ROWS.get(),
+            PANES.get(),
+            PANE_TIME.get().as_micros() / PANES.get().max(1) as u128,
+            list.visible_range()
+        );
+        if let Some(index) = target {
+            anyhow::ensure!(
+                list.visible_range().is_some_and(|(a, b)| a <= index && index <= b),
+                "{phase} did not reach {index}"
+            );
+        }
+    }
+    // A jump followed immediately by a return to a row still on screen.
+    list.scroll_to_item(0, ScrollStrategy::Center);
+    for _ in 0..8 {
+        next_frame().await;
+    }
+    list.scroll_to_item(count - 1, ScrollStrategy::Top);
+    list.scroll_to_item(2, ScrollStrategy::Top);
+    for _ in 0..8 {
+        next_frame().await;
+    }
+    anyhow::ensure!(
+        list.visible_range().is_some_and(|(a, b)| a <= 2 && 2 <= b),
+        "stale scroll won the burst: {:?}",
+        list.visible_range()
+    );
+    println!("scroll-stress OK");
+    Ok(())
+}

@@ -46,10 +46,13 @@ mod instance;
 mod keys;
 mod links;
 mod message_list;
+mod message_rows;
 mod menus;
 mod message_view;
 mod palette;
 mod perf;
+#[cfg(debug_assertions)]
+mod scroll_stress;
 mod priority;
 mod follow_up;
 mod query_worker;
@@ -265,7 +268,14 @@ fn main() -> Result<()> {
     let store = if let Some(count) = seed_with {
         // Regenerating is the point of the flag, so it starts from empty.
         let started = Instant::now();
-        let (store, clients) = peakmail_store::demo::create(&path, count, |_| {})?;
+        let (store, clients) = if cfg!(debug_assertions)
+            && std::env::var("PEAKMAIL_STRESS_SCROLL").as_deref() == Ok("1")
+        {
+            settings.messages.conversations = false;
+            peakmail_store::demo::create_scroll_demo(&path, count)?
+        } else {
+            peakmail_store::demo::create(&path, count, |_| {})?
+        };
         let elapsed = started.elapsed();
         println!(
             "generated {count} messages and {clients} clients in {:.2}s ({:.0} msg/s) -> {}",
@@ -345,6 +355,8 @@ fn main() -> Result<()> {
         log::debug!("could not check the write-ahead log in: {e:#}");
     }
 
+    #[cfg(debug_assertions)]
+    anyhow::ensure!(!scroll_stress::failed(), "scroll stress test failed");
     if code == std::process::ExitCode::SUCCESS {
         Ok(())
     } else {
@@ -421,6 +433,10 @@ fn run(start: Start, cx: &mut App) {
     log::info!("window opened {:?} after launch", launched.elapsed());
 
     let workspace = mailbox.entity(cx).expect("the mailbox window was just opened");
+    #[cfg(debug_assertions)]
+    if demo && std::env::var("PEAKMAIL_STRESS_SCROLL").as_deref() == Ok("1") {
+        scroll_stress::run(workspace.clone());
+    }
 
     ui::on_surroundings({
         let workspace = workspace.clone();

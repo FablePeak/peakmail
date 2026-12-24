@@ -300,6 +300,12 @@ impl Div {
         self
     }
 
+    /// Expose the current index without changing the recycling slot's key.
+    pub(crate) fn row_test_id(mut self, index: usize) -> Self {
+        self.test_id = Some(index.to_string());
+        self
+    }
+
     pub fn id(mut self, id: impl Into<ElementId>) -> Self {
         let id = id.into().0;
         self.test_id = Some(id.to_string());

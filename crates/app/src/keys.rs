@@ -141,6 +141,7 @@ mod tests {
         let mut seen = 0;
 
         for source in sources {
+            let source = source.replace("\r\n", "\n");
             let keymap = source.split_once("pub fn bind_keys").expect("a keymap").1;
             let keymap = keymap.split_once("\n}\n").expect("the end of it").0;
             for piece in keymap.split("::new(\"").skip(1) {

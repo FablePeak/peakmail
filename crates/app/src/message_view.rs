@@ -37,6 +37,8 @@ const ESTIMATED_MESSAGE: f32 = 260.;
 /// Where a message's words start: under the sender's name, past the avatar.
 const BODY_INDENT: f32 = 16. + tokens::AVATAR + 12.;
 
+use crate::message_rows::SelectionSummary;
+
 impl Workspace {
     pub(crate) fn render_reader(
         &self,
@@ -48,8 +50,7 @@ impl Workspace {
         // it is what the reader has to describe. Showing one of the messages
         // instead — whichever the cursor happens to sit on — reads as "this is
         // the message", and archive then takes all twenty.
-        let marked = self.marked_envelopes();
-        if marked.len() > 1 {
+        if self.is_multi_select() && self.selection_summary().rows > 1 {
             return div()
                 .flex()
                 .flex_col()
@@ -57,7 +58,7 @@ impl Workspace {
                 .min_w_0()
                 .min_h_0()
                 .bg(theme.surround)
-                .child(self.render_selection_summary(&marked, theme));
+                .child(self.render_selection_summary(theme));
         }
 
         let content = match self.open.as_ref() {
@@ -160,28 +161,32 @@ impl Workspace {
             .child(content)
     }
 
-    /// The rows currently marked, in list order.
+    /// Only a new list or a change to the marks changes the summary.
     ///
     /// Read from the list rather than from the marked set: a mark on something
     /// the current filter no longer shows is not something the reader can
     /// describe, and counting it would put a number on screen that does not
     /// match what is highlighted.
-    fn marked_envelopes(&self) -> Vec<&Envelope> {
-        if self.marked.is_empty() {
-            return Vec::new();
-        }
-        self.envelopes.iter().filter(|e| self.marked.contains(&e.id)).collect()
+    fn selection_summary(&self) -> &SelectionSummary {
+        self.marked_summary.get_or_init(|| {
+            if let Some(summary) = self.envelopes.summary_for(&self.marked) {
+                return summary;
+            }
+            let mut summary = SelectionSummary::default();
+            for &id in self.ordered_marks().iter() {
+                let Some(e) = self.envelopes.by_id(id) else { continue };
+                summary.include(e);
+            }
+            summary
+        })
     }
 
     /// What is selected, in place of one of the messages that is.
-    fn render_selection_summary(&self, marked: &[&Envelope], theme: &Theme) -> AnyElement {
-        let rows = marked.len();
+    fn render_selection_summary(&self, theme: &Theme) -> AnyElement {
         // With conversations grouped, a row stands for a thread, and the two
         // numbers are both true and both worth saying: the toolbar acts on the
         // messages, and the list shows the rows.
-        let messages: usize = marked.iter().map(|e| e.message_count()).sum();
-        let oldest = marked.iter().map(|e| e.date).min().unwrap_or(0);
-        let newest = marked.iter().map(|e| e.date).max().unwrap_or(0);
+        let SelectionSummary { rows, messages, oldest, newest } = *self.selection_summary();
 
         let when = |ts: i64| {
             SharedString::from(crate::dates::long(ts, crate::clock::local_offset(ts)))

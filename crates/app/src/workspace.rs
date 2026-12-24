@@ -34,6 +34,7 @@ use crate::{
     i18n::{tr, trf, trn},
     images::{Embedded, ImageStore, Remote},
     menus::CloseWindow,
+    message_rows::MessageRows,
     palette::{Destination, PaletteMode, PaletteState},
     perf::Perf,
     query_worker::QueryWorker,
@@ -353,7 +354,7 @@ pub struct Workspace {
     pub search: Entity<TextInput>,
     pub search_text: String,
 
-    pub envelopes: Vec<Envelope>,
+    pub(crate) envelopes: MessageRows,
     /// The cursor: the row keyboard motion moves and the reader follows.
     pub selected: usize,
     /// The message the reader was pointed at, if one was chosen.
@@ -369,9 +370,12 @@ pub struct Workspace {
     ///
     /// Empty is the common case and means "just the cursor's message", so
     /// nothing has to be marked for the single-message actions to work.
-    pub marked: std::collections::HashSet<MessageId>,
-    /// What a drag of a marked row carries; see [`Workspace::drag_payload`].
-    pub(crate) drag_selection: Arc<Vec<MessageId>>,
+    pub(crate) marked: crate::message_rows::Marks,
+    /// Shared by every marked row. Replaced only when marks or list order change.
+    ordered_marks: std::cell::OnceCell<Arc<Vec<MessageId>>>,
+    pub(crate) marked_summary: std::cell::OnceCell<crate::message_rows::SelectionSummary>,
+    pub(crate) row_revision: u64,
+    pub(crate) row_inputs: Signal<Option<crate::message_list::MountedList>>,
     /// Where a shift-range started.
     /// A message rather than a position, so the range still starts where it
     /// was put after new mail has moved the rows.
@@ -661,11 +665,14 @@ impl Workspace {
             sort: SortOrder::Newest,
             search,
             search_text: String::new(),
-            envelopes: Vec::new(),
+            envelopes: MessageRows::default(),
             selected: 0,
             chosen: None,
-            marked: std::collections::HashSet::new(),
-            drag_selection: Arc::default(),
+            marked: Default::default(),
+            ordered_marks: std::cell::OnceCell::new(),
+            marked_summary: std::cell::OnceCell::new(),
+            row_revision: 0,
+            row_inputs: app_signal(None),
             anchor: None,
             list_scroll: ListHandle::new(),
             reader_list: ListHandle::new(),
@@ -935,8 +942,6 @@ impl Workspace {
         let scope = self.scope;
         let query = self.query();
         let grouped = self.settings.messages.conversations;
-        // What to put the cursor back on: the chosen message, or the top.
-        let selected_id = self.chosen;
         // An extension switched on for this mailbox sorts the list into its
         // filters, which means asking it about every loaded message rather
         // than only the rows on screen. On a launch that is the component
@@ -1020,8 +1025,11 @@ impl Workspace {
             };
             // Copied here rather than on the UI thread, where a whole
             // mailbox of envelopes is a frame's worth of cloning.
+            if newest.load(Ordering::Relaxed) != generation {
+                anyhow::bail!("superseded");
+            }
             let to_count = counting.then(|| envelopes.clone());
-            anyhow::Ok((envelopes, counts, to_count))
+            anyhow::Ok((MessageRows::from(envelopes), counts, to_count))
         });
 
         self.reload_task = Some(cx.spawn(async move |this, cx| {
@@ -1034,8 +1042,8 @@ impl Workspace {
                         return false;
                     }
                     this.list_landed = true;
-                    this.envelopes = page;
-                    this.selected = selected_id
+                    this.replace_rows(page.into(), cx);
+                    this.selected = this.chosen
                         .and_then(|id| row_for(&this.envelopes, id))
                         .unwrap_or(0);
                     this.sync_open_message(Showing::Landed, cx);
@@ -1062,7 +1070,7 @@ impl Workspace {
                 match result {
                     Ok((envelopes, counts, later)) => {
                         this.perf.record_query(elapsed, envelopes.len());
-                        this.envelopes = envelopes;
+                        this.replace_rows(envelopes, cx);
                         this.landed_query = Some(asked);
                         // Counts still to come keep the last ones up until
                         // they land, so a reload after new mail does not
@@ -1071,20 +1079,23 @@ impl Workspace {
                             Some(later) => to_count = Some(later),
                             None => this.label_counts = counts,
                         }
-                        this.apply_sort();
+                        if this.sort == SortOrder::Oldest {
+                            this.envelopes.reverse();
+                        }
 
                         // Keep the cursor on the chosen message where the new
                         // list still has it, so marking something read does
                         // not jump the selection somewhere else. Where nothing
                         // was chosen — at launch, after a filter change — the
                         // top is where it belongs.
-                        this.selected = selected_id
+                        this.selected = this.chosen
                             .and_then(|id| row_for(&this.envelopes, id))
                             .unwrap_or(0);
                         this.status = this.status_after_reload.take().unwrap_or_default();
                     }
                     Err(e) => {
-                        this.envelopes.clear();
+                        this.replace_rows(MessageRows::default(), cx);
+                        this.selected = 0;
                         this.status = trf("Query failed: {e}", &[("e", &e)]);
                     }
                 }
@@ -1124,6 +1135,26 @@ impl Workspace {
         self.envelopes.get(self.selected)
     }
 
+    fn replace_rows(&mut self, rows: MessageRows, cx: &mut Context<Self>) {
+        let old = std::mem::replace(&mut self.envelopes, rows);
+        self.rows_changed();
+        // Freeing the strings of an entire mailbox on the UI thread can
+        // stall the first scroll after a search or background refresh.
+        if old.len() > FIRST_PAGE {
+            cx.background_executor().spawn(async move { drop(old) }).detach();
+        }
+    }
+
+    fn rows_changed(&mut self) {
+        self.ordered_marks.take();
+        self.marked_summary.take();
+        self.row_revision += 1;
+    }
+
+    pub(crate) fn ordered_marks(&self) -> &Arc<Vec<MessageId>> {
+        self.ordered_marks.get_or_init(|| self.envelopes.ordered_marks(&self.marked))
+    }
+
     /// The messages an action applies to.
     ///
     /// With nothing marked this is just the cursor's message, which is why
@@ -1134,11 +1165,7 @@ impl Workspace {
         }
         // List order rather than set order, so a bulk move files things in the
         // order they appear rather than in whatever order the hash produced.
-        self.envelopes
-            .iter()
-            .filter(|e| self.marked.contains(&e.id))
-            .map(|e| e.id)
-            .collect()
+        self.ordered_marks().as_ref().clone()
     }
 
     /// Whether more than one row is marked.
@@ -1151,23 +1178,25 @@ impl Workspace {
         if self.marked.is_empty() {
             return index == self.selected;
         }
-        self.envelopes.get(index).is_some_and(|e| self.marked.contains(&e.id))
+        self.envelopes.get(index).is_some_and(|e| self.marked.contains_key(&e.id))
     }
 
     /// Adds or removes one row from the marks — ⌘-click.
     pub fn toggle_mark(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.rows_changed();
         // The first ⌘-click has to capture the cursor's row too, or it would
         // silently drop the message that was already selected.
         if self.marked.is_empty()
             && let Some(current) = self.selected_envelope().map(|e| e.id)
         {
-            self.marked.insert(current);
+            Arc::make_mut(&mut self.marked).insert(current, self.selected);
         }
 
         if let Some(envelope) = self.envelopes.get(index) {
             let id = envelope.id;
-            if !self.marked.remove(&id) {
-                self.marked.insert(id);
+            let marked = Arc::make_mut(&mut self.marked);
+            if marked.remove(&id).is_none() {
+                marked.insert(id, index);
             }
             self.selected = index;
             self.chosen = Some(id);
@@ -1186,12 +1215,17 @@ impl Workspace {
         let index = index.min(self.envelopes.len() - 1);
         let anchor = self
             .anchor
-            .and_then(|id| self.envelopes.iter().position(|e| e.id == id))
+            .and_then(|id| self.envelopes.position_of(id))
             .unwrap_or(self.selected)
             .min(self.envelopes.len() - 1);
 
         let (low, high) = if anchor <= index { (anchor, index) } else { (index, anchor) };
-        self.marked = self.envelopes[low..=high].iter().map(|e| e.id).collect();
+        self.marked = if low == 0 && high + 1 == self.envelopes.len() {
+            self.envelopes.all_marks()
+        } else {
+            Arc::new((low..=high).map(|i| (self.envelopes[i].id, i)).collect())
+        };
+        self.rows_changed();
         self.anchor = Some(self.envelopes[anchor].id);
         self.selected = index;
         self.chosen = self.envelopes.get(index).map(|e| e.id);
@@ -1202,14 +1236,23 @@ impl Workspace {
     }
 
     pub fn select_all_messages(&mut self, cx: &mut Context<Self>) {
-        self.marked = self.envelopes.iter().map(|e| e.id).collect();
-        self.anchor = self.envelopes.first().map(|e| e.id);
-        cx.notify();
+        let all = self.envelopes.all_marks();
+        if Arc::ptr_eq(&self.marked, &all) {
+            return;
+        }
+        self.rows_changed();
+        self.marked = all;
+        self.list_scroll.prioritize_visible();
+        self.anchor = self.envelopes.get(0).map(|e| e.id);
+        cx.notify_panes(OPEN_MESSAGE | panes::LIST);
     }
 
     /// Drops the marks, leaving the cursor where it is.
     pub fn clear_marks(&mut self) {
-        self.marked.clear();
+        if !self.marked.is_empty() {
+            self.rows_changed();
+            self.marked = Default::default();
+        }
         self.anchor = None;
     }
 
@@ -1476,9 +1519,15 @@ impl Workspace {
         clear: u32,
         cx: &mut Context<Self>,
     ) {
+        self.change_row_flags(id, set, clear);
+        self.persist_flags(ids.to_vec(), set, clear, cx);
+        cx.touch_rows([id.0 as u64]);
+    }
+
+    fn change_row_flags(&mut self, id: MessageId, set: u32, clear: u32) {
         let change = |flags: Flags| Flags((flags.0 | set) & !clear);
         let seen_changes = (set | clear) & Flags::SEEN != 0;
-        if let Some(envelope) = self.envelopes.iter_mut().find(|e| e.id == id) {
+        if let Some(envelope) = self.envelopes.by_id_mut(id) {
             let flags = change(envelope.flags);
             envelope.flags = flags;
             // The row's own summary of the conversation has to move with it,
@@ -1493,17 +1542,47 @@ impl Workspace {
         if let Some(open) = self.open.as_mut().filter(|o| o.envelope.id == id) {
             open.envelope.flags = change(open.envelope.flags);
         }
+    }
 
-        let ids = ids.to_vec();
+    /// One job and one folder refresh, even for Select All. Only a small
+    /// selection needs individual stamps; a large one redraws the live cells.
+    fn change_selected_flags(&mut self, set: u32, clear: u32, cx: &mut Context<Self>) -> usize {
+        let selection = self.selection();
+        if selection.is_empty() {
+            return 0;
+        }
+        let mut ids = Vec::with_capacity(selection.len());
+        for &id in &selection {
+            if let Some(group) = self.envelopes.by_id(id).and_then(|e| e.group.as_ref())
+                && !group.ids.is_empty()
+            {
+                ids.extend_from_slice(&group.ids);
+            } else {
+                ids.push(id);
+            }
+            self.change_row_flags(id, set, clear);
+        }
+        self.persist_flags(ids, set, clear, cx);
+        if selection.len() > self.perf.visible_rows {
+            self.row_revision += 1;
+            cx.notify_panes(panes::LIST);
+        } else {
+            cx.touch_rows(selection.iter().map(|id| id.0 as u64));
+        }
+        selection.len()
+    }
+
+    fn persist_flags(&mut self, ids: Vec<MessageId>, set: u32, clear: u32, cx: &mut Context<Self>) {
         let store = self.store.clone();
         // After the write, so the unread count in the sidebar agrees with the
         // row that just changed rather than lagging one action behind.
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .spawn(async move {
-                    for id in ids {
-                        if let Err(e) = store.change_flags(id, set, clear) {
-                            log::error!("failed to persist flags for {id}: {e}");
+                    // Bound the time the writer holds the store lock.
+                    for chunk in ids.chunks(256) {
+                        if let Err(e) = store.change_flags_batch(chunk, set, clear) {
+                            log::error!("failed to persist flags for {} messages: {e}", chunk.len());
                         }
                     }
                 })
@@ -1514,7 +1593,6 @@ impl Workspace {
         .detach();
 
         self.schedule_push(cx);
-        cx.touch_rows([id.0 as u64]);
         cx.notify_panes(OPEN_MESSAGE);
     }
 
@@ -1528,15 +1606,26 @@ impl Workspace {
         if ids.is_empty() {
             return;
         }
-        let first_removed = self
-            .envelopes
-            .iter()
-            .position(|e| ids.contains(&e.id))
-            .unwrap_or(self.selected);
-
-        self.envelopes.retain(|e| !ids.contains(&e.id));
-        for id in ids {
-            self.marked.remove(id);
+        // A full selection shares the row index. Release that reference
+        // before compacting so a delete does not copy the whole map.
+        let all = Arc::ptr_eq(&self.marked, &self.envelopes.all_marks());
+        if all {
+            self.marked = Default::default();
+        }
+        let removed = self.envelopes.remove(ids);
+        if all {
+            self.marked = self.envelopes.all_marks();
+        }
+        let Some((first_removed, removed)) = removed else { return };
+        if removed.len() > FIRST_PAGE {
+            cx.background_executor().spawn(async move { drop(removed) }).detach();
+        }
+        self.rows_changed();
+        if !all {
+            let marks = Arc::make_mut(&mut self.marked);
+            for id in ids {
+                marks.remove(id);
+            }
         }
         self.anchor = None;
 
@@ -1785,16 +1874,8 @@ impl Workspace {
         // feature undoing itself in front of you.
         self.mark_read_task = None;
 
-        let count = self.selection().len();
-        for id in self.selection() {
-            let Some(envelope) = self.envelopes.iter().find(|e| e.id == id) else { continue };
-            let (set, clear) = if read { (Flags::SEEN, 0) } else { (0, Flags::SEEN) };
-            // Every message the row stands for: marking a conversation read
-            // has to mean the conversation, or the row comes back unread the
-            // moment the list reloads.
-            let ids = envelope.message_ids();
-            self.update_flags(id, &ids, set, clear, cx);
-        }
+        let (set, clear) = if read { (Flags::SEEN, 0) } else { (0, Flags::SEEN) };
+        let count = self.change_selected_flags(set, clear, cx);
 
         self.status = match (read, count) {
             (_, 0) => return,
@@ -1815,15 +1896,8 @@ impl Workspace {
         let Some(current) = self.selected_envelope() else { return };
         let target = !current.flags.has(bit);
 
-        for id in self.selection() {
-            let Some(envelope) = self.envelopes.iter().find(|e| e.id == id) else { continue };
-            let (set, clear) = if target { (bit, 0) } else { (0, bit) };
-            // Every message the row stands for. Marking a conversation read
-            // has to mean the conversation, or the row comes back unread the
-            // moment the list reloads.
-            let ids = envelope.message_ids();
-            self.update_flags(id, &ids, set, clear, cx);
-        }
+        let (set, clear) = if target { (bit, 0) } else { (0, bit) };
+        self.change_selected_flags(set, clear, cx);
     }
 
     fn toggle_flag(&mut self, _: &ToggleFlag, _: &mut Window, cx: &mut Context<Self>) {
@@ -1883,9 +1957,7 @@ impl Workspace {
             .selection()
             .into_iter()
             .filter(|id| {
-                self.envelopes
-                    .iter()
-                    .any(|e| e.id == *id && e.account_id == destination.account_id)
+                self.envelopes.by_id(*id).is_some_and(|e| e.account_id == destination.account_id)
             })
             .map(|id| (id, target))
             .collect();
@@ -1919,7 +1991,7 @@ impl Workspace {
         let mut missing = 0usize;
 
         for id in &selection {
-            let Some(envelope) = self.envelopes.iter().find(|e| e.id == *id) else { continue };
+            let Some(envelope) = self.envelopes.by_id(*id) else { continue };
             let target = self
                 .mailboxes
                 .iter()
@@ -1967,7 +2039,7 @@ impl Workspace {
         let searching = self.query().is_search();
 
         for (id, target) in moves {
-            let Some(index) = self.envelopes.iter().position(|e| e.id == id) else { continue };
+            let Some(index) = self.envelopes.position_of(id) else { continue };
             let envelope = &self.envelopes[index];
             if envelope.mailbox_id == target {
                 continue;
@@ -2016,7 +2088,7 @@ impl Workspace {
         // and only its folder changes. Dropping it would be a lie the next
         // reload corrects.
         for (index, target) in staying {
-            self.envelopes[index].mailbox_id = target;
+            self.envelopes.set_mailbox(index, target);
         }
         self.remove_messages(&leaving, land, cx);
 
@@ -2069,7 +2141,7 @@ impl Workspace {
         let mut moves = Vec::with_capacity(dragged.ids.len());
         let mut foreign = 0usize;
         for id in dragged.ids.iter() {
-            let Some(envelope) = self.envelopes.iter().find(|e| e.id == *id) else { continue };
+            let Some(envelope) = self.envelopes.by_id(*id) else { continue };
             if envelope.account_id == account {
                 moves.push((*id, target));
             } else {
@@ -2102,17 +2174,16 @@ impl Workspace {
     /// Dragging a row that is part of the selection takes the whole selection;
     /// dragging one outside it takes just that row, which is what the pointer
     /// is pointing at.
-    pub fn drag_payload(
-        &self,
-        index: usize,
-        selected: &Arc<Vec<MessageId>>,
-    ) -> Option<DraggedMessages> {
+    pub fn drag_payload(&self, index: usize) -> Option<DraggedMessages> {
         let envelope = self.envelopes.get(index)?;
-        if selected.len() > 1 && selected.contains(&envelope.id) {
-            return Some(DraggedMessages {
-                ids: selected.clone(),
-                label: trn(selected.len(), "{n} message", "{n} messages").into(),
-            });
+        if self.is_multi_select() && self.marked.contains_key(&envelope.id) {
+            let selected = self.ordered_marks();
+            if selected.len() > 1 {
+                return Some(DraggedMessages {
+                    ids: selected.clone(),
+                    label: trn(selected.len(), "{n} message", "{n} messages").into(),
+                });
+            }
         }
         Some(DraggedMessages {
             ids: Arc::new(vec![envelope.id]),
@@ -2202,10 +2273,8 @@ impl Workspace {
         }
 
         let count = selection.len();
-        let last_subject = self
-            .envelopes
-            .iter()
-            .find(|e| selection.last() == Some(&e.id))
+        let last_subject = selection.last()
+            .and_then(|&id| self.envelopes.by_id(id))
             .map(|e| e.subject.clone())
             .unwrap_or_default();
 
@@ -2213,9 +2282,7 @@ impl Workspace {
         let doomed: Vec<MessageId> = selection
             .iter()
             .flat_map(|id| {
-                self.envelopes
-                    .iter()
-                    .find(|e| e.id == *id)
+                self.envelopes.by_id(*id)
                     .map(Envelope::message_ids)
                     .unwrap_or_else(|| vec![*id])
             })
@@ -2254,9 +2321,8 @@ impl Workspace {
         let store = self.store.clone();
         let scope = self.scope;
 
-        for envelope in &mut self.envelopes {
-            envelope.flags = envelope.flags.with(Flags::SEEN, true);
-        }
+        self.envelopes.mark_all_read();
+        self.row_revision += 1;
 
         cx.spawn(async move |this, cx| {
             let changed = cx
@@ -2286,21 +2352,16 @@ impl Workspace {
     pub fn toggle_sort(&mut self, cx: &mut Context<Self>) {
         self.sort = self.sort.flipped();
         self.envelopes.reverse();
+        if let Some(order) = self.ordered_marks.get_mut() {
+            Arc::make_mut(order).reverse();
+        }
+        self.row_revision += 1;
         // The cursor stays on the message it was on, which has just moved.
         self.selected = self
             .chosen
-            .and_then(|id| self.envelopes.iter().position(|e| e.id == id))
+            .and_then(|id| self.envelopes.position_of(id))
             .unwrap_or(0);
         cx.notify();
-    }
-
-    /// Puts a freshly loaded list in the order the header chip claims.
-    ///
-    /// The store always answers newest-first, so this is a reverse or nothing.
-    fn apply_sort(&mut self) {
-        if self.sort == SortOrder::Oldest {
-            self.envelopes.reverse();
-        }
     }
 
     fn cycle_filter(&mut self, _: &CycleFilter, _: &mut Window, cx: &mut Context<Self>) {
@@ -2687,7 +2748,7 @@ impl Workspace {
         // goes back to the top rather than to whatever now sits at that index.
         self.chosen = None;
         self.selected = 0;
-        self.marked.clear();
+        self.clear_marks();
 
         self.save_settings(cx);
         self.reload(cx);
@@ -2983,9 +3044,10 @@ impl Workspace {
 
     /// Turns one flag bit on, in the row on screen and in the store.
     fn set_flag(&mut self, id: MessageId, bit: u32, cx: &mut Context<Self>) {
-        let Some(envelope) = self.envelopes.iter_mut().find(|e| e.id == id) else { return };
+        let Some(envelope) = self.envelopes.by_id_mut(id) else { return };
         let flags = envelope.flags.with(bit, true);
         envelope.flags = flags;
+        cx.touch_rows([id.0 as u64]);
 
         // A local-only bit is written without queueing anything to push: see
         // `Store::set_local_flags` for why an entry nobody drains is worse
@@ -5226,23 +5288,21 @@ fn describe_progress(progress: &Progress, account: Option<&str>) -> String {
 ///   it costs the row its place in the list for a move that does nothing.
 fn move_destinations(
     mailboxes: &[Mailbox],
-    envelopes: &[Envelope],
+    envelopes: &MessageRows,
     selection: &[MessageId],
     accounts: &[Account],
 ) -> Vec<Destination> {
     let mut account = None;
-    let mut origins: Vec<MailboxId> = Vec::new();
+    let mut origins = HashSet::new();
 
     for id in selection {
-        let Some(envelope) = envelopes.iter().find(|e| e.id == *id) else { continue };
+        let Some(envelope) = envelopes.by_id(*id) else { continue };
         match account {
             None => account = Some(envelope.account_id),
             Some(existing) if existing != envelope.account_id => return Vec::new(),
             Some(_) => {}
         }
-        if !origins.contains(&envelope.mailbox_id) {
-            origins.push(envelope.mailbox_id);
-        }
+        origins.insert(envelope.mailbox_id);
     }
 
     let Some(account) = account else { return Vec::new() };
@@ -5261,7 +5321,7 @@ fn move_destinations(
         // A single origin is the folder being moved out of. With several,
         // every one of them is still a destination for the messages that came
         // from the others, so nothing is excluded.
-        .filter(|m| origins.len() > 1 || origins.first() != Some(&m.id))
+        .filter(|m| origins.len() > 1 || !origins.contains(&m.id))
         .map(|m| Destination {
             id: m.id,
             path: m.path.clone().into(),
@@ -5373,11 +5433,11 @@ fn starts_reading(why: Showing, already_open: bool) -> bool {
 /// a jump from elsewhere — is very often one of the older ones. The
 /// exact row first, then the row that contains it, so the cursor lands on the
 /// conversation rather than falling back to the top of the list.
-fn row_for(envelopes: &[Envelope], message: MessageId) -> Option<usize> {
-    envelopes
-        .iter()
-        .position(|envelope| envelope.id == message)
-        .or_else(|| envelopes.iter().position(|e| e.message_ids().contains(&message)))
+fn row_for(envelopes: &MessageRows, message: MessageId) -> Option<usize> {
+    envelopes.position_of(message)
+        .or_else(|| envelopes.iter().position(|e| {
+            e.group.as_ref().is_some_and(|group| group.ids.contains(&message))
+        }))
 }
 
 /// The arrangement first, then any account it does not name, in the order the
@@ -5433,6 +5493,7 @@ fn summarize(subject: &str, count: usize) -> String {
 /// The whole entry goes, not just the message: a partial undo would put some
 /// of a batch back and claim to have restored all of it.
 fn prune_undo(stack: &mut Vec<Undoable>, gone: &[MessageId]) {
+    let gone: HashSet<_> = gone.iter().copied().collect();
     stack.retain(|entry| !entry.moves.iter().any(|(id, _)| gone.contains(id)));
 }
 
@@ -5464,7 +5525,8 @@ impl Render for Workspace {
             .flex_1()
             .min_h_0()
             .child(pane(self, window, cx, panes::SIDEBAR, Self::sidebar_pane))
-            .child(pane(self, window, cx, panes::LIST, Self::list_pane))
+            .child(self.render_message_list(window, cx))
+            .child(pane(self, window, cx, panes::LIST, Self::list_divider))
             .child(pane(self, window, cx, panes::READER, Self::reader_pane));
 
         let body = div()
@@ -5609,17 +5671,21 @@ impl Workspace {
         ]
     }
 
-    fn list_pane(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn list_divider(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let theme = cx.theme().clone();
+        vec![self.render_divider(Divider::List, &theme, cx).into_any_element()]
+    }
+
+    pub(crate) fn list_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         // The timing readout is a development tool; a release build does not
         // time its own drawing.
         let started = cfg!(debug_assertions).then(Instant::now);
-        let theme = cx.theme().clone();
-        let pane = vec![
-            self.render_message_list(&theme, cx).into_any_element(),
-            self.render_divider(Divider::List, &theme, cx).into_any_element(),
-        ];
+        let pane = self.list_header_pane(window, cx);
         if let Some(started) = started {
-            self.perf.record_frame(started.elapsed());
+            let elapsed = started.elapsed();
+            self.perf.record_frame(elapsed);
+            #[cfg(debug_assertions)]
+            crate::scroll_stress::pane(elapsed);
         }
         pane
     }
@@ -5831,6 +5897,91 @@ mod tests {
     }
 
     #[test]
+    fn all_marks_share_the_snapshot_and_stay_on_the_original_messages() {
+        let mut rows = super::MessageRows::from(vec![envelope(9, 1, 1), envelope(4, 1, 1)]);
+        let mut marks = rows.all_marks();
+        let ids = rows.ordered_marks(&marks);
+        assert!(std::sync::Arc::ptr_eq(&ids, &rows.ordered_marks(&marks)));
+        let summary = rows.summary_for(&marks).unwrap();
+        assert_eq!((summary.rows, summary.messages), (2, 2));
+        rows.reverse();
+        assert_eq!(rows.ordered_marks(&marks).as_slice(), [MessageId(4), MessageId(9)]);
+        let refreshed = super::MessageRows::from(vec![envelope(12, 1, 1), envelope(4, 1, 1)]);
+        assert_eq!(refreshed.ordered_marks(&marks).as_slice(), [MessageId(4)]);
+        assert!(refreshed.summary_for(&marks).is_none());
+        std::sync::Arc::make_mut(&mut marks).remove(&MessageId(9));
+        assert_eq!(rows.position_of(MessageId(9)), Some(1));
+        assert_eq!(rows.ordered_marks(&marks).as_slice(), [MessageId(4)]);
+        assert_eq!(ids.as_slice(), [MessageId(9), MessageId(4)]);
+    }
+
+    #[test]
+    fn row_index_tracks_sparse_marks_reorder_and_removal() {
+        let mut rows = super::MessageRows::from((1..=128).map(|i| envelope(i, 1, 1)).collect::<Vec<_>>());
+        let marks = std::sync::Arc::new([MessageId(99), MessageId(3), MessageId(999)]
+            .into_iter().map(|id| (id, 0)).collect());
+        assert_eq!(rows.ordered_marks(&marks).as_slice(), [MessageId(3), MessageId(99)]);
+        let old = rows.key_at();
+        rows.reverse();
+        assert_eq!(old(0), 1);
+        assert_eq!(rows.ordered_marks(&marks).as_slice(), [MessageId(99), MessageId(3)]);
+        let (cursor, removed) = rows.remove(&[MessageId(3), MessageId(999), MessageId(99), MessageId(3)]).unwrap();
+        assert_eq!((cursor, removed.len()), (29, 2));
+        assert!(rows.remove(&[MessageId(3)]).is_none());
+        assert!(rows.ordered_marks(&marks).is_empty());
+        for (i, e) in rows.iter().enumerate() {
+            assert_eq!(rows.position_of(e.id), Some(i));
+            assert_eq!(rows.key_at()(i), e.id.0 as u64);
+        }
+    }
+
+    #[test]
+    #[ignore = "large synthetic mailbox; run with --ignored --nocapture"]
+    fn stress_message_rows() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        for n in [10_000, 100_000, super::LIST_LIMIT] {
+            let data = (1..=n).map(|i| envelope(i as i64, 1, 1)).collect::<Vec<_>>();
+            let start = Instant::now();
+            let mut rows = super::MessageRows::from(data);
+            let build = start.elapsed();
+            let start = Instant::now();
+            for _ in 0..100 {
+                black_box(rows.iter().map(|e| e.id.0 as u64).collect::<Vec<_>>());
+            }
+            let rebuild = start.elapsed();
+            let start = Instant::now();
+            for _ in 0..100 {
+                drop(black_box(rows.key_at()));
+            }
+            let share = start.elapsed();
+            let marks = std::sync::Arc::new(rows.iter().step_by(2).map(|e| (e.id, 0)).collect());
+            let start = Instant::now();
+            let ids = rows.ordered_marks(&marks);
+            let select = start.elapsed();
+            assert_eq!(ids.len(), n / 2);
+            let start = Instant::now();
+            for _ in 0..101 {
+                black_box(&mut rows).reverse();
+            }
+            let reverse = start.elapsed();
+            let start = Instant::now();
+            let (cursor, removed) = rows.remove(&ids).unwrap();
+            assert_eq!(cursor, 1);
+            assert_eq!(removed.len(), n / 2);
+            assert_eq!(rows.len(), n / 2);
+            let bulk = start.elapsed();
+            let key_at = rows.key_at();
+            for i in 0..rows.len() {
+                let key = key_at(i);
+                assert_eq!(key as usize, n - i * 2);
+                assert_eq!(rows.position_of(MessageId(key as i64)), Some(i));
+            }
+            println!("rows={n} index={build:?} 100x rebuild={rebuild:?} share={share:?} select={select:?} 101x reverse={reverse:?} remove={bulk:?}");
+        }
+    }
+
+    #[test]
     fn deleting_moves_the_cursor_up_rather_than_onto_the_next_message() {
         // The replacement row is mail that has not been looked at yet.
         // Landing on it means the message after the one you threw away is
@@ -5876,7 +6027,7 @@ mod tests {
     #[test]
     fn a_move_is_offered_every_folder_but_the_one_it_is_in() {
         let boxes = [folder(1, 1, "INBOX"), folder(2, 1, "Archive"), folder(3, 1, "Spam")];
-        let mail = [envelope(10, 1, 1)];
+        let mail = super::MessageRows::from(vec![envelope(10, 1, 1)]);
         let accounts = [account(1, "Work")];
 
         let destinations = move_destinations(&boxes, &mail, &[MessageId(10)], &accounts);
@@ -5891,7 +6042,7 @@ mod tests {
         // mean uploading a copy under a different identity. An empty list is
         // the honest answer; a list that fails on use is not.
         let boxes = [folder(1, 1, "INBOX"), folder(2, 2, "INBOX")];
-        let mail = [envelope(10, 1, 1), envelope(11, 2, 2)];
+        let mail = super::MessageRows::from(vec![envelope(10, 1, 1), envelope(11, 2, 2)]);
         let accounts = [account(1, "Work"), account(2, "Home")];
 
         assert!(
@@ -5902,7 +6053,7 @@ mod tests {
     #[test]
     fn only_the_selections_own_account_is_offered() {
         let boxes = [folder(1, 1, "INBOX"), folder(2, 1, "Archive"), folder(3, 2, "Archive")];
-        let mail = [envelope(10, 1, 1)];
+        let mail = super::MessageRows::from(vec![envelope(10, 1, 1)]);
         let accounts = [account(1, "Work"), account(2, "Home")];
 
         let destinations = move_destinations(&boxes, &mail, &[MessageId(10)], &accounts);
@@ -5918,7 +6069,7 @@ mod tests {
     #[test]
     fn one_account_needs_no_account_label() {
         let boxes = [folder(1, 1, "INBOX"), folder(2, 1, "Archive")];
-        let mail = [envelope(10, 1, 1)];
+        let mail = super::MessageRows::from(vec![envelope(10, 1, 1)]);
         let accounts = [account(1, "Work")];
 
         let destinations = move_destinations(&boxes, &mail, &[MessageId(10)], &accounts);
@@ -5930,7 +6081,7 @@ mod tests {
         // Two messages from two folders: each is still somewhere the other one
         // could go, so excluding either would be wrong.
         let boxes = [folder(1, 1, "INBOX"), folder(2, 1, "Archive"), folder(3, 1, "Spam")];
-        let mail = [envelope(10, 1, 1), envelope(11, 1, 2)];
+        let mail = super::MessageRows::from(vec![envelope(10, 1, 1), envelope(11, 1, 2)]);
         let accounts = [account(1, "Work")];
 
         let destinations = move_destinations(&boxes, &mail, &[MessageId(10), MessageId(11)], &accounts);
@@ -5940,7 +6091,7 @@ mod tests {
     #[test]
     fn nothing_selected_offers_nothing() {
         let boxes = [folder(1, 1, "INBOX"), folder(2, 1, "Archive")];
-        assert!(move_destinations(&boxes, &[], &[], &[account(1, "Work")]).is_empty());
+        assert!(move_destinations(&boxes, &Default::default(), &[], &[account(1, "Work")]).is_empty());
     }
 
     #[test]
@@ -6004,7 +6155,7 @@ mod tests {
 
     #[test]
     fn a_message_reached_from_elsewhere_is_found_on_its_own_row() {
-        let rows = [envelope(1, 1, 1), envelope(2, 1, 1)];
+        let rows = super::MessageRows::from(vec![envelope(1, 1, 1), envelope(2, 1, 1)]);
         assert_eq!(row_for(&rows, MessageId(2)), Some(1));
         assert_eq!(row_for(&rows, MessageId(9)), None);
     }
@@ -6021,7 +6172,7 @@ mod tests {
             unread: 0,
             participants: Vec::new(),
         });
-        let rows = [envelope(1, 1, 1), newest];
+        let rows = super::MessageRows::from(vec![envelope(1, 1, 1), newest]);
 
         assert_eq!(row_for(&rows, MessageId(4)), Some(1));
     }

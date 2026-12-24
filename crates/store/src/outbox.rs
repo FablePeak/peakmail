@@ -384,6 +384,26 @@ mod tests {
     }
 
     #[test]
+    fn bulk_flags_keep_each_messages_bits_and_skip_missing_rows() {
+        let (store, account, inbox, _, first) = store();
+        store.ingest(&[IncomingMessage {
+            account_id: account,
+            mailbox_id: inbox,
+            uid: Some(43),
+            rfc_message_id: "<two@example.com>".into(),
+            date: 1_700_000_001,
+            ..Default::default()
+        }]).unwrap();
+        let second = store.envelopes(crate::Scope::Mailbox(inbox), &Default::default(), 10).unwrap()[0].id;
+        store.set_flags(first, Flags(Flags::FLAGGED | Flags::ANSWERED)).unwrap();
+        store.change_flags_batch(&[first, MessageId(-1), second], Flags::SEEN, Flags::ANSWERED).unwrap();
+        let ops = claim(&store, account);
+        assert_eq!(ops.len(), 2);
+        assert!(ops.iter().any(|op| op.uid == 42 && op.kind == OpKind::Flags(Flags(Flags::SEEN | Flags::FLAGGED))));
+        assert!(ops.iter().any(|op| op.uid == 43 && op.kind == OpKind::Flags(Flags(Flags::SEEN))));
+    }
+
+    #[test]
     fn the_folder_a_message_is_in_can_be_asked_for() {
         let (store, _, inbox, archive, id) = store();
         assert_eq!(store.mailbox_of(id).unwrap(), Some(inbox));

@@ -409,10 +409,7 @@ pub(super) fn set_focused(window: WindowId, handle: Option<FocusHandle>) {
         k.focused = handle;
         (!same).then_some(k.changed)
     });
-    if let Some(changed) = changed
-        && changed.try_get().is_some()
-    {
-        changed.update(|v| *v += 1);
+    if let Some(changed) = changed {
         run_soon(move |app| {
             if let Some(slot) = app.windows.get(&window.0) {
                 let versions = match is_paned(window) {
@@ -421,6 +418,9 @@ pub(super) fn set_focused(window: WindowId, handle: Option<FocusHandle>) {
                 };
                 app.defer(move |_| {
                     spawn_local(async move {
+                        if changed.try_get().is_some() {
+                            changed.update(|v| *v += 1);
+                        }
                         for version in versions {
                             if version.try_get().is_some() {
                                 version.update(|v| *v += 1);
@@ -632,11 +632,15 @@ fn content(id: WindowId, changed: Signal<u64>) -> AnyElement {
         let width = watched.state().map_or(0., |state| state.bounds.size.width.0);
         let now = Surroundings { width, dark: element::dark() };
         if last.replace(Some(now)) != Some(now) {
-            run_soon(move |app| {
-                for watcher in WATCHERS.with(|w| w.borrow().clone()) {
-                    watcher(app, now);
-                }
-            });
+            // Watchers can invalidate panes. Deliver the change after this
+            // effect so it cannot re-enter the graph it is reading.
+            spawn_local(async move {
+                with_app(|app| {
+                    for watcher in WATCHERS.with(|w| w.borrow().clone()) {
+                        watcher(app, now);
+                    }
+                });
+            }).detach();
         }
     });
 

@@ -188,6 +188,11 @@ pub(super) fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     let mut lent = Lent(Some(APP.with(|slot| slot.borrow_mut().take())?));
     let app = lent.0.as_mut().expect("just put there");
     let out = f(app);
+    // Binding a recycled cell normally reads state without emitting any
+    // effects. Don't walk the windows and pane registry for every such row.
+    if app.effects.is_empty() {
+        return Some(out);
+    }
     let redraw = app.flush();
     let mut versions = Vec::new();
     for (id, slot) in &app.windows {

@@ -104,7 +104,22 @@ pub const SEED: u64 = 0x5EED;
 pub fn create(
     path: &std::path::Path,
     count: usize,
+    progress: impl FnMut(usize),
+) -> Result<(Store, usize)> {
+    create_demo(path, count, progress, false)
+}
+
+/// Like `create`, replacing the demo files, but every message lands in the
+/// first inbox so the requested count is also the size of the list.
+pub fn create_scroll_demo(path: &std::path::Path, count: usize) -> Result<(Store, usize)> {
+    create_demo(path, count, |_| {}, true)
+}
+
+fn create_demo(
+    path: &std::path::Path,
+    count: usize,
     mut progress: impl FnMut(usize),
+    single_inbox: bool,
 ) -> Result<(Store, usize)> {
     let book_path = crate::book::Book::path_beside(path);
     for file in [path, book_path.as_path()] {
@@ -118,7 +133,7 @@ pub fn create(
     // people to be built from — and so a demo that adds Clients later finds
     // it full.
     store.set_people_index(true)?;
-    populate_with_progress(&store, count, SEED, &mut progress)?;
+    populate_folders(&store, count, SEED, &mut progress, single_inbox)?;
 
     let book = crate::book::Book::open(&book_path)?;
     let clients = populate_book(&store, &book)?;
@@ -138,6 +153,16 @@ pub fn populate_with_progress(
     count: usize,
     seed: u64,
     progress: &mut dyn FnMut(usize),
+) -> Result<Vec<AccountId>> {
+    populate_folders(store, count, seed, progress, false)
+}
+
+fn populate_folders(
+    store: &Store,
+    count: usize,
+    seed: u64,
+    progress: &mut dyn FnMut(usize),
+    single_inbox: bool,
 ) -> Result<Vec<AccountId>> {
     let mut rng = Rng(seed | 1);
 
@@ -172,6 +197,9 @@ pub fn populate_with_progress(
         }
     }
 
+    if single_inbox {
+        destinations.truncate(1);
+    }
     // Weighted pick, so the inbox holds most of the mail like a real account.
     let total_weight: u32 = destinations.iter().map(|(_, _, _, w)| w).sum();
 

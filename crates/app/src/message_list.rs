@@ -10,14 +10,13 @@
 //! `Envelope` the store handed us — and the heading a row carries is worked
 //! out from that message and the one above it.
 
-use std::rc::Rc;
-use std::sync::Arc;
-
 use crate::ui::prelude::*;
 use crate::ui::{
-    AnyElement, App, ClickEvent, Context, Div, FontWeight, ListHandle, SharedString, StyleRefinement,
-    Window, div, px, svg, virtual_list,
+    AnyElement, App, ClickEvent, Context, Div, FontWeight, ListHandle, SharedString,
+    StyleRefinement, Window, div, px, svg, virtual_list_by_key,
 };
+use crate::ui::{pane, panes};
+use nsh_core::element::dynamic;
 use peakmail_core::Envelope;
 
 use crate::{
@@ -28,6 +27,34 @@ use crate::{
     theme::{Theme, ThemeAccess, tokens},
     workspace::Workspace,
 };
+
+/// The list header can change independently of its cells. NSH compares
+/// these inputs on a pane refresh. Cursor-only changes use touch_rows.
+#[derive(PartialEq)]
+struct RowInputs {
+    revision: u64,
+    selected: usize,
+    focused: bool,
+    width: f32,
+    appearance: crate::settings::MessageList,
+    theme: crate::theme::ThemeId,
+    vietnamese: bool,
+    day: i64,
+}
+
+// Re-supplying even an unchanged NSH list remakes all of its live cells.
+// Give it its own component so a header or toolbar redraw never reaches it.
+pub(crate) struct MountedList {
+    inputs: RowInputs,
+    background: crate::ui::Hsla,
+    list: Option<crate::ui::VirtualList>,
+}
+
+impl PartialEq for MountedList {
+    fn eq(&self, other: &Self) -> bool {
+        self.inputs == other.inputs
+    }
+}
 
 /// The things every visible row needs that are the same for all of them.
 struct RowContext<'a> {
@@ -78,63 +105,36 @@ fn one_line(element: crate::ui::Div) -> crate::ui::Div {
 /// One or two letters to stand for a sender: the first of the first word and
 /// of the last.
 fn initials(name: &str) -> String {
-    let mut words = name
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty());
+    let mut words = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
     let first = words.next().and_then(|w| w.chars().next());
     let last = words.last().and_then(|w| w.chars().next());
     first.into_iter().chain(last).flat_map(char::to_uppercase).collect()
 }
 
 impl Workspace {
+    /// Mount once. Toolbar, empty state and footer update independently of
+    /// the recycling pool. A fresh NSH list would rebind every live cell.
     pub(crate) fn render_message_list(
         &mut self,
-        theme: &Theme,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
-        let count = self.envelopes.len();
-        // What a drag of a marked row carries, gathered once rather than by
-        // every row.
-        self.drag_selection = Arc::new(self.selection());
-
-        let list = (count > 0).then(|| {
-            let workspace = cx.weak_entity();
-            let keys: Rc<Vec<u64>> =
-                Rc::new(self.envelopes.iter().map(|e| e.id.0 as u64).collect());
-            let handle: ListHandle = self.list_scroll.clone();
-            virtual_list(
-                &handle,
-                keys,
-                f32::from(self.settings.messages.row_height()),
-                move |index, app: &mut App| {
-                    let Some(workspace) = workspace.upgrade() else {
-                        return div().into_any_element();
-                    };
-                    workspace.update(app, |this, cx| this.render_row_at(index, cx))
-                },
-            )
-            .flex_1()
-            .min_h_0()
-        });
-
+        let inputs = self.row_inputs;
+        let header = pane(self, window, cx, panes::LIST, Self::list_pane);
         div()
             .flex()
             .flex_col()
-            .w(px(self.list_width()))
+            .w(move || px(inputs.with(|v| v.as_ref().unwrap().inputs.width)))
             .flex_shrink_0()
             .h_full()
             .overflow_hidden()
             .rounded(px(tokens::PANE_RADIUS))
-            .bg(theme.background)
-            .child(self.render_list_header(theme, cx))
-            .children(self.render_label_bar(theme, cx))
-            .children(self.render_follow_ups(theme, cx))
+            .bg(move || inputs.with(|v| v.as_ref().unwrap().background))
+            .child(header)
             .child(
                 div()
                     .key_context("MessageList")
                     .track_focus(&self.list_focus)
-                    // Clicking the list takes the keyboard back from the
-                    // sidebar, which takes it when clicked in.
                     .on_mouse_down(
                         crate::ui::MouseButton::Left,
                         cx.listener(|this, _, window, _| window.focus(&this.list_focus)),
@@ -143,10 +143,71 @@ impl Workspace {
                     .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .when(count == 0, |this| this.child(self.render_empty_state(theme)))
-                    .children(list)
-                    .children(self.render_load_older(theme, cx)),
+                    .child(dynamic(move || inputs.with(|v| v.as_ref()?.list.clone())))
+                    .child(pane(self, window, cx, panes::LIST, Self::list_footer_pane)),
             )
+    }
+
+    fn list_footer_pane(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let theme = cx.theme().clone();
+        let mut parts = Vec::new();
+        if self.envelopes.is_empty() {
+            parts.push(self.render_empty_state(&theme).into_any_element());
+        }
+        if let Some(older) = self.render_load_older(&theme, cx) {
+            parts.push(older.into_any_element());
+        }
+        parts
+    }
+
+    pub(crate) fn list_header_pane(
+        &mut self,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let theme = cx.theme().clone();
+        let count = self.envelopes.len();
+        let now = now_seconds();
+        let state = RowInputs {
+            revision: self.row_revision,
+            selected: self.selected,
+            focused: self.list_focus.is_focused(&Window::drawing()),
+            width: self.list_width(),
+            appearance: self.settings.messages.clone(),
+            theme: theme.id,
+            vietnamese: crate::i18n::is_vietnamese(),
+            day: (now + local_offset(now)).div_euclid(86_400),
+        };
+        if !self.row_inputs.with_untracked(|old| old.as_ref().is_some_and(|m| m.inputs == state)) {
+            let list = (count > 0).then(|| {
+                let workspace = cx.weak_entity();
+                let handle: ListHandle = self.list_scroll.clone();
+                virtual_list_by_key(
+                    &handle,
+                    count,
+                    self.envelopes.key_at(),
+                    f32::from(self.settings.messages.row_height()),
+                    move |index, app: &mut App, defer| {
+                        let Some(workspace) = workspace.upgrade() else {
+                            return div().into_any_element();
+                        };
+                        workspace.update(app, |this, cx| this.render_row_at(index, cx, defer))
+                    },
+                )
+                .independent()
+                .flex_1()
+                .min_h_0()
+            });
+            self.row_inputs.set(Some(MountedList {
+                inputs: state,
+                background: theme.background,
+                list,
+            }));
+        }
+        let mut parts = vec![self.render_list_header(&theme, cx).into_any_element()];
+        parts.extend(self.render_label_bar(&theme, cx));
+        parts.extend(self.render_follow_ups(&theme, cx));
+        parts
     }
 
     /// The foot of the list: how much of this folder is here, and a way to
@@ -181,20 +242,15 @@ impl Workspace {
                 .border_t_1()
                 .border_color(theme.border_subtle)
                 .text_size(theme.small_text_size)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(theme.text_faint)
-                        .child(SharedString::from(trf(
-                            "{here} of {total} here",
-                            &[
-                                ("here", &grouped(here as usize)),
-                                ("total", &grouped((here + missing) as usize)),
-                            ],
-                        ))),
-                )
+                .child(div().flex_1().min_w_0().truncate().text_color(theme.text_faint).child(
+                    SharedString::from(trf(
+                        "{here} of {total} here",
+                        &[
+                            ("here", &grouped(here as usize)),
+                            ("total", &grouped((here + missing) as usize)),
+                        ],
+                    )),
+                ))
                 .child(
                     div()
                         .id("load-older")
@@ -211,11 +267,9 @@ impl Workspace {
                         .when(filling, |s| s.text_color(theme.text_faint))
                         .child(match filling {
                             true => tr("Downloading\u{2026}").to_string(),
-                            false => trn(
-                                missing.min(1_000) as usize,
-                                "Load {n} older",
-                                "Load {n} older",
-                            ),
+                            false => {
+                                trn(missing.min(1_000) as usize, "Load {n} older", "Load {n} older")
+                            }
                         }),
                 ),
         )
@@ -223,7 +277,11 @@ impl Workspace {
 
     /// The bar above the list: how many messages it holds, and — above the
     /// date column it controls — which way they run.
-    fn render_list_header(&self, theme: &Theme, cx: &mut Context<Self>) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
+    fn render_list_header(
+        &self,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
         let count = self.envelopes.len();
         let filter = self.filter;
         let searching = !self.search_text.trim().is_empty();
@@ -246,47 +304,42 @@ impl Workspace {
             .flex_shrink_0()
             .border_b_1()
             .border_color(theme.border_subtle)
-            .child(
-                div()
-                    .flex()
-                    .flex_shrink_0()
-                    .h_full()
-                    .gap_3()
-                    .children(tabs.into_iter().map(|tab| {
-                        let on = tab == filter;
-                        let label: SharedString = match tab {
-                            // The settings pane names the star.
-                            crate::workspace::Filter::Priority => {
-                                format!("{} {}", crate::priority::PRIORITY, tab.label()).into()
-                            }
-                            _ => tab.label().into(),
-                        };
-                        div()
-                            .id(("filter-tab", tab as usize))
-                            .flex()
-                            .items_center()
-                            .h_full()
-                            .relative()
-                            .cursor_pointer()
-                            .text_color(if on { theme.text } else { theme.text_muted })
-                            .when(on, |s| s.font_weight(FontWeight::SEMIBOLD))
-                            .hover(|s| s.text_color(theme.text))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                window.focus(&this.list_focus);
-                                this.set_filter(tab, cx)
-                            }))
-                            .child(label)
-                            .children(on.then(|| {
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .right_0()
-                                    .bottom_0()
-                                    .h(px(2.))
-                                    .bg(theme.accent)
-                            }))
-                    })),
-            )
+            .child(div().flex().flex_shrink_0().h_full().gap_3().children(tabs.into_iter().map(
+                |tab| {
+                    let on = tab == filter;
+                    let label: SharedString = match tab {
+                        // The settings pane names the star.
+                        crate::workspace::Filter::Priority => {
+                            format!("{} {}", crate::priority::PRIORITY, tab.label()).into()
+                        }
+                        _ => tab.label().into(),
+                    };
+                    div()
+                        .id(("filter-tab", tab as usize))
+                        .flex()
+                        .items_center()
+                        .h_full()
+                        .relative()
+                        .cursor_pointer()
+                        .text_color(if on { theme.text } else { theme.text_muted })
+                        .when(on, |s| s.font_weight(FontWeight::SEMIBOLD))
+                        .hover(|s| s.text_color(theme.text))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            window.focus(&this.list_focus);
+                            this.set_filter(tab, cx)
+                        }))
+                        .child(label)
+                        .children(on.then(|| {
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .bottom_0()
+                                .h(px(2.))
+                                .bg(theme.accent)
+                        }))
+                },
+            )))
             .children(self.render_scan_switch(theme, cx))
             .child(div().flex_1())
             // How many rows, which are not always messages: with grouping on,
@@ -336,15 +389,20 @@ impl Workspace {
 
         // The manifest's glyph, else the title's first letter — something to
         // tell the button apart by, with the title itself on hover.
-        let glyph: SharedString = match scan.glyph.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
-            Some(glyph) => glyph.to_string().into(),
-            None => scan.title.chars().next().map(String::from).unwrap_or_default().into(),
-        };
+        let glyph: SharedString =
+            match scan.glyph.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
+                Some(glyph) => glyph.to_string().into(),
+                None => scan.title.chars().next().map(String::from).unwrap_or_default().into(),
+            };
         let tip: SharedString = match on {
-            true => trf("{title} is on \u{2014} click to turn it off here", &[("title", &scan.title)])
-                .into(),
-            false => trf("Turn on {title} for this mailbox", &[("title", &scan.title.to_lowercase())])
-                .into(),
+            true => {
+                trf("{title} is on \u{2014} click to turn it off here", &[("title", &scan.title)])
+                    .into()
+            }
+            false => {
+                trf("Turn on {title} for this mailbox", &[("title", &scan.title.to_lowercase())])
+                    .into()
+            }
         };
         Some(
             crate::chrome::toggle_button("scan-switch", glyph, tip, on, theme)
@@ -397,7 +455,8 @@ impl Workspace {
             .border_b_1()
             .border_color(theme.border_subtle);
 
-        let chosen = self.label_filter.as_ref().filter(|(e, _)| *e == extension).map(|(_, f)| f.clone());
+        let chosen =
+            self.label_filter.as_ref().filter(|(e, _)| *e == extension).map(|(_, f)| f.clone());
         bar = bar.child(
             chip("label-all".into(), tr("All").into(), chosen.is_none())
                 .on_click(cx.listener(|this, _, _, cx| this.set_label_filter(None, cx))),
@@ -417,10 +476,14 @@ impl Workspace {
             };
             let wanted = (extension.clone(), filter.clone());
             bar = bar.child(
-                chip(format!("label-{filter}").into(), format!("{title} {}", grouped(*count)), is_chosen)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_label_filter(Some(wanted.clone()), cx)
-                    })),
+                chip(
+                    format!("label-{filter}").into(),
+                    format!("{title} {}", grouped(*count)),
+                    is_chosen,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_label_filter(Some(wanted.clone()), cx)
+                })),
             );
         }
 
@@ -440,7 +503,10 @@ impl Workspace {
         Some(bar.into_any_element())
     }
 
-    fn render_empty_state(&self, theme: &Theme) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
+    fn render_empty_state(
+        &self,
+        theme: &Theme,
+    ) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
         let searching = !self.search_text.trim().is_empty();
         let (title, hint) = if searching {
             (tr("No matches"), tr("Try fewer words, or narrow with an operator"))
@@ -453,7 +519,9 @@ impl Workspace {
             (tr("No mail yet"), tr("Your mail shows here once an account is added"))
         } else {
             match self.filter {
-                crate::workspace::Filter::Unread => (tr("All caught up"), tr("Nothing unread here")),
+                crate::workspace::Filter::Unread => {
+                    (tr("All caught up"), tr("Nothing unread here"))
+                }
                 crate::workspace::Filter::Flagged => (tr("Nothing flagged"), tr("Press f to flag")),
                 crate::workspace::Filter::All => (tr("Empty"), tr("No messages in this mailbox")),
                 crate::workspace::Filter::Priority => (
@@ -478,45 +546,34 @@ impl Workspace {
                     .text_color(theme.text)
                     .child(title),
             )
-            .child(
-                div()
-                    .text_size(theme.small_text_size)
-                    .text_color(theme.text_faint)
-                    .child(hint),
-            )
+            .child(div().text_size(theme.small_text_size).text_color(theme.text_faint).child(hint))
             // A search that found nothing is the moment the operators are
             // worth knowing about, and the only moment there is room to say
             // so. They come from the parser's own list, so this cannot drift
             // from what the search box actually understands.
             .children(searching.then(|| {
-                div()
-                    .mt_4()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .text_size(theme.small_text_size)
-                    .children(peakmail_store::search::OPERATORS.iter().map(
-                        |(operator, meaning)| {
-                            div()
-                                .flex()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .w(px(112.))
-                                        .flex_shrink_0()
-                                        .font_family(theme.mono_font)
-                                        .text_color(theme.text_muted)
-                                        .child(*operator),
-                                )
-                                .child(div().text_color(theme.text_faint).child(tr(meaning)))
-                        },
-                    ))
+                div().mt_4().flex().flex_col().gap_1().text_size(theme.small_text_size).children(
+                    peakmail_store::search::OPERATORS.iter().map(|(operator, meaning)| {
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w(px(112.))
+                                    .flex_shrink_0()
+                                    .font_family(theme.mono_font)
+                                    .text_color(theme.text_muted)
+                                    .child(*operator),
+                            )
+                            .child(div().text_color(theme.text_faint).child(tr(meaning)))
+                    }),
+                )
             }))
     }
 
     /// The row at `index`, with the date heading over it when it is the first
     /// under one.
-    fn render_row_at(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row_at(&mut self, index: usize, cx: &mut Context<Self>, defer: bool) -> AnyElement {
         let Some(envelope) = self.envelopes.get(index) else {
             return div().h(self.settings.messages.row_height()).into_any_element();
         };
@@ -530,13 +587,21 @@ impl Workspace {
             .is_none_or(|above| group(above.date) != here)
             .then_some(here);
 
+        if defer {
+            // Preserve the exact measured extent so headings never shift
+            // the scroll position when the rest of a jump settles.
+            let row = self.settings.messages.row_height().0;
+            let extra = if heading.is_some() { HEADING_HEIGHT } else { 0. };
+            return div().h(px(row + extra)).w_full().into_any_element();
+        }
+        #[cfg(debug_assertions)]
+        crate::scroll_stress::row();
         let row_cx = RowContext {
             now,
             list_focused: self.list_focus.is_focused(&Window::drawing()),
             theme: &theme,
         };
-        let envelope = envelope.clone();
-        let row = self.render_row(index, &envelope, &row_cx, cx);
+        let row = self.render_row(index, envelope, &row_cx, cx);
         div()
             .flex()
             .flex_col()
@@ -574,7 +639,7 @@ impl Workspace {
         // Everything common to both shapes: the hit target, the selection
         // background, and the fixed height.
         let row = div()
-            .id(index)
+            .row_test_id(index)
             .w_full()
             .h(settings.row_height())
             .overflow_hidden()
@@ -601,7 +666,7 @@ impl Workspace {
             }));
 
         // Filing by dragging onto a folder is the gesture people arrive with.
-        let row = match self.drag_payload(index, &self.drag_selection) {
+        let row = match self.drag_payload(index) {
             Some(payload) => row.drag_preview(drag_pill(&payload.label, theme)).on_drag(payload),
             None => row,
         };
@@ -619,20 +684,19 @@ impl Workspace {
 
         // The bar that says unread, at the very left edge, and a mark that the
         // keyboard is on this row.
-        let row = row
-            .children(
-                (envelope.any_unread() && (settings.density == Density::Detail
-                    || settings.columns.shows(Column::Unread)))
-                .then(|| {
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top_0()
-                        .bottom_0()
-                        .w(px(tokens::UNREAD_BAR))
-                        .bg(theme.unread)
-                }),
-            );
+        let row = row.children(
+            (envelope.any_unread()
+                && (settings.density == Density::Detail || settings.columns.shows(Column::Unread)))
+            .then(|| {
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(tokens::UNREAD_BAR))
+                    .bg(theme.unread)
+            }),
+        );
 
         match settings.density {
             Density::Slim => {
@@ -708,21 +772,17 @@ fn slim_row(
         .children(columns.shows(Column::Attachments).then(|| {
             // A fixed slot whether or not this message has one, so the date
             // stays in the same place down the whole list.
-            div()
-                .w(px(ATTACHMENT_WIDTH))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .children(envelope.has_attachments.then(|| {
-                    svg()
-                        .path(crate::icons::PAPERCLIP)
-                        .size(px(12.))
-                        .text_color(theme.text_faint)
-                }))
+            div().w(px(ATTACHMENT_WIDTH)).flex_shrink_0().flex().items_center().children(
+                envelope.has_attachments.then(|| {
+                    svg().path(crate::icons::PAPERCLIP).size(px(12.)).text_color(theme.text_faint)
+                }),
+            )
         }))
-        .children(columns.shows(Column::Date).then(|| {
-            timestamp(envelope, now, theme).w(px(DATE_WIDTH)).flex_shrink_0()
-        }))
+        .children(
+            columns
+                .shows(Column::Date)
+                .then(|| timestamp(envelope, now, theme).w(px(DATE_WIDTH)).flex_shrink_0()),
+        )
 }
 
 /// The subject as a row shows it.
@@ -736,9 +796,7 @@ fn subject(envelope: &Envelope) -> SharedString {
 
 /// The flag on a flagged row: the toolbar's mark, in the flag colour.
 fn flag_icon(color: crate::ui::Hsla) -> crate::ui::Div {
-    div()
-        .flex_shrink_0()
-        .child(svg().path(crate::icons::FLAG).size(px(12.)).text_color(color))
+    div().flex_shrink_0().child(svg().path(crate::icons::FLAG).size(px(12.)).text_color(color))
 }
 
 /// The little arrow that says this message has been dealt with.
@@ -942,9 +1000,7 @@ fn detail_row(
                                 .flex_shrink_0()
                                 .text_color(quiet)
                         }))
-                        .children(
-                            envelope.flags.is_flagged().then(|| flag_icon(theme.icon_flag)),
-                        ),
+                        .children(envelope.flags.is_flagged().then(|| flag_icon(theme.icon_flag))),
                 )
                 // Line two: the subject, how many messages carry it, and when.
                 .child(
