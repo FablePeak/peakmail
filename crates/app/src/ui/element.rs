@@ -11,6 +11,7 @@ use nsh_core::element::{
 };
 use nsh_core::geometry::{Points, px};
 
+use super::enter::Enter;
 use super::window::{self, Entry, WindowId};
 use super::{Action, App, FocusHandle, Window, app};
 
@@ -115,6 +116,10 @@ enum Listen {
     Down(Option<MouseButton>, Handler<MouseDownEvent>),
     Up(Option<MouseButton>, Handler<MouseUpEvent>),
     Move(Handler<MouseMoveEvent>),
+    /// The pointer came over it, or left.
+    Hover(Rc<dyn Fn(bool)>),
+    /// The same, saying where, and lent the app.
+    HoverAt(Handler<Option<Position>>),
     Drag(nsh_core::drag::DragValue),
     Drop(Rc<dyn Fn(&nsh_core::drag::DragValue, &mut Window, &mut App) -> bool>),
     /// Files from the desktop were let go here.
@@ -130,10 +135,20 @@ enum Scrolls {
     Across,
 }
 
+/// How long a colour takes to follow the pointer, in milliseconds.
+const HOVER_MS: f32 = 90.;
+
 /// A box of other elements.
 pub struct Div {
     style: StyleRefinement,
     hover: Option<StyleRefinement>,
+    pressed: Option<StyleRefinement>,
+    /// The name it comes in and goes under, and how; see [`Div::enters`].
+    enters: Option<(&'static str, Enter)>,
+    /// Its colours change at once; see [`Div::still`].
+    still: bool,
+    /// Moves the window when dragged; see [`Div::drags_window`].
+    drags_window: bool,
     children: Vec<Child>,
     /// The most lines its own words take.
     clamp: Option<u32>,
@@ -155,6 +170,10 @@ pub fn div() -> Div {
     Div {
         style: StyleRefinement::default(),
         hover: None,
+        pressed: None,
+        enters: None,
+        still: false,
+        drags_window: false,
         children: Vec::new(),
         clamp: None,
         preview: None,
@@ -318,6 +337,34 @@ impl Div {
         self
     }
 
+    /// What it looks like while the button is down on it.
+    pub fn pressed(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self {
+        self.pressed = Some(f(StyleRefinement::default()));
+        self
+    }
+
+    /// Has it move in when it opens and fade when it closes. `name` tells it
+    /// from what else floats over the same window.
+    pub fn enters(mut self, name: &'static str, how: Enter) -> Self {
+        self.enters = Some((name, how));
+        self
+    }
+
+    /// Changes its colours at once rather than fading them. For the rows of a
+    /// list that scrolls: a row there is given another message as it comes
+    /// into view, and would fade from the look of the one it had.
+    /// Dragging it moves the window, as a title bar does. What can be pressed
+    /// inside it still can.
+    pub fn drags_window(mut self) -> Self {
+        self.drags_window = true;
+        self
+    }
+
+    pub fn still(mut self) -> Self {
+        self.still = true;
+        self
+    }
+
     pub fn key_context(mut self, context: &'static str) -> Self {
         self.context = Some(context);
         self
@@ -405,6 +452,24 @@ impl Div {
         f: impl Fn(&MouseMoveEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.listen.push(Listen::Move(Rc::new(f)));
+        self
+    }
+
+    /// Calls `f` with `true` when the pointer comes over it and `false` when
+    /// it leaves. It runs as it happens and is not lent the app, so that
+    /// moving down a list costs a signal and no more.
+    pub fn on_hover(mut self, f: impl Fn(bool) + 'static) -> Self {
+        self.listen.push(Listen::Hover(Rc::new(f)));
+        self
+    }
+
+    /// Calls `f` with where the pointer is when it comes over it, and with
+    /// nothing when it leaves.
+    pub fn on_hover_at(
+        mut self,
+        f: impl Fn(&Option<Position>, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.listen.push(Listen::HoverAt(Rc::new(f)));
         self
     }
 
@@ -510,6 +575,24 @@ where
                     let f = f.clone();
                     app::run_soon(move |app| f(&event, &mut Window::new(id), app));
                 });
+            }
+            Listen::Hover(f) => {
+                let left = f.clone();
+                native = native
+                    .on_mouse_enter(move |_: &element::MouseEvent| f(true))
+                    .on_mouse_leave(move |_: &element::MouseEvent| left(false));
+            }
+            Listen::HoverAt(f) => {
+                let left = f.clone();
+                native = native
+                    .on_mouse_enter(move |e: &element::MouseEvent| {
+                        let (f, at) = (f.clone(), at(e.page_position));
+                        app::run_soon(move |app| f(&Some(at), &mut Window::new(id), app));
+                    })
+                    .on_mouse_leave(move |_: &element::MouseEvent| {
+                        let f = left.clone();
+                        app::run_soon(move |app| f(&None, &mut Window::new(id), app));
+                    });
             }
             Listen::Drag(value) => native = native.drag_value(value),
             Listen::Over(wanted, f) => {
@@ -617,7 +700,7 @@ fn tooltip_box(words: SharedString) -> AnyElement {
         .max_w(px(360.))
         .px(px(8.))
         .py(px(4.))
-        .rounded(px(4.))
+        .rounded(px(6.))
         .bg(nsh_core::color::rgb(0x2b2b2b))
         .text_color(nsh_core::color::rgb(0xffffff))
         .text_size(px(12.))
@@ -638,7 +721,12 @@ impl IntoElement for Div {
             self.element = Some(focus.element());
         }
         let hover = self.hover.take();
-        let style = self.style;
+        let pressed = self.pressed.take();
+        let mut style = self.style;
+        if !self.still && (hover.is_some() || pressed.is_some()) {
+            style = style.transition().duration(HOVER_MS).ease_out();
+        }
+        let motion = self.enters.map(|(name, how)| super::enter::motion(window::drawing_part(), name, how));
         let tooltip = self.tooltip;
         let key = self.key;
         let test_id = self.test_id;
@@ -684,6 +772,12 @@ impl IntoElement for Div {
                 if let Some(hover) = hover {
                     native = native.hover(move |_| hover);
                 }
+                if let Some(pressed) = pressed {
+                    native = native.active(move |_| pressed);
+                }
+                if let Some(motion) = &motion {
+                    native = native.bind_motion(motion);
+                }
                 if let Some(key) = key {
                     native = native.key(key);
                 }
@@ -704,6 +798,9 @@ impl IntoElement for Div {
                 }
                 if let Some(preview) = preview {
                     native = native.drag_preview(preview);
+                }
+                if self.drags_window {
+                    native = native.window_drag(true);
                 }
                 if selectable {
                     native = native.selectable(true);

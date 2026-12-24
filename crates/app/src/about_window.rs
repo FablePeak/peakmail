@@ -200,6 +200,7 @@ pub fn open(workspace: Entity<Workspace>, cx: &mut App) {
         min_size: None,
         position: None,
         maximized: false,
+        title_bar: None,
         fixed: true,
     };
 

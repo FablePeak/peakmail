@@ -11,7 +11,7 @@
 
 use crate::ui::prelude::*;
 use crate::ui::{
-    AnyElement, Context, Entity, FontWeight, SharedString, Subscription, Window, div, px,
+    AnyElement, Context, Entity, SharedString, Subscription, Window, div, px,
 };
 use peakmail_core::{folder_name, AccountId, MailboxId, MailboxRole};
 use peakmail_net::{Config, FolderOp};
@@ -20,6 +20,7 @@ use peakmail_store::Scope;
 use crate::{
     activity::ActivityKind,
     i18n::{tr, trf, trn},
+    popup::{self, ButtonKind},
     text_input::TextInput,
     theme::{Theme, tokens},
     workspace::Workspace,
@@ -376,55 +377,27 @@ impl Workspace {
         let busy = prompt.busy;
 
         Some(
-            div()
-                .id("folder-prompt-scrim")
-                .absolute()
-                .inset_0()
+            popup::scrim("folder-prompt-scrim", theme)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.close_folder_prompt(window, cx);
                 }))
-                .flex()
-                .flex_col()
-                .items_center()
                 .pt(px(140.))
-                .bg(theme.scrim)
                 .child(
-                    div()
-                        .id("folder-prompt")
+                    popup::sheet("folder-prompt", theme)
                         .w(px(420.))
-                        .p_4()
-                        .flex()
-                        .flex_col()
+                        .p_5()
                         .gap_3()
-                        .rounded(px(tokens::PANE_RADIUS))
-                        .shadow_lg()
-                        .bg(theme.elevated)
-                        .border_1()
-                        .border_color(theme.border)
-                        // The modal takes its own clicks so the scrim does
-                        // not close it out from under the caret.
-                        .occlude()
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.text)
-                                .child(SharedString::from(title)),
-                        )
+                        .child(popup::sheet_title(title, theme))
                         .children((!detail.is_empty()).then(|| {
                             div()
-                                .text_size(theme.small_text_size)
-                                .text_color(if destructive {
-                                    theme.red
-                                } else {
-                                    theme.text_muted
-                                })
+                                .text_color(theme.text_muted)
                                 .child(SharedString::from(detail))
                         }))
                         .children(prompt.input.as_ref().map(|input| {
                             div()
                                 .px_2p5()
                                 .py_1p5()
-                                .rounded_md()
+                                .rounded(px(tokens::CONTROL_RADIUS))
                                 .bg(theme.background)
                                 .border_1()
                                 .border_color(theme.focus_ring)
@@ -437,34 +410,29 @@ impl Workspace {
                                 .child(SharedString::from(error.clone()))
                         }))
                         .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_3()
-                                .child(
+                            popup::sheet_buttons()
+                                .children(busy.then(|| {
                                     div()
+                                        .flex_1()
                                         .text_size(theme.small_text_size)
                                         .text_color(theme.text_faint)
-                                        .child(if busy {
-                                            tr("Talking to the server\u{2026}")
-                                        } else {
-                                            tr("enter to confirm \u{00b7} escape to cancel")
-                                        }),
+                                        .child(tr("Talking to the server\u{2026}"))
+                                }))
+                                .child(
+                                    popup::button("folder-prompt-cancel", theme, ButtonKind::Secondary)
+                                        .tooltip("Esc")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_folder_prompt(window, cx);
+                                        }))
+                                        .child(tr("Cancel")),
                                 )
                                 .child(
-                                    div()
-                                        .id("folder-prompt-confirm")
-                                        .px_3()
-                                        .py_1()
-                                        .rounded_md()
-                                        .cursor_pointer()
-                                        .bg(if destructive { theme.red } else { theme.primary })
-                                        .text_color(if destructive {
-                                            theme.text_on_accent
-                                        } else {
-                                            theme.on_primary
-                                        })
+                                    popup::button(
+                                        "folder-prompt-confirm",
+                                        theme,
+                                        if destructive { ButtonKind::Destructive } else { ButtonKind::Primary },
+                                    )
+                                        .tooltip("Enter")
                                         .when(busy, |s| s.opacity(0.5))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.confirm_folder_prompt(cx);

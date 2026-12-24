@@ -336,7 +336,11 @@ fn populate_folders(
             flags,
             // The demo corpus names attachments but carries no payloads: it
             // exists to measure the list and the search, not the disk.
-            attachment_bytes: attachments.iter().map(|_| Vec::new()).collect(),
+            // All but the picture, which the reader can show.
+            attachment_bytes: attachments
+                .iter()
+                .map(|a| if a.name.ends_with(".png") { decode_demo_png() } else { Vec::new() })
+                .collect(),
             attachments,
             inline_images,
             list_unsubscribe,

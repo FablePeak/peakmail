@@ -6,6 +6,7 @@
 
 mod app;
 mod element;
+mod enter;
 mod events;
 mod field;
 mod focus;
@@ -19,6 +20,7 @@ pub use app::{
     Subscription, Task, WeakEntity, app_signal, hearing, spawn_local,
 };
 pub use element::*;
+pub use enter::Enter;
 pub use events::on_window_activated;
 pub use field::*;
 pub use focus::{FocusHandle, Focusable};
@@ -26,11 +28,12 @@ pub use global_actions::on_action;
 pub use keys::{Action, KeyBinding};
 pub use list::{ListHandle, ScrollStrategy, VirtualList, virtual_list, virtual_list_by_key};
 pub use window::{
-    Render, Window, WindowHandle, WindowId, WindowSpec, activate_context, open_window, pane,
+    Render, Window, WindowHandle, WindowId, WindowSpec, activate_context, open_window, pane, region,
     Surroundings, on_surroundings, repaint_title_bars,
 };
 
 pub use nsh_core::color::{Hsla, Rgba, rgb, rgba, transparent_black};
+pub use nsh_core::BoxShadow;
 pub use nsh_core::element::ImageSrc;
 pub use nsh_core::element::{
     AnyElement, FontWeight, SharedString, StyleRefinement,

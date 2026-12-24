@@ -67,6 +67,13 @@ pub const FORWARD: &str = "forward";
 pub const READ: &str = "read";
 pub const FLAG: &str = "flag";
 
+/// The lines of a menu.
+pub const PLUS: &str = "plus";
+pub const PENCIL: &str = "pencil";
+pub const CHECK: &str = "check";
+/// Over the message list.
+pub const SORT: &str = "sort";
+
 /// The categories of Settings.
 pub const PALETTE: &str = "palette";
 pub const SEND: &str = "send";
@@ -134,6 +141,10 @@ const FILES: &[(&str, &str)] = &[
     (FORWARD, include_str!("../icons/forward.svg")),
     (READ, include_str!("../icons/read.svg")),
     (FLAG, include_str!("../icons/flag.svg")),
+    (PLUS, include_str!("../icons/plus.svg")),
+    (PENCIL, include_str!("../icons/pencil.svg")),
+    (CHECK, include_str!("../icons/check.svg")),
+    (SORT, include_str!("../icons/sort.svg")),
 ];
 
 static MARKUP: LazyLock<Vec<(&str, String)>> = LazyLock::new(|| {

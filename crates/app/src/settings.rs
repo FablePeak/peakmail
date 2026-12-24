@@ -236,7 +236,7 @@ pub struct PaneWidths {
 
 impl Default for PaneWidths {
     fn default() -> Self {
-        Self { sidebar: 214., list_detail: 350., list_slim: 560. }
+        Self { sidebar: 214., list_detail: 390., list_slim: 560. }
     }
 }
 
@@ -268,7 +268,12 @@ impl PaneWidths {
     ///
     /// A width of zero or NaN in the file would otherwise produce a pane that
     /// cannot be seen or grabbed, with no way back short of deleting the file.
-    pub fn sanitized(self) -> Self {
+    pub fn sanitized(mut self) -> Self {
+        // What the list was given before 0.2.1. A file that still says so
+        // holds the old default, not a width somebody dragged it to.
+        if self.list_detail == 350. {
+            self.list_detail = Self::default().list_detail;
+        }
         Self {
             sidebar: clamp(self.sidebar, Self::SIDEBAR_RANGE),
             list_detail: clamp(self.list_detail, Self::LIST_RANGE),

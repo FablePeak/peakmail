@@ -374,7 +374,7 @@ impl ClientsWindow {
                                 .rounded_sm()
                                 .cursor_pointer()
                                 .text_color(theme.text_faint)
-                                .hover(|s| s.bg(theme.hover).text_color(theme.text))
+                                .hover(|s| s.bg(theme.hover).text_color(theme.text)).pressed(|s| s.bg(theme.selected))
                                 .tooltip(tr("Write to everyone in this stage"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.open_mail(group.clone(), entries.clone(), cx)
@@ -647,7 +647,7 @@ impl ClientsWindow {
                 .px_2()
                 .py_1()
                 .rounded_md()
-                .hover(|s| s.bg(theme.hover))
+                .hover(|s| s.bg(theme.hover)).pressed(|s| s.bg(theme.selected))
                 .child(div().size(px(8.)).flex_shrink_0().rounded_full().bg(color))
                 .child(match being_renamed {
                     Some(input) => {

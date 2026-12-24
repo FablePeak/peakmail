@@ -12,16 +12,18 @@
 
 use crate::ui::prelude::*;
 use crate::ui::{
-    AnyElement, App, ClickEvent, Context, Div, FontWeight, ListHandle, SharedString,
-    StyleRefinement, Window, div, px, svg, virtual_list_by_key,
+    AnyElement, App, ClickEvent, Context, Div, FontWeight, Hsla, ListHandle, MouseButton,
+    MouseDownEvent, SharedString, StyleRefinement, WeakEntity, Window, div, px, region, svg,
+    virtual_list_by_key,
 };
 use crate::ui::{pane, panes};
 use nsh_core::element::dynamic;
-use peakmail_core::Envelope;
+use peakmail_core::{Envelope, MailboxRole, MessageId};
 
 use crate::{
     clock::{local_offset, now_seconds},
     dates,
+    folds::heading,
     i18n::{grouped, tr, trf, trn},
     settings::{Column, Columns, Density, Preview},
     theme::{Theme, ThemeAccess, tokens},
@@ -66,7 +68,34 @@ struct RowContext<'a> {
 /// Width available to a detail row's text column: the pane, less its border,
 /// the row's padding, the unread bar and the avatar with its gap.
 fn detail_text_width(list_width: f32) -> f32 {
-    (list_width - 1. - 24. - tokens::AVATAR - 10.).max(40.)
+    (list_width - 1. - ROW_LEFT - ROW_RIGHT - tokens::AVATAR - ROW_GAP).max(40.)
+}
+
+/// The room around a detail row's avatar and text, and between them. The
+/// list's header and its date headings keep to the same two columns.
+const ROW_LEFT: f32 = 24.;
+const ROW_RIGHT: f32 = 20.;
+const ROW_GAP: f32 = 12.;
+
+/// The column the avatars are in, for what lines up with them.
+fn lead() -> Div {
+    div().flex().flex_shrink_0().items_center().justify_center().w(px(tokens::AVATAR))
+}
+
+/// A box to tick a message in, or all of them.
+fn tick_box(on: bool, fill: Hsla, ink: Hsla, line: Hsla) -> Div {
+    div()
+        .size(px(17.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(if on { fill } else { line })
+        .when(on, |s| {
+            s.bg(fill).child(svg().path(crate::icons::CHECK).size(px(12.)).text_color(ink))
+        })
 }
 
 /// Width a slim row has to lay columns out in: the pane, less its border and
@@ -88,12 +117,12 @@ const HEADER_HEIGHT: f32 = 40.;
 pub(crate) fn drag_pill(label: &SharedString, theme: &Theme) -> Div {
     crate::ui::div()
         .px_3()
-        .py_1()
-        .rounded(px(tokens::CONTROL_RADIUS))
+        .py_1p5()
+        .rounded(px(tokens::PANE_RADIUS))
         .bg(theme.primary)
         .text_color(theme.on_primary)
         .text_size(theme.small_text_size)
-        .shadow_lg()
+        .shadow(theme.menu_shadow())
         .child(label.clone())
 }
 
@@ -179,19 +208,25 @@ impl Workspace {
             day: (now + local_offset(now)).div_euclid(86_400),
         };
         if !self.row_inputs.with_untracked(|old| old.as_ref().is_some_and(|m| m.inputs == state)) {
+            let folds = self.folds();
+            let keys = self.envelopes.key_at();
+            let shown = folds.shown(count);
             let list = (count > 0).then(|| {
                 let workspace = cx.weak_entity();
                 let handle: ListHandle = self.list_scroll.clone();
                 virtual_list_by_key(
                     &handle,
-                    count,
-                    self.envelopes.key_at(),
+                    shown,
+                    move |row| keys(folds.message(row)),
                     f32::from(self.settings.messages.row_height()),
                     move |index, app: &mut App, defer| {
                         let Some(workspace) = workspace.upgrade() else {
                             return div().into_any_element();
                         };
-                        workspace.update(app, |this, cx| this.render_row_at(index, cx, defer))
+                        workspace.update(app, |this, cx| {
+                            let index = this.folds().message(index);
+                            this.render_row_at(index, cx, defer)
+                        })
                     },
                 )
                 .independent()
@@ -295,16 +330,48 @@ impl Workspace {
             tabs.push(crate::workspace::Filter::Priority);
         }
 
+        let all = self.all_ticked();
+        let counted: SharedString = match (searching, self.settings.messages.conversations) {
+            // A search stops at a limit, and says that it did.
+            (true, _) if self.search_is_cut() => {
+                trn(count, "Newest {n} result", "Newest {n} results").into()
+            }
+            (true, _) => trn(count, "{n} result", "{n} results").into(),
+            // With grouping on, rows are not messages, and "1,767 messages"
+            // over 1,767 conversations is simply the wrong number.
+            (false, true) => trn(count, "{n} conversation", "{n} conversations").into(),
+            (false, false) => trn(count, "{n} message", "{n} messages").into(),
+        };
+
         div()
             .flex()
             .items_center()
-            .gap_2()
-            .px_3()
+            .gap(px(ROW_GAP))
+            .pl(px(ROW_LEFT))
+            .pr(px(ROW_RIGHT - 6.))
             .h(px(HEADER_HEIGHT))
             .flex_shrink_0()
             .border_b_1()
             .border_color(theme.border_subtle)
-            .child(div().flex().flex_shrink_0().h_full().gap_3().children(tabs.into_iter().map(
+            .child(
+                lead()
+                    .id("tick-all")
+                    .h_full()
+                    .cursor_pointer()
+                    .tooltip(tr("Select all messages"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        window.focus(&this.list_focus);
+                        match all {
+                            true => {
+                                this.clear_marks();
+                                cx.notify();
+                            }
+                            false => this.select_all_messages(cx),
+                        }
+                    }))
+                    .child(tick_box(all, theme.accent, theme.text_on_accent, theme.text_muted)),
+            )
+            .child(div().flex().flex_shrink_0().h_full().gap_4().children(tabs.into_iter().map(
                 |tab| {
                     let on = tab == filter;
                     let label: SharedString = match tab {
@@ -335,31 +402,24 @@ impl Workspace {
                                 .left_0()
                                 .right_0()
                                 .bottom_0()
-                                .h(px(2.))
+                                .h(px(3.))
+                                .rounded_full()
                                 .bg(theme.accent)
                         }))
                 },
             )))
             .children(self.render_scan_switch(theme, cx))
             .child(div().flex_1())
-            // How many rows, which are not always messages: with grouping on,
-            // "1,767 messages" over a list of 1,767 conversations covering
-            // 2,032 messages is simply the wrong number.
             .child(
+                // Gives way, so that a longer language cuts the count short
+                // rather than pushing the button off the edge.
                 div()
+                    .flex_shrink()
                     .min_w_0()
                     .truncate()
                     .text_size(theme.small_text_size)
                     .text_color(theme.text_faint)
-                    .child(match (searching, self.settings.messages.conversations) {
-                        // A search stops at a limit, and says that it did.
-                        (true, _) if self.search_is_cut() => {
-                            trn(count, "Newest {n} result", "Newest {n} results")
-                        }
-                        (true, _) => trn(count, "{n} result", "{n} results"),
-                        (false, true) => trn(count, "{n} conversation", "{n} conversations"),
-                        (false, false) => trn(count, "{n} message", "{n} messages"),
-                    }),
+                    .child(counted),
             )
             .child(
                 // Flips the direction the list reads in — the only order a
@@ -367,16 +427,25 @@ impl Workspace {
                 div()
                     .id("sort-chip")
                     .flex_shrink_0()
-                    .px_1p5()
-                    .py_0p5()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(28.))
                     .rounded(px(tokens::CONTROL_RADIUS))
                     .cursor_pointer()
-                    .text_size(theme.small_text_size)
-                    .text_color(theme.text_muted)
-                    .hover(|s| s.bg(theme.hover).text_color(theme.text))
+                    .hover(|s| s.bg(theme.hover))
+                    .pressed(|s| s.bg(theme.selected))
+                    .tooltip(self.sort.label())
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_sort(cx)))
-                    .child(self.sort.label()),
+                    .child(
+                        svg().path(crate::icons::SORT).size(px(16.)).text_color(theme.text_muted),
+                    ),
             )
+    }
+
+    /// Whether every message is marked.
+    fn all_ticked(&self) -> bool {
+        !self.envelopes.is_empty() && self.marked.len() == self.envelopes.len()
     }
 
     /// Whether a search found as many messages as one may.
@@ -590,19 +659,21 @@ impl Workspace {
         };
         let theme = cx.theme().clone();
         let now = now_seconds();
-        let group = |date: i64| dates::group(date, now, local_offset(date));
-        let here = group(envelope.date);
+        let here = heading(envelope.date, now);
         let heading = index
             .checked_sub(1)
             .and_then(|above| self.envelopes.get(above))
-            .is_none_or(|above| group(above.date) != here)
+            .is_none_or(|above| heading(above.date, now) != here)
             .then_some(here);
+        // Folded, a group is its heading and nothing else.
+        let folded = self.folded.contains(here);
 
         if defer {
             // Preserve the exact measured extent so headings never shift
             // the scroll position when the rest of a jump settles.
             let row = self.settings.messages.row_height().0;
             let extra = if heading.is_some() { HEADING_HEIGHT } else { 0. };
+            let row = if folded { 0. } else { row };
             return div().h(px(row + extra)).w_full().into_any_element();
         }
         #[cfg(debug_assertions)]
@@ -612,24 +683,38 @@ impl Workspace {
             list_focused: self.list_focus.is_focused(&Window::drawing()),
             theme: &theme,
         };
-        let row = self.render_row(index, envelope, &row_cx, cx);
+        let row = (!folded).then(|| self.render_row(index, envelope, &row_cx, cx));
         div()
             .flex()
             .flex_col()
             .w_full()
-            .children(heading.map(|heading| {
+            .children(heading.map(|label| {
+                let chevron = match folded {
+                    true => crate::icons::CHEVRON_RIGHT,
+                    false => crate::icons::CHEVRON_DOWN,
+                };
                 div()
+                    .id("date-heading")
+                    .still()
                     .h(px(HEADING_HEIGHT))
                     .flex()
+                    .flex_shrink_0()
                     .items_center()
-                    .px_3()
+                    .gap(px(ROW_GAP))
+                    .pl(px(ROW_LEFT))
+                    .pr(px(ROW_RIGHT))
                     .bg(theme.band)
-                    .text_size(theme.small_text_size)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.text_muted)
-                    .child(heading)
+                    .text_color(theme.text)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_fold(label, cx)))
+                    .child(lead().child(
+                        svg().path(chevron).size(px(12.)).text_color(theme.text_muted),
+                    ))
+                    .child(label)
             }))
-            .child(row)
+            .children(row)
             .into_any_element()
     }
 
@@ -651,18 +736,29 @@ impl Workspace {
         // background, and the fixed height.
         let row = div()
             .row_test_id(index)
+            .still()
             .w_full()
             .h(settings.row_height())
             .overflow_hidden()
             .relative()
             .flex()
-            .gap_2p5()
-            .px_3()
+            .when(settings.density == Density::Slim, |s| s.gap_2p5().px_3())
+            .when(settings.density == Density::Detail, |s| {
+                s.gap(px(ROW_GAP)).pl(px(ROW_LEFT)).pr(px(ROW_RIGHT))
+            })
+            .cursor_pointer()
             .border_b_1()
             .border_color(theme.border_subtle)
-            .when(selected && list_focused, |s| s.bg(theme.selected))
+            .when(selected && list_focused, |s| s.bg(theme.selected_row))
             .when(selected && !list_focused, |s| s.bg(theme.selected_inactive))
             .when(!selected, |s| s.hover(|s: StyleRefinement| s.bg(theme.hover)))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    window.focus(&this.list_focus);
+                    this.open_message_menu(index, event.position, cx);
+                }),
+            )
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 window.focus(&this.list_focus);
                 let modifiers = event.modifiers();
@@ -709,17 +805,190 @@ impl Workspace {
             }),
         );
 
-        match settings.density {
-            Density::Slim => {
-                slim_row(row, envelope, now, &settings.columns, list_width, theme, marks)
-                    .into_any_element()
-            }
+        let row = match settings.density {
+            Density::Slim => slim_row(row, envelope, now, &settings.columns, list_width, theme, marks),
             Density::Detail => {
-                detail_row(row, envelope, now, settings.preview, selected, list_width, theme, marks)
-                    .into_any_element()
+                let ticked = self.is_ticked(envelope);
+                detail_row(row, envelope, now, settings.preview, selected, ticked, list_width, theme, marks)
             }
-        }
+        };
+        // Last, so that they lie over what the row says.
+        self.with_row_tools(row, envelope, theme, cx).into_any_element()
     }
+}
+
+impl Workspace {
+    /// Whether a row shows a tick for its avatar.
+    fn is_ticked(&self, envelope: &Envelope) -> bool {
+        self.marked.contains_key(&envelope.id)
+    }
+
+    /// Puts the buttons for the message under the pointer at the end of its
+    /// row: flag, archive and delete, without selecting it first.
+    ///
+    /// They are made when the pointer arrives and gone when it leaves, so the
+    /// other rows cost nothing for having them.
+    fn with_row_tools(
+        &self,
+        row: crate::ui::Div,
+        envelope: &Envelope,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> crate::ui::Div {
+        let id = envelope.id;
+        let hovered = self.hovered_row;
+        let role = self.mailboxes.iter().find(|m| m.id == envelope.mailbox_id).map(|m| m.role);
+        let look = ToolsLook {
+            fill: theme.elevated,
+            border: theme.border_subtle,
+            hover: theme.hover,
+            pressed: theme.selected,
+            ink: theme.text_muted,
+            flag: envelope.flags.is_flagged().then_some(theme.icon_flag),
+            tick: (self.settings.messages.density == Density::Detail)
+                .then(|| self.is_ticked(envelope)),
+            accent: theme.accent,
+            on_accent: theme.text_on_accent,
+            right: match self.settings.messages.density {
+                Density::Detail => ROW_RIGHT - 6.,
+                Density::Slim => 8.,
+            },
+            top: match self.settings.messages.density {
+                Density::Detail => 6.,
+                Density::Slim => (f32::from(self.settings.messages.row_height()) - TOOLS_HEIGHT) / 2.,
+            },
+        };
+        let tools: Vec<RowTool> = [
+            Some(RowTool::Flag),
+            (role != Some(MailboxRole::Archive)).then_some(RowTool::Archive),
+            // From the Trash it would be for good, which a button that turns
+            // up under the pointer is no way to ask for.
+            (role != Some(MailboxRole::Trash)).then_some(RowTool::Delete),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let workspace = cx.weak_entity();
+
+        row.on_hover(move |over| {
+            let is_this = hovered.get_untracked() == Some(id);
+            if over && !is_this {
+                hovered.set(Some(id));
+            } else if !over && is_this {
+                hovered.set(None);
+            }
+        })
+        .child(region(move || {
+            (hovered.get() == Some(id)).then(|| row_tools(id, &tools, look, &workspace))
+        }))
+    }
+}
+
+/// What the buttons on a row do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowTool {
+    Flag,
+    Archive,
+    Delete,
+}
+
+/// The colours the buttons on a row are drawn in, and how far down it.
+#[derive(Clone, Copy)]
+struct ToolsLook {
+    fill: Hsla,
+    border: Hsla,
+    hover: Hsla,
+    pressed: Hsla,
+    ink: Hsla,
+    /// The flag's own colour, where there is one to clear.
+    flag: Option<Hsla>,
+    /// Whether the row is ticked, where it has a box for it.
+    tick: Option<bool>,
+    accent: Hsla,
+    on_accent: Hsla,
+    right: f32,
+    top: f32,
+}
+
+const TOOLS_HEIGHT: f32 = 28.;
+
+fn row_tools(
+    id: MessageId,
+    tools: &[RowTool],
+    look: ToolsLook,
+    workspace: &WeakEntity<Workspace>,
+) -> AnyElement {
+    // Over the avatar, which gives way to it as in every mail app.
+    let tick = look.tick.map(|on| {
+        let workspace = workspace.clone();
+        div()
+            .id("row-tick")
+            .absolute()
+            .left(px(ROW_LEFT))
+            .top_0()
+            .bottom_0()
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .on_click(move |_, _, app| {
+                if let Some(workspace) = workspace.upgrade() {
+                    workspace.update(app, |this, cx| this.tick(id, cx));
+                }
+            })
+            .child(lead().h(px(tokens::AVATAR)).rounded_full().bg(look.fill).child(tick_box(
+                on,
+                look.accent,
+                look.on_accent,
+                look.ink,
+            )))
+    });
+    let buttons = div()
+        .absolute()
+        .right(px(look.right))
+        .top(px(look.top))
+        .flex()
+        .items_center()
+        .h(px(TOOLS_HEIGHT))
+        .p_0p5()
+        .rounded(px(tokens::CONTROL_RADIUS))
+        .bg(look.fill)
+        .border_1()
+        .border_color(look.border)
+        .shadow_sm()
+        // A press between two buttons is not a press on the row.
+        .occlude()
+        .children(tools.iter().map(|&tool| {
+            let (icon, tip) = match tool {
+                RowTool::Flag if look.flag.is_some() => (crate::icons::FLAG, tr("Clear flag")),
+                RowTool::Flag => (crate::icons::FLAG, tr("Flag")),
+                RowTool::Archive => (crate::icons::ARCHIVE, tr("Archive")),
+                RowTool::Delete => (crate::icons::FOLDER_TRASH, tr("Delete")),
+            };
+            let ink = match (tool, look.flag) {
+                (RowTool::Flag, Some(flag)) => flag,
+                _ => look.ink,
+            };
+            let workspace = workspace.clone();
+            div()
+                .id(("row-tool", tool as usize))
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(28.))
+                .h_full()
+                .rounded(px(tokens::MENU_ROW_RADIUS - 1.))
+                .cursor_pointer()
+                .hover(|s| s.bg(look.hover))
+                .pressed(|s| s.bg(look.pressed))
+                .tooltip(tip)
+                .on_click(move |_, _, app| {
+                    if let Some(workspace) = workspace.upgrade() {
+                        workspace.update(app, |this, cx| this.use_row_tool(tool, id, cx));
+                    }
+                })
+                .child(svg().path(icon).size(px(15.)).text_color(ink))
+        }));
+    div().absolute().inset_0().children(tick).child(buttons).into_any_element()
 }
 
 /// One line of columns.
@@ -731,7 +1000,7 @@ fn slim_row(
     list_width: f32,
     theme: &Theme,
     marks: Vec<AnyElement>,
-) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
+) -> Div {
     let unread = envelope.any_unread();
     let weight = if unread { FontWeight::SEMIBOLD } else { FontWeight::NORMAL };
 
@@ -951,10 +1220,11 @@ fn detail_row(
     now: i64,
     preview: Preview,
     selected: bool,
+    ticked: bool,
     list_width: f32,
     theme: &Theme,
     marks: Vec<AnyElement>,
-) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
+) -> Div {
     let text_width = detail_text_width(list_width);
     let unread = envelope.any_unread();
     let weight = if unread { FontWeight::SEMIBOLD } else { FontWeight::NORMAL };
@@ -970,7 +1240,10 @@ fn detail_row(
     let quiet = if selected { theme.preview_selected } else { theme.preview };
 
     row.items_center()
-        .child(
+        .children(ticked.then(|| {
+            lead().child(tick_box(true, theme.accent, theme.text_on_accent, theme.text_muted))
+        }))
+        .children((!ticked).then(|| {
             div()
                 .flex_shrink_0()
                 .size(px(tokens::AVATAR))
@@ -982,8 +1255,8 @@ fn detail_row(
                 .text_size(theme.small_text_size)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(letters)
-                .child(initials(first)),
-        )
+                .child(initials(first))
+        }))
         .child(
             div()
                 .flex()

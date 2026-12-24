@@ -18,7 +18,7 @@ use nsh_core::element::Signal;
 
 use crate::ui::prelude::*;
 use crate::ui::{
-    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, ListHandle, MouseButton,
+    AnyElement, App, Context, Enter, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, ListHandle, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollStrategy, SharedString,
     Hsla, Subscription, Task, Window, app_signal, div, pane, panes, px,
 };
@@ -318,7 +318,7 @@ pub struct Workspace {
     /// is off by default and is the only place it is drawn, so every message
     /// the app produced about an action it had just taken went into a field
     /// nothing rendered.
-    toast: Option<(SharedString, Instant)>,
+    toast: Option<Toast>,
     /// Takes the toast back down.
     toast_task: Option<Task<()>>,
     /// Attachments being fetched right now, and how far along.
@@ -437,6 +437,13 @@ pub struct Workspace {
     pub folder_prompt: Option<FolderPrompt>,
     /// The context menu open on a sidebar row, if any.
     pub folder_menu: Option<crate::folder_menu::FolderMenu>,
+    /// The attached picture under the pointer.
+    pub(crate) peek: crate::peek::Peek,
+    /// The message whose row is under the pointer.
+    pub(crate) hovered_row: Signal<Option<MessageId>>,
+    /// The headings whose messages are folded away (see [`crate::folds`]).
+    pub(crate) folded: std::collections::HashSet<&'static str>,
+    pub(crate) fold_cache: std::cell::RefCell<Option<((u64, i64), crate::folds::Folds)>>,
     /// Held so the server round trip keeps running while the prompt waits.
     pub(crate) folder_task: Option<Task<()>>,
     pub settings: Settings,
@@ -719,6 +726,10 @@ impl Workspace {
             palette: None,
             folder_prompt: None,
             folder_menu: None,
+            peek: Default::default(),
+            hovered_row: app_signal(None),
+            folded: Default::default(),
+            fold_cache: Default::default(),
             folder_task: None,
             settings,
             settings_ui: None,
@@ -1258,6 +1269,27 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Ticks one message, or takes its tick away.
+    ///
+    /// Unlike [`Self::toggle_mark`], the first tick is not joined by the
+    /// message that is open: what is ticked is what was pressed, or a press
+    /// of Delete would take one more than was asked for.
+    pub(crate) fn tick(&mut self, id: MessageId, cx: &mut Context<Self>) {
+        let Some(index) = self.envelopes.position_of(id) else { return };
+        if !self.marked.is_empty() {
+            self.toggle_mark(index, cx);
+            return;
+        }
+        self.rows_changed();
+        self.marked = Arc::new([(id, index)].into_iter().collect());
+        self.selected = index;
+        self.chosen = Some(id);
+        self.anchor = Some(id);
+        // Ticked, not chosen to be read, so it stays unread.
+        self.sync_open_message(Showing::Landed, cx);
+        cx.notify();
+    }
+
     /// Marks everything between the anchor and `index` — shift-click and
     /// shift-arrow.
     pub fn extend_to(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -1272,6 +1304,10 @@ impl Workspace {
             .min(self.envelopes.len() - 1);
 
         let (low, high) = if anchor <= index { (anchor, index) } else { (index, anchor) };
+        // What is marked has to be on show: the next key may delete it.
+        while let Some(at) = (low..=high).find(|&i| self.folds().group(i).is_some()) {
+            self.unfold(at);
+        }
         self.marked = if low == 0 && high + 1 == self.envelopes.len() {
             self.envelopes.all_marks()
         } else {
@@ -1281,7 +1317,7 @@ impl Workspace {
         self.anchor = Some(self.envelopes[anchor].id);
         self.selected = index;
         self.chosen = self.envelopes.get(index).map(|e| e.id);
-        self.list_scroll.scroll_to_item(index, ScrollStrategy::Top);
+        self.scroll_to_message(index, ScrollStrategy::Top);
 
         self.sync_open_message(Showing::Chosen, cx);
         cx.notify();
@@ -1461,7 +1497,7 @@ impl Workspace {
         // the new one, and that row has to be drawn again too.
         let had_marks = !self.marked.is_empty();
         self.clear_marks();
-        self.list_scroll.scroll_to_item(self.selected, ScrollStrategy::Top);
+        self.scroll_to_message(self.selected, ScrollStrategy::Top);
         self.sync_open_message(Showing::Chosen, cx);
         // Collapsing onto the message that was already open: it was never
         // put on the fuse while other rows were marked, so start it now.
@@ -1659,6 +1695,7 @@ impl Workspace {
         }
         // A full selection shares the row index. Release that reference
         // before compacting so a delete does not copy the whole map.
+        let reading = self.selected_envelope().map(|e| e.id);
         let all = Arc::ptr_eq(&self.marked, &self.envelopes.all_marks());
         if all {
             self.marked = Default::default();
@@ -1680,6 +1717,14 @@ impl Workspace {
         }
         self.anchor = None;
 
+        // Another row went — by its own buttons, or dragged away — and the
+        // message being read has only moved up. It stays open where it is.
+        if let Some(index) = reading.and_then(|id| self.envelopes.position_of(id)) {
+            self.selected = index;
+            cx.notify();
+            return;
+        }
+
         self.selected = cursor_after_removal(first_removed, self.envelopes.len(), land);
         self.chosen = self.selected_envelope().map(|e| e.id);
         // The cursor moved, so the list follows it — the same rule as an
@@ -1687,7 +1732,7 @@ impl Workspace {
         // walks the cursor backwards a row at a time, and without this it
         // walks straight off the top of the viewport and keeps going: you are
         // then deleting mail you cannot see, from a list that looks still.
-        self.list_scroll.scroll_to_item(self.selected, ScrollStrategy::Top);
+        self.scroll_to_message(self.selected, ScrollStrategy::Top);
         self.open = None;
         // `Landed`. Archiving a message moves the cursor onto the next one,
         // which is a message the filing chose rather than the reader did.
@@ -1703,14 +1748,14 @@ impl Workspace {
         if self.move_palette_selection(1, cx) {
             return;
         }
-        self.select(self.selected.saturating_add(1), cx);
+        self.select(self.step(true), cx);
     }
 
     fn select_prev(&mut self, _: &SelectPrev, _: &mut Window, cx: &mut Context<Self>) {
         if self.move_palette_selection(-1, cx) {
             return;
         }
-        self.select(self.selected.saturating_sub(1), cx);
+        self.select(self.step(false), cx);
     }
 
     /// Moves the palette cursor. Returns whether the palette consumed the key.
@@ -1959,6 +2004,53 @@ impl Workspace {
         self.toggle_flag_across_selection(Flags::FLAGGED, cx);
     }
 
+    /// Opens the menu for the selection at the row that was right-clicked,
+    /// which becomes the selection unless it is part of it.
+    pub(crate) fn open_message_menu(
+        &mut self,
+        index: usize,
+        at: crate::ui::Position,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_selected(index) {
+            self.select(index, cx);
+        }
+        self.open_folder_menu(crate::folder_menu::MenuTarget::Messages, at, cx);
+    }
+
+    /// Does what a button on a message's row says, to that row alone and
+    /// leaving the selection where it is.
+    pub(crate) fn use_row_tool(
+        &mut self,
+        tool: crate::message_list::RowTool,
+        id: MessageId,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::message_list::RowTool;
+        let Some(envelope) = self.envelopes.by_id(id) else { return };
+        let (role, verb) = match tool {
+            RowTool::Flag => {
+                let ids = envelope.message_ids();
+                let (set, clear) = match envelope.flags.is_flagged() {
+                    true => (0, Flags::FLAGGED),
+                    false => (Flags::FLAGGED, 0),
+                };
+                self.update_flags(id, &ids, set, clear, cx);
+                return;
+            }
+            RowTool::Archive => (MailboxRole::Archive, tr("Archived")),
+            RowTool::Delete => (MailboxRole::Trash, tr("Moved to Trash \u{2014}")),
+        };
+        let account = envelope.account_id;
+        match self.mailboxes.iter().find(|m| m.account_id == account && m.role == role) {
+            Some(target) => {
+                let target = target.id;
+                self.apply_moves(vec![(id, target)], verb, Landing::Replacement, cx);
+            }
+            None => self.say(trf("No {role} folder for that account", &[("role", &role.as_str())]), cx),
+        }
+    }
+
     fn archive(&mut self, _: &Archive, _: &mut Window, cx: &mut Context<Self>) {
         self.file_selection(MailboxRole::Archive, tr("Archived"), Landing::Replacement, cx);
     }
@@ -2177,6 +2269,7 @@ impl Workspace {
         let summary = summarize(&last_subject, moved);
         self.status = format!("{verb} {summary}");
         self.push_undo(Undoable { summary, moves: origins });
+        self.raise_toast(self.status.clone(), true, cx);
         cx.notify();
     }
 
@@ -2278,7 +2371,9 @@ impl Workspace {
             return;
         };
 
-        self.set_sticky_status(trf("Put {what} back", &[("what", &entry.summary)]));
+        let said = trf("Put {what} back", &[("what", &entry.summary)]);
+        self.set_sticky_status(said.clone());
+        self.raise_toast(said, false, cx);
         cx.notify();
 
         let store = self.store.clone();
@@ -2831,7 +2926,8 @@ impl Workspace {
         // A width or a density change moves every row, so the selection is
         // brought back into view; that is not wanted for a preference that
         // changes nothing about the list.
-        self.list_scroll.scroll_to_item(self.selected, ScrollStrategy::Center);
+        let row = self.folds().row(self.selected);
+        self.list_scroll.scroll_to_item(row, ScrollStrategy::Center);
         cx.notify();
         self.persist_settings(cx);
     }
@@ -3276,7 +3372,7 @@ impl Workspace {
             // that would paint it is the one doing the copying.
             let installed = cx
                 .background_executor()
-                .spawn(async move { crate::update::install(&mounted) })
+                .spawn(async move { crate::update::install(mounted) })
                 .await;
 
             this.update(cx, |this, cx| match installed {
@@ -3567,13 +3663,19 @@ impl Workspace {
     pub(crate) fn say(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
         let text = text.into();
         self.status = text.clone();
-        self.toast = Some((SharedString::from(text), Instant::now()));
+        self.raise_toast(text, false, cx);
+    }
+
+    /// Shows `text` at the bottom for a while, with a way to take back what it
+    /// says if it can be.
+    fn raise_toast(&mut self, text: String, undo: bool, cx: &mut Context<Self>) {
+        self.toast = Some(Toast { text: text.into(), at: Instant::now(), undo });
         cx.notify();
 
         self.toast_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(TOAST_LINGER).await;
             this.update(cx, |this, cx| {
-                if this.toast.as_ref().is_some_and(|(_, at)| at.elapsed() >= TOAST_LINGER) {
+                if this.toast.as_ref().is_some_and(|toast| toast.at.elapsed() >= TOAST_LINGER) {
                     this.toast = None;
                     cx.notify();
                 }
@@ -3583,15 +3685,15 @@ impl Workspace {
     }
 
     /// The toast, when there is one and nothing else is showing it.
-    fn render_toast(&self, theme: &Theme) -> Option<crate::ui::AnyElement> {
+    fn render_toast(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<crate::ui::AnyElement> {
         // With the bar on, this would be the same sentence twice, a few
         // pixels apart.
         if self.settings.status_bar {
             return None;
         }
-        let (text, _) = self.toast.as_ref()?;
+        let Toast { text, undo, .. } = self.toast.as_ref()?;
         Some(
-            // No id and no handlers, so it has no hitbox and cannot swallow a
+            // The row it is centred in has no handlers, so it cannot swallow a
             // click meant for the message underneath it.
             div()
                 .absolute()
@@ -3602,21 +3704,50 @@ impl Workspace {
                 .justify_center()
                 .child(
                     div()
-                        .max_w(px(460.))
-                        .truncate()
-                        .px_3()
-                        .py_1p5()
-                        .rounded(px(tokens::CONTROL_RADIUS))
-                        .shadow_lg()
+                        .enters("toast", Enter::Toast)
+                        .max_w(px(480.))
+                        .min_h(px(38.))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .pl_4()
+                        .when(*undo, |s| s.pr_1p5())
+                        .when(!*undo, |s| s.pr_4())
+                        .rounded(px(tokens::PANE_RADIUS))
+                        .shadow(theme.menu_shadow())
                         .bg(theme.elevated)
                         .border_1()
-                        .border_color(theme.border)
-                        .text_size(theme.small_text_size)
+                        .border_color(theme.border_subtle)
                         .text_color(theme.text)
-                        .child(text.clone()),
+                        .child(div().min_w_0().truncate().child(text.clone()))
+                        .children(undo.then(|| {
+                            div()
+                                .id("toast-undo")
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .h(px(28.))
+                                .px_2p5()
+                                .rounded(px(tokens::CONTROL_RADIUS))
+                                .cursor_pointer()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.accent)
+                                .hover(|s| s.bg(theme.hover))
+                                .pressed(|s| s.bg(theme.selected))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toast = None;
+                                    this.undo_last_move(cx);
+                                }))
+                                .child(tr("Undo"))
+                        })),
                 )
                 .into_any_element(),
         )
+    }
+
+    /// Whether `message` is one of those on screen in the reader.
+    pub(crate) fn shows(&self, message: MessageId) -> bool {
+        self.open.iter().chain(self.thread.iter()).any(|open| open.envelope.id == message)
     }
 
     /// The open message's attachments that actually have bytes.
@@ -4034,11 +4165,11 @@ impl Workspace {
     }
 
     fn extend_next(&mut self, _: &ExtendNext, _: &mut Window, cx: &mut Context<Self>) {
-        self.extend_to(self.selected.saturating_add(1), cx);
+        self.extend_to(self.step(true), cx);
     }
 
     fn extend_prev(&mut self, _: &ExtendPrev, _: &mut Window, cx: &mut Context<Self>) {
-        self.extend_to(self.selected.saturating_sub(1), cx);
+        self.extend_to(self.step(false), cx);
     }
 
     fn toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
@@ -4976,6 +5107,14 @@ const COUNTS_SETTLE: Duration = Duration::from_millis(200);
 /// not a frame's work per frame.
 const PROGRESS_POLL: Duration = Duration::from_millis(120);
 
+/// A passing word at the bottom of the window.
+pub(crate) struct Toast {
+    text: SharedString,
+    at: Instant,
+    /// It says a move was made, which can be taken back from there.
+    undo: bool,
+}
+
 /// How long a toast stays up.
 ///
 /// Long enough to read a sentence, short enough that it is gone before it is
@@ -5831,7 +5970,15 @@ impl Workspace {
     fn overlay_pane(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = cx.theme().clone();
         let mut over = Vec::new();
-        over.extend(self.render_toast(&theme));
+        // Gone with its message: the name under the pointer went without the
+        // pointer leaving it.
+        if let Some(crate::peek::Of::Message(message, _)) = self.peek.of()
+            && !self.shows(message)
+        {
+            self.peek.close();
+        }
+        over.extend(self.peek.render(&theme));
+        over.extend(self.render_toast(&theme, cx));
         over.extend(self.render_palette(&theme, cx).map(|e| e.into_any_element()));
         over.extend(self.render_folder_menu(&theme, cx).map(|e| e.into_any_element()));
         over.extend(self.render_folder_prompt(&theme, cx).map(|e| e.into_any_element()));

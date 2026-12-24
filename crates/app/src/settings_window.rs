@@ -146,6 +146,7 @@ pub fn open(workspace: Entity<Workspace>, cx: &mut App) {
         min_size: Some((820., 460.)),
         position: None,
         maximized: false,
+        title_bar: None,
         fixed: false,
     };
 

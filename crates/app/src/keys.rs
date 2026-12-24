@@ -52,6 +52,23 @@ pub fn label(mac: &str) -> String {
     }
 }
 
+/// A keystroke that is already this platform's own, as it is written on a
+/// button: `ctrl-shift-c` is `Ctrl+Shift+C`. Keys pressed one after another
+/// stay apart.
+pub fn written(native: &str) -> String {
+    if native.is_empty() {
+        return String::new();
+    }
+    native
+        .split(' ')
+        .map(|key| match cfg!(target_os = "macos") {
+            true => symbols(key),
+            false => spelled(key),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn symbols(keystroke: &str) -> String {
     parts(keystroke)
         .map(|part| match part {
@@ -108,6 +125,15 @@ impl KeyBinding {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_native_keystroke_is_written_as_on_a_keyboard() {
+        assert_eq!(written("ctrl-shift-c"), "Ctrl+Shift+C");
+        assert_eq!(written("tab"), "Tab");
+        assert_eq!(written("g g"), "G G");
+        assert_eq!(written(""), "");
+    }
 
     #[test]
     fn command_is_control_where_there_is_no_command() {

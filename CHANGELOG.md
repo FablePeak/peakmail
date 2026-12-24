@@ -5,6 +5,44 @@ A section here for a version, if there is one, is its release notes;
 notes are the commit subjects since the last tag. Write for someone who has the
 app and not the source: what changed for them, not which files moved.
 
+## 0.2.1
+
+**A roomier, calmer window.** The search shares one row with the window's own
+buttons, the message list has more space around it, and the open message is
+tinted blue so that it is clear which one you are reading.
+
+**Menus and quick actions on messages.**
+
+- Right-click a message to reply, mark, flag, archive, move, report or delete.
+- Point at a message to flag, archive or delete it without opening it.
+- Tick messages in the box that takes the place of the sender's badge, or all
+  of them with the box over the list.
+- Archiving or deleting says so at the bottom of the window, with Undo beside
+  it. The message you are reading stays open when another one goes.
+
+**It updates itself.** When there is a newer version, press Update Now at the
+foot of the folders: PeakMail downloads it, checks it, and opens again as the new
+one. Keep `peakmail.exe` in the folder it came in, with nothing else there. In a
+folder with other files it opens the download page instead, so that none of them
+are touched. Version 0.2.0 cannot do this yet, so this one is downloaded by hand.
+
+**Pictures at a glance.** Rest the pointer on an attached picture, in a message or
+in one you are writing, to see it. A picture still on the server is not
+downloaded for this.
+
+**Date groups fold.** Click Today, Yesterday or any other heading to put its
+messages away, and again to bring them back.
+
+**Popups made again.** Menus, dialogs, lists of suggestions and the command list
+share one look, open softly, and have real buttons. Dialogs have Cancel.
+Shortcuts are written as on the keyboard, Ctrl+Shift+N.
+
+**Fixed:**
+
+- The pointer turns into a hand over messages, as it does over buttons.
+- Plain-text messages are shown in the window's own font rather than a
+  typewriter's, unless they are laid out in columns. So is what you write.
+
 ## 0.2.0
 
 **PeakMail.** This is the first version under a new name. It is based on

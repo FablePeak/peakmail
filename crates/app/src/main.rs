@@ -10,6 +10,7 @@
 
 mod badge;
 mod folder_menu;
+mod peek;
 mod notify;
 mod accounts_ui;
 mod actions;
@@ -51,6 +52,8 @@ mod menus;
 mod message_view;
 mod palette;
 mod perf;
+mod folds;
+mod popup;
 #[cfg(debug_assertions)]
 mod scroll_stress;
 mod priority;
@@ -69,6 +72,8 @@ mod text_input;
 mod theme;
 mod unsubscribe;
 mod ui;
+// Most of it is how a Mac replaces itself, and on Windows only its tests use it.
+#[cfg_attr(windows, allow(dead_code))]
 mod update;
 mod workspace;
 
@@ -253,6 +258,8 @@ fn main() -> Result<()> {
     // Before the store is touched, and before a demo is made afresh over the
     // top of one in use: if a copy of PeakMail already has this store, it gets
     // the links and this one goes. The Mac sees to that itself.
+    #[cfg(windows)]
+    update::take_over();
     #[cfg(not(target_os = "macos"))]
     let other_copies = match instance::claim(&path, &args.links) {
         instance::Start::HandedOver => {
@@ -411,6 +418,9 @@ fn run(start: Start, cx: &mut App) {
         size: remembered.map_or((1280., 820.), |w| (w.width.max(760.), w.height.max(480.))),
         min_size: Some((760., 480.)),
         position: remembered.map(|w| (w.x, w.y)),
+        // The search field shares a row with the window's buttons, instead of
+        // a strip of its own under them.
+        title_bar: cfg!(windows).then_some(theme::tokens::TOP_BAR_HEIGHT),
         maximized: remembered.is_some_and(|w| w.maximized),
         fixed: false,
     };

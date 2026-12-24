@@ -7,7 +7,7 @@
 //! instead of a rewrite.
 
 use peakmail_core::html;
-use crate::ui::{App, Hsla, Pixels, Rgba, px, rgb, rgba};
+use crate::ui::{App, BoxShadow, Hsla, Pixels, Rgba, px, rgb, rgba};
 use serde::{Deserialize, Serialize};
 
 /// The themes the picker offers.
@@ -94,6 +94,12 @@ pub struct Theme {
     /// Fill behind the selected row once focus has moved elsewhere, so it is
     /// still clear where you are without competing for attention.
     pub selected_inactive: Hsla,
+    /// Fill behind the message that is open, while its list has the keyboard.
+    ///
+    /// The one selection with some of the accent in it. It is what ties the
+    /// list to the reading pane, and a grey a shade off the row under the
+    /// pointer did not say which of the two was open.
+    pub selected_row: Hsla,
     pub hover: Hsla,
     /// Fill behind selected *text*, in a field or in the body of a composer.
     ///
@@ -170,6 +176,11 @@ pub mod tokens {
     pub const PANE_GAP: f32 = 8.;
     pub const PANE_RADIUS: f32 = 8.;
     pub const CONTROL_RADIUS: f32 = 6.;
+    pub const SHEET_RADIUS: f32 = 12.;
+    pub const MENU_ROW: f32 = 30.;
+    /// A menu's own corner less the space around its lines, so that the two
+    /// curves run side by side.
+    pub const MENU_ROW_RADIUS: f32 = 5.;
     pub const RAIL_WIDTH: f32 = 48.;
     pub const RAIL_BUTTON: f32 = 36.;
     pub const TOP_BAR_HEIGHT: f32 = 48.;
@@ -180,6 +191,16 @@ pub mod tokens {
     pub const UNREAD_BAR: f32 = 3.;
     pub const TITLE: f32 = 18.;
     pub const HEADING: f32 = 15.;
+}
+
+/// One layer of shadow: how far down it falls, how soft it is, how dark.
+fn shadow(down: f32, blur: f32, alpha: f32) -> BoxShadow {
+    BoxShadow {
+        offset_y: px(down),
+        blur: px(blur),
+        color: Hsla::from(rgb(0x000000)).opacity(alpha).into(),
+        ..BoxShadow::default()
+    }
 }
 
 /// Metrics are theme-independent for now; only the palette changes.
@@ -259,6 +280,7 @@ impl Theme {
             divider_hover: rgba(0x0f6cbd40).into(),
             selected: rgb(0xe0e0e0).into(),
             selected_inactive: rgb(0xe8e8e8).into(),
+            selected_row: rgb(0xdceaf8).into(),
             hover: rgba(0x0000000a).into(),
             // The theme's own blue, opaque rather than a tint: a selection is
             // painted over a field whose background is not always the window's,
@@ -350,6 +372,7 @@ impl Theme {
             divider_hover: rgba(0x4a4a4c80).into(),
             selected: rgb(0x3d3d3d).into(),
             selected_inactive: rgb(0x383838).into(),
+            selected_row: rgb(0x1c3a55).into(),
             hover: rgba(0xffffff10).into(),
             // The one place this theme spends chroma on something that is not
             // a status: a neutral fill dark enough to read near-white text on
@@ -414,6 +437,19 @@ impl Theme {
                 (0x7a2757, 0xf5c6e0),
             ]),
         }
+    }
+
+    /// Under a menu: a tight layer that draws its edge and a wide one that
+    /// lifts it. A dark ground swallows a shadow, so there it is stronger.
+    pub fn menu_shadow(&self) -> [BoxShadow; 2] {
+        let (edge, lift) = if self.is_light { (0.10, 0.14) } else { (0.35, 0.40) };
+        [shadow(1., 3., edge), shadow(8., 24., lift)]
+    }
+
+    /// Under a sheet, which stands higher.
+    pub fn sheet_shadow(&self) -> [BoxShadow; 2] {
+        let (edge, lift) = if self.is_light { (0.12, 0.22) } else { (0.40, 0.55) };
+        [shadow(2., 6., edge), shadow(20., 48., lift)]
     }
 
     /// A sender's avatar colours, the same ones every time for one sender.
@@ -864,9 +900,12 @@ mod tests {
                 ("text on a row", t.text, t.background),
                 ("text on the folder pane", t.text, t.panel),
                 ("preview on a row", t.preview, t.background),
-                ("preview on the selected row", t.preview_selected, t.selected),
+                ("text on the selected row", t.text, t.selected_row),
+                ("preview on the selected row", t.preview_selected, t.selected_row),
+                ("preview on it without the keyboard", t.preview_selected, t.selected_inactive),
                 ("unread on a row", t.accent, t.background),
-                ("unread on the selected row", t.accent_selected, t.selected),
+                ("unread on the selected row", t.accent_selected, t.selected_row),
+                ("unread on it without the keyboard", t.accent_selected, t.selected_inactive),
                 ("count on the folder pane", t.count, t.panel),
                 ("the primary button", t.on_primary, t.primary),
                 ("a link", t.link, t.background),

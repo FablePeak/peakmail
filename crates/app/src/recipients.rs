@@ -353,6 +353,7 @@ fn render_pill(
         .when(valid && !selected, |s| {
             s.border_color(theme.border).bg(theme.panel).text_color(theme.text)
         })
+        .cursor_pointer()
         .on_click(move |_, _, app| {
             let _ = choose.update(app, |this, cx| {
                 this.selected = Some(index);
@@ -366,6 +367,7 @@ fn render_pill(
                 .px_1()
                 .rounded(px(tokens::CONTROL_RADIUS))
                 .text_color(theme.text_faint)
+                .cursor_pointer()
                 .hover(|s| s.text_color(theme.text))
                 .on_click(move |_, _, app| {
                     let _ = remove.update(app, |this, cx| this.remove(index, cx));

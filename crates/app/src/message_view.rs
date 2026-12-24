@@ -278,13 +278,6 @@ impl Workspace {
             // One selection across the whole body, so it can be carried from
             // one paragraph into the next and copied.
             .selectable()
-            // A plain-text message was written in a monospace face and laid
-            // out by hand — the quote markers, the underlines made of dashes,
-            // the tables made of spaces. Rendering it proportionally throws
-            // away the only layout it has.
-            .when(message.source == html::Source::Plain, |this| {
-                this.font_family(theme.mono_font)
-            })
             .map(|this| match message.source {
                 html::Source::Plain => this.child(plain_body_area(&message.blocks, theme)),
                 html::Source::Rich => this.children(
@@ -315,7 +308,7 @@ impl Workspace {
                     .border_color(theme.border)
                     .cursor_pointer()
                     .text_color(theme.text)
-                    .hover(|s| s.bg(theme.hover))
+                    .hover(|s| s.bg(theme.hover)).pressed(|s| s.bg(theme.selected))
                     .child(svg().path(icon).size(px(14.)).text_color(tint))
                     .child(label)
                     .on_click(cx.listener(move |_, _, window, cx| {
@@ -567,7 +560,7 @@ fn mark(
         .flex_shrink_0()
         .rounded(px(tokens::CONTROL_RADIUS))
         .cursor_pointer()
-        .hover(|s| s.bg(theme.hover))
+        .hover(|s| s.bg(theme.hover)).pressed(|s| s.bg(theme.selected))
         .tooltip(tip)
         .child(svg().path(icon).size(px(15.)).text_color(tint))
 }
@@ -621,9 +614,16 @@ fn render_attachments(
             let progress = loading.get(&(message, index)).map(|load| load.fraction);
             let name = attachment.name.clone();
             let save_name = attachment.name.clone();
+            let picture = (on_disk && crate::peek::may_be_picture(&attachment.mime, &attachment.name))
+                .then(|| (attachment.mime.clone(), attachment.name.clone()));
 
             div()
                 .id(("attachment", index))
+                .when_some(picture, |s, file| {
+                    s.on_hover_at(cx.listener(move |this, at: &Option<_>, _, cx| {
+                        this.peek_attachment(message, index, file.clone(), *at, cx);
+                    }))
+                })
                 .flex()
                 .items_center()
                 .gap_2()
@@ -912,7 +912,7 @@ impl Workspace {
                         .rounded_md()
                         .cursor_pointer()
                         .text_color(theme.text_muted)
-                        .hover(|s| s.bg(theme.hover).text_color(theme.text))
+                        .hover(|s| s.bg(theme.hover).text_color(theme.text)).pressed(|s| s.bg(theme.selected))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.always_load_images_from_sender(cx)
                         }))
@@ -974,7 +974,7 @@ impl Workspace {
                     .rounded_md()
                     .cursor_pointer()
                     .text_color(theme.text_muted)
-                    .hover(|s| s.bg(theme.hover).text_color(theme.text))
+                    .hover(|s| s.bg(theme.hover).text_color(theme.text)).pressed(|s| s.bg(theme.selected))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.stop_loading_images_from_sender(cx)
                     }))
@@ -1017,11 +1017,22 @@ pub(crate) fn plain_body_area(blocks: &[Block], theme: &Theme) -> AnyElement {
 
     div()
         .w_full()
-        .font_family(theme.mono_font)
+        // Columns made of spaces only stay columns in a monospace face. A
+        // message without them is a letter, and reads better as one.
+        .when(in_columns(&text), |s| s.font_family(theme.mono_font))
         .text_color(theme.text)
         .selectable()
         .child(rich_text(&text, &pieces, &links))
         .into_any_element()
+}
+
+/// Whether a plain text was laid out by hand, in columns: a tab, a run of
+/// spaces inside a line, or the bars of a table.
+fn in_columns(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim();
+        line.contains("   ") || line.contains('\t') || line.matches('|').count() > 1
+    })
 }
 
 /// The message's own image parts as `data:` URLs, keyed by `Content-ID`, for
@@ -1557,8 +1568,15 @@ fn rich_text(
 mod tests {
     use peakmail_core::html::{Rgba, Span, SpanStyle};
 
-    use super::runs_for;
+    use super::{in_columns, runs_for};
     use crate::theme::{Theme, ThemeId};
+
+    #[test]
+    fn only_a_text_in_columns_is_set_in_a_monospace_face() {
+        assert!(!in_columns("Hi Wes,\n\n  Two weeks.  It works.\n> as you said"));
+        assert!(in_columns("name      size\nreport    12 KB"));
+        assert!(in_columns("| a | b |"));
+    }
 
     fn span(text: &str, style: SpanStyle) -> Span {
         Span { text: text.into(), style, link: None }

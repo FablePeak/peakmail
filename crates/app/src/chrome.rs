@@ -31,12 +31,13 @@ impl Workspace {
 
         div()
             .id("top-bar")
+            .drags_window()
             .flex()
             .items_center()
             .gap_3()
             .h(px(tokens::TOP_BAR_HEIGHT))
             .flex_shrink_0()
-            .px_3()
+            .pl_3()
             .child(
                 div()
                     .flex()
@@ -97,23 +98,11 @@ impl Workspace {
                 ),
             )
             .child(
-                div()
-                    .w(px(188.))
-                    .flex_shrink()
-                    .min_w_0()
-                    .flex()
-                    .justify_end()
-                    .children(self.showing_thread().then(|| {
-                        div()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_full()
-                            .bg(theme.selected)
-                            .text_size(theme.small_text_size)
-                            .text_color(theme.accent)
-                            .truncate()
-                            .child(tr("Conversation"))
-                    })),
+                // Under the window's own buttons, and as wide on the right as
+                // the name is on the left, so that the search is centred.
+                div().flex_shrink_0().w(move || {
+                    px(nsh_core::element::desktop::current_window().title_bar().right.0.max(188.))
+                }),
             )
     }
 
@@ -213,6 +202,7 @@ impl Workspace {
                     .font_weight(FontWeight::SEMIBOLD)
                     .cursor_pointer()
                     .hover(|s| s.bg(theme.primary_hover))
+                    .pressed(|s| s.opacity(0.85))
                     .tooltip(tr("New message"))
                     .on_click(cx.listener(|_, _, window, cx| {
                         window.dispatch_action(Box::new(Compose), cx);
@@ -277,6 +267,7 @@ impl Workspace {
                     .cursor_pointer()
                     .text_color(theme.text_muted)
                     .hover(|s| s.bg(theme.hover))
+                    .pressed(|s| s.bg(theme.selected))
                     .tooltip(tr("All commands"))
                     .on_click(cx.listener(|_, _, window, cx| {
                         window.dispatch_action(Box::new(ToggleCommandPalette), cx);
@@ -513,6 +504,8 @@ fn render_progress_bar(theme: &Theme, fraction: Option<f32>) -> AnyElement {
                     .h_full()
                     .w(relative(SWEEP_WIDTH))
                     .rounded_full()
+                    // It has no length to show, so it says it is alive.
+                    .animate_pulse()
                     .bg(theme.accent),
             )
             .into_any_element(),
@@ -629,6 +622,7 @@ fn command_button(
         .when(enabled, |this| {
             this.cursor_pointer()
                 .hover(|s| s.bg(theme.hover))
+                .pressed(|s| s.bg(theme.selected))
                 .on_click(cx.listener(move |_, _, window, cx| {
                     window.dispatch_action(action.boxed_clone(), cx);
                 }))
@@ -668,7 +662,7 @@ fn rail_button(
                     .bg(theme.accent),
             )
         })
-        .when(!here, |this| this.hover(|s| s.bg(theme.hover)))
+        .when(!here, |this| this.hover(|s| s.bg(theme.hover)).pressed(|s| s.bg(theme.selected)))
         .tooltip(tip)
         .when_some(action, |this, action| {
             this.cursor_pointer().on_click(cx.listener(move |_, _, window, cx| {
@@ -700,6 +694,7 @@ pub(crate) fn toggle_button(
         .text_size(px(14.))
         .when(on, |s| s.bg(theme.selected).text_color(theme.accent))
         .when(!on, |s| s.text_color(theme.text_muted).hover(|s| s.bg(theme.hover).text_color(theme.text)))
+        .pressed(|s| s.bg(theme.selected))
         .tooltip(tip)
         .child(glyph)
 }

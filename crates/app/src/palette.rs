@@ -6,13 +6,14 @@
 //! reachable here, from a keystroke, and from a click, with no further wiring.
 
 use crate::ui::prelude::*;
-use crate::ui::{Context, Entity, SharedString, Subscription, Window, div, px};
+use crate::ui::{Context, Entity, SharedString, Subscription, Window, div, px, svg};
 use peakmail_core::MailboxId;
 
 use crate::{
     actions::{Command, commands},
     text_input::{InputChanged, TextInput},
     i18n::tr,
+    icons, popup,
     theme::{Theme, tokens},
     workspace::Workspace,
 };
@@ -220,7 +221,8 @@ fn row(
         .justify_between()
         .gap_4()
         .px_3()
-        .py_1p5()
+        .min_h(px(32.))
+        .flex_shrink_0()
         .rounded(px(tokens::CONTROL_RADIUS))
         .cursor_pointer()
         .when(is_selected, |s| s.bg(theme.selected))
@@ -230,7 +232,7 @@ fn row(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_color(if is_selected { theme.text } else { theme.text_muted })
+                .text_color(theme.text)
                 .child(name),
         )
         // No chip where there is nothing to put in it. A command with no
@@ -242,9 +244,9 @@ fn row(
                 div()
                     .flex_shrink_0()
                     .px_1p5()
-                    .rounded_sm()
+                    .py(px(1.))
+                    .rounded(px(tokens::MENU_ROW_RADIUS))
                     .bg(theme.panel)
-                    .font_family(theme.mono_font)
                     .text_size(theme.small_text_size)
                     .text_color(theme.text_faint)
                     .child(hint),
@@ -272,7 +274,7 @@ impl Workspace {
                 .enumerate()
                 .map(|(ix, (command, _))| {
                     let action = command.action.boxed_clone();
-                    row(theme, ix, ix == selected, command.name, command.keystroke.into())
+                    row(theme, ix, ix == selected, command.name, crate::keys::written(&command.keystroke).into())
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.palette = None;
                             window.focus(&this.list_focus);
@@ -306,45 +308,34 @@ impl Workspace {
         Some(
             // A full-window scrim: clicking anywhere outside dismisses, which
             // is the behaviour every palette has trained people to expect.
-            div()
-                .id("palette-scrim")
-                .absolute()
-                .inset_0()
+            popup::scrim("palette-scrim", theme)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.palette = None;
                     window.focus(&this.list_focus);
                     cx.notify();
                 }))
-                .flex()
-                .flex_col()
-                .items_center()
                 .pt(px(96.))
-                .bg(theme.scrim)
                 .child(
-                    div()
-                        .id("palette")
-                        .w(px(520.))
-                        .max_h(px(420.))
-                        .flex()
-                        .flex_col()
-                        .rounded(px(tokens::PANE_RADIUS))
-                        .bg(theme.elevated)
-                        .border_1()
-                        .border_color(theme.border)
-                        .shadow_lg()
-                        // See the settings pane: taking the press is what
-                        // stops a click inside from reaching the scrim.
-                        .occlude()
+                    popup::sheet("palette", theme)
+                        .w(px(560.))
+                        .max_h(px(446.))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap_2()
-                                .px_3()
-                                .py_2p5()
+                                .gap_2p5()
+                                .px_4()
+                                .h(px(48.))
+                                .flex_shrink_0()
                                 .border_b_1()
-                                .border_color(theme.border)
-                                .child(div().text_color(theme.text_faint).child("\u{203A}"))
+                                .border_color(theme.border_subtle)
+                                .child(
+                                    svg()
+                                        .path(icons::SEARCH)
+                                        .size(px(16.))
+                                        .flex_shrink_0()
+                                        .text_color(theme.text_faint),
+                                )
                                 .child(input),
                         )
                         .child(

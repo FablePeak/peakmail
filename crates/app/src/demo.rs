@@ -30,7 +30,7 @@ use std::{
 };
 
 use crate::{
-    accounts_ui::{ButtonKind, button},
+    popup::{ButtonKind, button},
     perf::format_count,
     settings::WindowState,
     theme::Theme,

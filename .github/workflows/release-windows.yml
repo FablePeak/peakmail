@@ -113,13 +113,27 @@ jobs:
             /^## / { if (found) exit; found = ($2 == v); next }
             found { print }
           ' CHANGELOG.md > notes.md
+          cp notes.md changes.md
           cat >> notes.md <<'NOTES'
 
           ---
 
           **To install:** download `peakmail-windows-x86_64.zip`, unzip it and
-          start `peakmail.exe`. The program is not signed, so Windows may show
+          start `peakmail.exe`. Keep it in that folder, by itself, and it can
+          update itself from then on. The program is not signed, so Windows may show
           "Windows protected your PC" the first time.
           NOTES
+          # What an installed copy reads to update itself (`update_windows.rs`).
+          # The download's own address, not the newest one's: that could be a
+          # later release by the time it is asked for.
+          zip=peakmail-windows-x86_64.zip
+          jq -n --arg version "${TAG#v}" --rawfile notes changes.md \
+            --arg url "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$zip" \
+            --arg sha256 "$(cut -d' ' -f1 out/SHA256SUMS)" \
+            --argjson size "$(stat -c %s "out/$zip")" \
+            '{id: "com.fablepeak.peakmail", version: $version, notes: $notes,
+              platforms: {"windows-x86_64": {url: $url, sha256: $sha256, size: $size}}}' \
+            > out/latest.json
+          cat out/latest.json
           gh release create "$TAG" out/peakmail-windows-x86_64.zip out/SHA256SUMS \
-            --verify-tag --title "PeakMail ${TAG#v}" --notes-file notes.md
+            out/latest.json --verify-tag --title "PeakMail ${TAG#v}" --notes-file notes.md

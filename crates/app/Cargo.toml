@@ -29,6 +29,10 @@ libc = "0.2"
 smol.workspace = true
 async-task = "4"
 
+# Replacing the program with a newer download; see `update_windows.rs`.
+[target.'cfg(windows)'.dependencies]
+nsh-updater = "=0.11.0"
+
 [target.'cfg(windows)'.dependencies.nsh-platform-windows]
 version = "=0.11.0"
 default-features = false

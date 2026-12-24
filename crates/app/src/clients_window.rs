@@ -35,6 +35,7 @@ use peakmail_store::{
 };
 
 use crate::{
+    popup,
     actions::{
         Cancel, ExtendNext, ExtendPrev, FocusSearch, ImportContacts, ManageSources, NewClient, SaveNote, SelectNext, SelectPrev,
         ShowClientBoard, ShowClientDirectory, StageLeft, StageRight, Undo as UndoAction,
@@ -1423,7 +1424,7 @@ impl ClientsWindow {
                                 .text_size(theme.small_text_size)
                                 .text_color(transparent_black())
                                 .group_hover(|s| s.text_color(theme.text_faint))
-                                .hover(|s| s.bg(theme.hover).text_color(theme.text))
+                                .hover(|s| s.bg(theme.hover).text_color(theme.text)).pressed(|s| s.bg(theme.selected))
                                 .tooltip(tr("Don't use this book for clients. Its people leave the list; clients stay."))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
@@ -1704,6 +1705,7 @@ impl ClientsWindow {
 
         div()
             .id(("client-row", row))
+            .still()
             .flex()
             .items_center()
             .gap_2p5()
@@ -1716,7 +1718,7 @@ impl ClientsWindow {
             .cursor_pointer()
             .border_b_1()
             .border_color(theme.border_subtle)
-            .when(selected && list_focused, |s| s.bg(theme.selected))
+            .when(selected && list_focused, |s| s.bg(theme.selected_row))
             .when(selected && !list_focused, |s| s.bg(theme.selected_inactive))
             .when(!selected, |s| s.hover(|s| s.bg(theme.hover)))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
@@ -1784,18 +1786,8 @@ impl ClientsWindow {
         let at = self.sort_menu?;
         let items = Sort::ALL.into_iter().map(|sort| {
             let on = sort == self.sort;
-            div()
-                .id(sort.label())
-                .flex()
-                .items_center()
-                .gap_2()
-                .pl_2()
-                .pr_4()
-                .py_1()
-                .cursor_pointer()
-                .text_color(theme.text)
-                .hover(|s| s.bg(theme.hover))
-                .child(div().w(px(12.)).text_color(theme.accent).child(if on { "\u{2713}" } else { "" }))
+            popup::menu_choice(sort.label(), false, theme)
+                .child(popup::tick(on, theme))
                 .child(sort.label())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.sort_menu = None;
@@ -1825,21 +1817,7 @@ impl ClientsWindow {
                         .absolute()
                         .left(at.x)
                         .top(at.y)
-                        .child(
-                        div()
-                            .occlude()
-                            .flex()
-                            .flex_col()
-                            .py_1()
-                            .min_w(px(140.))
-                            .rounded_md()
-                            .bg(theme.elevated)
-                            .border_1()
-                            .border_color(theme.border)
-                            .shadow_lg()
-                            .text_size(theme.text_size)
-                            .children(items),
-                    ),
+                        .child(popup::menu("sort-menu", theme).min_w(px(160.)).children(items)),
                 )
                 .into_any_element(),
         )
@@ -1981,7 +1959,7 @@ pub(crate) fn tool(id: &'static str, label: &'static str, tip: impl Into<SharedS
         .border_color(theme.border)
         .text_size(theme.small_text_size)
         .text_color(theme.text_muted)
-        .hover(|s| s.bg(theme.hover).text_color(theme.text))
+        .hover(|s| s.bg(theme.hover).text_color(theme.text)).pressed(|s| s.bg(theme.selected))
         .tooltip(tip.clone())
         .child(label)
 }
@@ -1997,7 +1975,7 @@ pub(crate) fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, on:
         .border_1()
         .text_size(theme.small_text_size)
         .when(on, |s| s.border_color(theme.accent).bg(theme.selected).text_color(theme.text))
-        .when(!on, |s| s.border_color(theme.border).text_color(theme.text_muted).hover(|s| s.bg(theme.hover).text_color(theme.text)))
+        .when(!on, |s| s.border_color(theme.border).text_color(theme.text_muted).hover(|s| s.bg(theme.hover).text_color(theme.text)).pressed(|s| s.bg(theme.selected)))
         .child(label.into())
 }
 
@@ -2032,7 +2010,7 @@ fn nav_row(
         .rounded_md()
         .cursor_pointer()
         .when(selected, |s| s.bg(theme.selected).text_color(theme.text))
-        .when(!selected, |s| s.text_color(theme.text_muted).hover(|s| s.bg(theme.hover).text_color(theme.text)))
+        .when(!selected, |s| s.text_color(theme.text_muted).hover(|s| s.bg(theme.hover).text_color(theme.text)).pressed(|s| s.bg(theme.selected)))
         .child(div().absolute().left(px(8.)).w(px(12.)).text_color(theme.text_faint).child(glyph))
         .child(div().flex_1().min_w_0().overflow_hidden().line_clamp(1).text_ellipsis().child(label))
         .children(count.filter(|c| *c > 0).map(|c| {
@@ -2074,6 +2052,7 @@ pub fn open(workspace: Entity<Workspace>, focus: Option<Address>, board: bool, c
         min_size: Some((900., 520.)),
         position: None,
         maximized: false,
+        title_bar: None,
         fixed: false,
     };
 
@@ -2295,7 +2274,7 @@ impl Workspace {
                 .text_color(color)
                 .text_size(theme.small_text_size)
                 .when(is_client, |s| s.px_1p5().bg(color.opacity(0.14)).hover(|s| s.bg(color.opacity(0.24))))
-                .when(!is_client, |s| s.hover(|s| s.bg(theme.hover).text_color(theme.text)))
+                .when(!is_client, |s| s.hover(|s| s.bg(theme.hover).text_color(theme.text)).pressed(|s| s.bg(theme.selected)))
                 .tooltip(tip.clone())
                 .on_click(cx.listener(move |_, _, _, cx| {
                     let workspace = cx.entity();

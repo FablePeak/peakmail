@@ -19,7 +19,10 @@ publishes it with its notes (`.github/workflows/release-windows.yml`).
 
 The build stops early if the tag, `Cargo.toml` and `CHANGELOG.md` disagree, and
 nothing is published unless every test passes. The release holds
-`peakmail-windows-x86_64.zip` and its checksum. The name never changes, so this
+`peakmail-windows-x86_64.zip`, its checksum, and `latest.json`. Installed copies
+read that last one and update themselves from it, so **a published release is
+what every copy will download and run**. Since the program is not signed, what
+stands behind an update is GitHub's own TLS and the checksum in that file. The name never changes, so this
 is always the newest one:
 
 ```
@@ -36,7 +39,7 @@ Three things are optional:
   Without them people use an app password.
 - **Microsoft sign-in.** The same, with the secret
   `PEAKMAIL_MICROSOFT_CLIENT_ID`. Without it people need an application ID of
-  their own; README.md says how to register an app.
+  their own; docs/accounts.md says how to register an app.
 - **Signing.** The program is not signed, so Windows warns the first time it is
   started. That needs a code signing certificate.
 
@@ -54,8 +57,8 @@ repository's latest release for updates.
 
 One script cuts the release on a Mac and publishes it. Cutting an official
 release needs the signing certificate and the credentials below, none of which
-are in this repository; building PeakMail for yourself needs none of them (see the
-README).
+are in this repository; building PeakMail for yourself needs none of them (see
+[docs/development.md](docs/development.md#building)).
 
 ## Cutting a release
 

@@ -14,7 +14,7 @@ use nsh_core::keymap::When;
 use nsh_core::platform::Appearance;
 
 use super::app::{self, App, BackgroundExecutor, Context, Entity, root_owner, run_soon, spawn_local, with_app};
-use super::{Action, FocusHandle};
+use super::{Action, FocusHandle, enter};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WindowId(pub u64);
@@ -58,9 +58,9 @@ struct Keyboard {
 thread_local! {
     /// Each pane's redraw signal.
     static PANES: RefCell<HashMap<(u64, u32), Signal<u64>>> = RefCell::new(HashMap::new());
+    /// The pane being drawn: its bit and its signal.
+    static PANE: std::cell::Cell<Option<(u32, Signal<u64>)>> = const { std::cell::Cell::new(None) };
     /// Per window, how often each list row has been touched.
-    /// The signal of the pane being drawn.
-    static PANE: std::cell::Cell<Option<Signal<u64>>> = const { std::cell::Cell::new(None) };
     static ROWS: RefCell<HashMap<u64, Signal<Rc<HashMap<u64, u64>>>>> = RefCell::new(HashMap::new());
     /// The pane each entity that said so is shown in.
     static ENTITY_PANES: RefCell<HashMap<u64, u32>> = RefCell::new(HashMap::new());
@@ -125,7 +125,19 @@ fn pane_signal(id: WindowId, bit: u32) -> Signal<u64> {
 
 /// The signal of the pane being drawn.
 pub(super) fn drawing_pane() -> Option<Signal<u64>> {
-    PANE.get()
+    PANE.get().map(|(_, signal)| signal)
+}
+
+/// The part of a window being drawn, which what floats over it belongs to.
+pub(super) fn drawing_part() -> enter::Part {
+    (drawing_window().0, PANE.get().map_or(0, |(bit, _)| bit))
+}
+
+/// A small part of what is being drawn that is drawn again on its own, when a
+/// signal `draw` read changes. It is not lent the app.
+pub fn region(draw: impl Fn() -> Option<AnyElement> + 'static) -> AnyElement {
+    let id = drawing_window();
+    dynamic(move || drawing_in(id, &draw))
 }
 
 /// A part of a view that [`Context::notify_panes`] draws again without the
@@ -142,9 +154,10 @@ pub fn pane<V: 'static>(
     let signal = pane_signal(id, bit);
     let weak = cx.weak_entity();
     // Made now, while the view is at hand.
-    let outer = PANE.replace(Some(signal));
+    let outer = PANE.replace(Some((bit, signal)));
     let first = RefCell::new(Some(draw(view, window, cx)));
     PANE.set(outer);
+    enter::drawn((id.0, bit));
     dynamic(move || {
         signal.get();
         if let Some(first) = first.borrow_mut().take() {
@@ -155,10 +168,11 @@ pub fn pane<V: 'static>(
                 let Some(entity) = weak.upgrade() else { return Vec::new() };
                 // Panes give no action handlers: those are the root's.
                 drawing_in(id, || {
-                    let outer = PANE.replace(Some(signal));
+                    let outer = PANE.replace(Some((bit, signal)));
                     let drawn =
                         entity.update(app, |view, cx| draw(view, &mut Window::new(id), cx));
                     PANE.set(outer);
+                    enter::drawn((id.0, bit));
                     drawn
                 })
             })
@@ -213,6 +227,9 @@ pub struct WindowSpec {
     /// Where its top left corner was, last time.
     pub position: Option<(f32, f32)>,
     pub maximized: bool,
+    /// How tall a title bar it draws itself, up to the window's top edge.
+    /// Without one the system draws its own above the view.
+    pub title_bar: Option<f32>,
     /// One size, with nothing to resize, minimize or maximize it for.
     pub fixed: bool,
 }
@@ -440,6 +457,7 @@ fn forget(app: &mut App, id: WindowId) {
     PANES.with(|p| p.borrow_mut().retain(|(window, _), _| *window != id.0));
     ROWS.with(|r| r.borrow_mut().remove(&id.0));
     PANED.with(|p| p.borrow_mut().remove(&id.0));
+    enter::forget(id);
     if app.active == Some(id) {
         app.active = None;
     }
@@ -553,6 +571,12 @@ fn open(id: WindowId, spec: WindowSpec, changed: Signal<u64>) {
     attributes.min_size = spec.min_size.map(|(w, h)| {
         Some(nsh_core::geometry::size(nsh_core::geometry::px(w), nsh_core::geometry::px(h)))
     });
+    if let Some(height) = spec.title_bar {
+        let mut bar = nsh_core::desktop::TitleBarOptions::default();
+        bar.style = nsh_core::desktop::TitleBarStyle::Hidden;
+        bar.height = Some(nsh_core::geometry::px(height));
+        attributes.title_bar = Some(bar);
+    }
     attributes.close_on_press = Some(false);
     attributes.resizable = spec.fixed.then_some(false);
     attributes.minimizable = spec.fixed.then_some(false);
@@ -727,6 +751,7 @@ fn draw(id: WindowId) -> AnyElement {
         let drawn = draw(&mut Window::new(id), app);
         let entries = DRAWING.with(|d| d.replace(outer)).map(|d| d.1).unwrap_or_default();
         app.set_entries(id, entries);
+        enter::drawn((id.0, 0));
         drawn
     })
     .unwrap_or_else(|| element::view().into_element())

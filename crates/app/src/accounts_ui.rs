@@ -24,6 +24,7 @@ use peakmail_store::Scope;
 
 use crate::{
     i18n::{tr, trf, trn},
+    popup::{ButtonKind, button},
     text_area::{AreaStyle, TextArea},
     text_input::TextInput,
     theme::Theme,
@@ -2184,49 +2185,6 @@ fn hint(theme: &Theme, text: impl Into<SharedString>) -> Div {
     div().text_size(theme.small_text_size).text_color(theme.text_faint).child(text.into())
 }
 
-/// The three kinds of button in this pane.
-///
-/// An enum rather than a `primary: bool` plus a `.hover()` at the call site:
-/// Every variant sets its hover exactly once, here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ButtonKind {
-    /// The action the pane is for. One per view.
-    Primary,
-    Secondary,
-    /// Destructive, so it turns red rather than merely lighting up.
-    Danger,
-}
-
-pub(crate) fn button(id: impl Into<ElementId>, theme: &Theme, kind: ButtonKind) -> Stateful<Div> {
-    let base = div()
-        .id(id)
-        .flex()
-        .flex_shrink_0()
-        .items_center()
-        .px_2p5()
-        .py_1p5()
-        .rounded_md()
-        .cursor_pointer()
-        .text_size(theme.small_text_size);
-
-    match kind {
-        ButtonKind::Primary => base
-            .bg(theme.primary)
-            .text_color(theme.on_primary)
-            .hover(|s| s.bg(theme.primary_hover)),
-        ButtonKind::Secondary => base
-            .border_1()
-            .border_color(theme.border)
-            .text_color(theme.text_muted)
-            .hover(|s| s.bg(theme.hover).text_color(theme.text)),
-        ButtonKind::Danger => base
-            .border_1()
-            .border_color(theme.border)
-            .text_color(theme.text_muted)
-            .hover(|s| s.bg(theme.hover).text_color(theme.red)),
-    }
-}
-
 /// A one-of-many toggle.
 fn chip(id: impl Into<ElementId>, theme: &Theme, selected: bool) -> Stateful<Div> {
     div()
@@ -2246,7 +2204,7 @@ fn chip(id: impl Into<ElementId>, theme: &Theme, selected: bool) -> Stateful<Div
         .when(!selected, |s| {
             s.border_color(theme.border)
                 .text_color(theme.text_muted)
-                .hover(|s| s.bg(theme.hover))
+                .hover(|s| s.bg(theme.hover)).pressed(|s| s.bg(theme.selected))
         })
 }
 

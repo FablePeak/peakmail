@@ -280,11 +280,11 @@ impl ClientsWindow {
                     .flex()
                     .justify_end()
                     .gap_2()
-                    .child(chip("edit-cancel", tr("Cancel"), false, theme).on_click(cx.listener(|this, _, _, cx| {
+                    .child(crate::clients_import::cancel("edit-cancel", tr("Cancel"), theme).on_click(cx.listener(|this, _, _, cx| {
                         this.edit = None;
                         cx.notify();
                     })))
-                    .child(chip("edit-save", tr("Save  \u{21a9}"), true, theme).on_click(cx.listener(|this, _, _, cx| this.save_edit(cx)))),
+                    .child(crate::clients_import::confirm("edit-save", tr("Save  \u{21a9}"), theme).on_click(cx.listener(|this, _, _, cx| this.save_edit(cx)))),
             )
     }
 
@@ -782,7 +782,7 @@ impl ClientsWindow {
                     .cursor_pointer()
                     .border_b_1()
                     .border_color(theme.border_subtle)
-                    .hover(|s| s.bg(theme.hover))
+                    .hover(|s| s.bg(theme.hover)).pressed(|s| s.bg(theme.selected))
                     .on_click(cx.listener(move |this, _, window, cx| this.open_peek(to_open.clone(), window, cx)))
                     .child(
                         div()

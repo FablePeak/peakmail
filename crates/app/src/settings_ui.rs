@@ -151,7 +151,7 @@ impl Workspace {
                     .rounded(px(tokens::CONTROL_RADIUS))
                     .cursor_pointer()
                     .when(selected, |s| s.bg(theme.folder_selected))
-                    .when(!selected, |s| s.hover(|s| s.bg(theme.hover)))
+                    .when(!selected, |s| s.hover(|s| s.bg(theme.hover)).pressed(|s| s.bg(theme.selected)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(state) = this.settings_ui.as_mut() {
                             if state.section != item {
@@ -224,7 +224,7 @@ impl Workspace {
                     .when(selected, |s| {
                         s.bg(theme.folder_selected).font_weight(FontWeight::SEMIBOLD)
                     })
-                    .when(!selected, |s| s.hover(|s| s.bg(theme.hover)))
+                    .when(!selected, |s| s.hover(|s| s.bg(theme.hover)).pressed(|s| s.bg(theme.selected)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(state) = this.settings_ui.as_mut() {
                             state.page = index;
@@ -1049,7 +1049,7 @@ impl Workspace {
                                 .rounded_md()
                                 .cursor_pointer()
                                 .text_color(theme.text_muted)
-                                .hover(|s| s.bg(theme.hover).text_color(theme.text))
+                                .hover(|s| s.bg(theme.hover).text_color(theme.text)).pressed(|s| s.bg(theme.selected))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.forget_image_domain(domain.clone(), cx)
                                 }))
@@ -1295,7 +1295,7 @@ fn choice(
         .py_1()
         .rounded(px(tokens::CONTROL_RADIUS))
         .cursor_pointer()
-        .hover(|s| s.bg(theme.hover))
+        .hover(|s| s.bg(theme.hover)).pressed(|s| s.bg(theme.selected))
         .child(mark)
         .child(
             div()
@@ -1349,7 +1349,7 @@ pub(crate) fn toggle(id: impl Into<ElementId>, theme: &Theme, on: bool) -> State
         .when(!on, |s| {
             s.border_color(theme.border)
                 .text_color(theme.text)
-                .hover(|s| s.bg(theme.hover))
+                .hover(|s| s.bg(theme.hover)).pressed(|s| s.bg(theme.selected))
         })
 }
 

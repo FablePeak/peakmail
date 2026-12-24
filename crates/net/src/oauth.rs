@@ -167,7 +167,7 @@ const BUILT_IN_CLIENT_SECRET: &str = "";
 
 /// The same for Microsoft: the *Application (client) ID* of an app registered
 /// in Microsoft Entra, or `PEAKMAIL_MICROSOFT_CLIENT_ID`. There is no secret to
-/// go with it. README.md says how to register one.
+/// go with it. docs/accounts.md says how to register one.
 const BUILT_IN_MICROSOFT_CLIENT_ID: &str = "";
 
 /// The credentials identifying *the app* to an issuer, as opposed to the user.

@@ -250,6 +250,50 @@ fn format_from_mime(mime: &str) -> Option<ImageFormat> {
     }
 }
 
+/// How many pixels wide and high a picture says it is, from its first bytes.
+pub fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let big = |at: usize| Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    let big2 = |at: usize| Some(u32::from(u16::from_be_bytes(bytes.get(at..at + 2)?.try_into().ok()?)));
+    let little = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    let little2 = |at: usize| Some(u32::from(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?)));
+    // Three bytes, which is how WebP writes a size less one.
+    let less_one = |at: usize| Some((little2(at)? | u32::from(*bytes.get(at + 2)?) << 16) + 1);
+
+    let size = match sniff(bytes)? {
+        ImageFormat::Png => (big(16)?, big(20)?),
+        ImageFormat::Gif => (little2(6)?, little2(8)?),
+        // The height is negative in one that is stored from the top.
+        ImageFormat::Bmp => (little(18)?, (little(22)? as i32).unsigned_abs()),
+        ImageFormat::Webp => match bytes.get(12..16)? {
+            b"VP8X" => (less_one(24)?, less_one(27)?),
+            b"VP8L" => {
+                let packed = little(21)?;
+                ((packed & 0x3fff) + 1, (packed >> 14 & 0x3fff) + 1)
+            }
+            _ => (little2(26)? & 0x3fff, little2(28)? & 0x3fff),
+        },
+        ImageFormat::Jpeg => {
+            // Segment by segment to the one that starts the picture.
+            let mut at = 2;
+            loop {
+                let marker = *bytes.get(at + 1)?;
+                if *bytes.get(at)? != 0xff {
+                    return None;
+                }
+                match marker {
+                    0xff => at += 1,
+                    0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => {
+                        break (big2(at + 7)?, big2(at + 5)?);
+                    }
+                    _ => at += 2 + big2(at + 2)? as usize,
+                }
+            }
+        }
+        _ => return None,
+    };
+    (size.0 > 0 && size.1 > 0).then_some(size)
+}
+
 /// Identifies a format from its magic bytes.
 fn sniff(bytes: &[u8]) -> Option<ImageFormat> {
     const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
@@ -378,6 +422,25 @@ mod tests {
     fn a_wrong_or_missing_type_falls_back_to_the_bytes() {
         // `application/octet-stream` on a PNG is common enough to matter.
         assert!(decode("application/octet-stream", PNG.to_vec()).is_some());
+    }
+
+    #[test]
+    fn a_picture_says_how_large_it_is() {
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13];
+        png.extend(b"IHDR\0\0\x07\x80\0\0\x04\x38");
+        assert_eq!(dimensions(&png), Some((1920, 1080)));
+        assert_eq!(dimensions(&png[..20]), None, "cut short");
+
+        assert_eq!(dimensions(b"GIF89a\x10\0\x20\0"), Some((16, 32)));
+
+        // A segment of details first, which a camera always writes.
+        let jpeg = b"\xff\xd8\xff\xe0\0\x04ab\xff\xc0\0\x11\x08\x04\x38\x07\x80";
+        assert_eq!(dimensions(jpeg), Some((1920, 1080)));
+        assert_eq!(dimensions(b"\xff\xd8\xff\xe0\0\0\0\0"), None, "leads nowhere");
+
+        let webp = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\0\0\0\0\x7f\x07\0\x37\x04\0";
+        assert_eq!(dimensions(webp), Some((1920, 1080)));
+        assert_eq!(dimensions(b"%PDF-1.7"), None);
         assert!(decode("", vec![0xff, 0xd8, 0xff, 0]).is_some(), "JPEG magic");
         assert!(decode("", b"GIF89a...".to_vec()).is_some());
 

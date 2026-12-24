@@ -296,7 +296,7 @@ impl Workspace {
             .rounded(px(tokens::CONTROL_RADIUS))
             .cursor_pointer()
             .text_color(theme.accent)
-            .hover(|s| s.bg(theme.hover))
+            .hover(|s| s.bg(theme.hover)).pressed(|s| s.bg(theme.selected))
             .on_click(cx.listener(|_, _, _, cx| {
                 let workspace = cx.entity();
                 cx.defer(move |cx| {
@@ -393,7 +393,7 @@ impl Workspace {
                 s.bg(theme.folder_selected)
             })
             .cursor_pointer()
-            .hover(|s| s.bg(theme.hover))
+            .hover(|s| s.bg(theme.hover)).pressed(|s| s.bg(theme.selected))
             .on_click(cx.listener(move |this, _, window, cx| {
                 window.focus(&this.sidebar_focus);
                 this.sidebar_cursor = Some(RowKey::Account(account_id));
@@ -676,7 +676,7 @@ fn twisty(
         .flex_shrink_0()
         .rounded_sm()
         .cursor_pointer()
-        .hover(|s| s.bg(theme.hover))
+        .hover(|s| s.bg(theme.hover)).pressed(|s| s.bg(theme.selected))
         // A press goes to the innermost thing that listens, so the row
         // underneath does not also fire.
         .on_click(on_click)
@@ -808,12 +808,6 @@ fn folder_row(
     disclosure: Disclosure,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> crate::ui::Div {
-    let text_color = if selected {
-        theme.text
-    } else {
-        theme.text_muted
-    };
-
     div()
         .id(id)
         .flex()
@@ -830,7 +824,7 @@ fn folder_row(
         .border_1()
         .border_color(crate::ui::transparent_black())
         .when(selected, |s| s.bg(theme.folder_selected))
-        .when(!selected, |s| s.hover(|s| s.bg(theme.hover)))
+        .when(!selected, |s| s.hover(|s| s.bg(theme.hover)).pressed(|s| s.bg(theme.selected)))
         .on_click(on_click)
         .children(match disclosure {
             Disclosure::Triangle(triangle) => Some(triangle),
@@ -855,11 +849,8 @@ fn folder_row(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_color(text_color)
-                .when(unread > 0, |s| {
-                    s.font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.text)
-                })
+                .text_color(theme.text)
+                .when(selected, |s| s.font_weight(FontWeight::MEDIUM))
                 .child(name),
         )
         .child(match corner {

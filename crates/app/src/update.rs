@@ -18,6 +18,13 @@
 //! is the only thing standing between a compromised release host and a signed
 //! app being replaced by someone else's.
 
+#[cfg(windows)]
+#[path = "update_windows.rs"]
+mod windows;
+
+#[cfg(windows)]
+pub use windows::{Mounted, can_install, check, download, install, take_over, verify};
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -98,11 +105,14 @@ pub struct Release {
     pub dmg_url: String,
     /// Where to send someone whose copy cannot update itself.
     pub page_url: String,
+    /// What the file has to hash to, where the release says.
+    pub sha256: Option<String>,
 }
 
 /// Asks what the latest release is, and returns it only if it is newer.
 ///
 /// `Ok(None)` is the ordinary answer: it means this copy is current.
+#[cfg(not(windows))]
 pub async fn check() -> Result<Option<Release>> {
     if cfg!(target_os = "linux") {
         return check_linux().await;
@@ -201,6 +211,7 @@ fn newest_linux(json: &serde_json::Value, mine: (Version, u32), arch: &str) -> O
             version,
             notes: release["body"].as_str().unwrap_or_default().trim().to_string(),
             dmg_url: String::new(),
+            sha256: None,
             page_url: release["html_url"].as_str().unwrap_or_default().to_string(),
         })
 }
@@ -235,6 +246,7 @@ fn latest_from(json: &serde_json::Value, download: &str) -> Result<Option<Releas
 
     Ok(Some(Release {
         version,
+        sha256: None,
         notes: json["body"].as_str().unwrap_or_default().trim().to_string(),
         dmg_url,
         page_url: json["html_url"].as_str().unwrap_or_default().to_string(),
@@ -246,6 +258,7 @@ fn latest_from(json: &serde_json::Value, download: &str) -> Result<Option<Releas
 /// Written under the system temporary directory rather than beside the app:
 /// nothing here is installed yet, and a half-downloaded disk image sitting in
 /// `/Applications` is litter that outlives the attempt that made it.
+#[cfg(not(windows))]
 pub async fn download(release: &Release) -> Result<PathBuf> {
     let bytes = peakmail_net::http::fetch(&release.dmg_url, "application/octet-stream", MAX_DMG_BYTES)
         .await
@@ -263,16 +276,19 @@ pub async fn download(release: &Release) -> Result<PathBuf> {
 /// A `Drop` rather than a call at the end of [`verify`], because every early
 /// return in there is a failure — exactly the cases where a volume left
 /// mounted is most likely, and least likely to be noticed.
+#[cfg(not(windows))]
 pub struct Mounted {
     mountpoint: PathBuf,
 }
 
+#[cfg(not(windows))]
 impl Mounted {
     pub fn app(&self) -> PathBuf {
         self.mountpoint.join("PeakMail.app")
     }
 }
 
+#[cfg(not(windows))]
 impl Drop for Mounted {
     fn drop(&mut self) {
         // Best effort, and quiet: this runs while an error is on its way up,
@@ -297,6 +313,7 @@ impl Drop for Mounted {
 /// 3. Has Apple notarized it? `spctl` is what Gatekeeper itself would ask on
 ///    first launch, and asking now means a rejection is an update that did
 ///    not happen rather than an app that will not open.
+#[cfg(not(windows))]
 pub fn verify(dmg: &Path) -> Result<Mounted> {
     let mountpoint = std::env::temp_dir()
         .join(format!("peakmail-update-mount-{}", std::process::id()));
@@ -366,7 +383,8 @@ fn requirement() -> String {
 /// app is allowed — the old executable stays alive through its open file
 /// handle — but the copy on disk is no longer the one in memory, and the
 /// longer that is true the stranger the process gets.
-pub fn install(mounted: &Mounted) -> Result<()> {
+#[cfg(not(windows))]
+pub fn install(mounted: Mounted) -> Result<()> {
     let installed = installed_bundle()?;
     let parent = installed.parent().context("the app is installed at the root")?;
 
@@ -483,6 +501,7 @@ fn bundle_for(exe: &Path) -> Option<PathBuf> {
 }
 
 /// Whether this copy is one that could install an update over itself.
+#[cfg(not(windows))]
 pub fn can_install() -> bool {
     installed_bundle().is_ok()
 }
@@ -743,6 +762,7 @@ mod tests {
             notes: String::new(),
             dmg_url: "https://example.test/PeakMail.dmg".into(),
             page_url: "https://example.test/release".into(),
+            sha256: None,
         };
 
         // Mid-flight states are reports, not buttons: pressing "Downloading"

@@ -37,7 +37,7 @@ use crate::settings::Settings;
 
 use crate::{
     i18n::{tr, trf, trn},
-    icons,
+    icons, popup,
     theme::tokens,
     actions::{
         AcceptCompletion, Cancel, CompletionNext, CompletionPrev, DecreaseComposeFont,
@@ -119,6 +119,8 @@ pub struct Composer {
     /// composer that has never been saved works like attaching one to a
     /// composer that has.
     attachments: Vec<Attached>,
+    /// The picture among them that the pointer is on.
+    pub(crate) peek: crate::peek::Peek,
     /// The last file that could not be read, kept on screen until the next
     /// attempt.
     attach_error: Option<String>,
@@ -382,6 +384,7 @@ impl Composer {
             html: draft.html.clone(),
             signature_html: signature_html.clone(),
             attachments: draft.attachments.clone(),
+            peek: Default::default(),
             attach_error: None,
             // False even when the composer opens with files — a forward, or a
             // draft read back from the store. The first save writes them
@@ -490,12 +493,14 @@ impl Composer {
             let chosen = self.format == format;
             div()
                 .id(label)
-                .px_1p5()
-                .py_0p5()
-                .rounded_sm()
+                .flex()
+                .items_center()
+                .h(px(22.))
+                .px_2()
+                .rounded(px(tokens::MENU_ROW_RADIUS))
                 .cursor_pointer()
                 .text_size(theme.small_text_size)
-                .when(chosen, |s| s.bg(theme.text).text_color(theme.background))
+                .when(chosen, |s| s.bg(theme.selected).text_color(theme.text))
                 .when(!chosen, |s| s.text_color(theme.text_faint).hover(|s| s.text_color(theme.text)))
                 .on_click(cx.listener(move |this, _, _, cx| this.set_format(format, cx)))
                 .child(label)
@@ -506,7 +511,7 @@ impl Composer {
             .items_center()
             .gap_0p5()
             .p_0p5()
-            .rounded_md()
+            .rounded(px(tokens::CONTROL_RADIUS))
             .border_1()
             .border_color(theme.border)
             .tooltip(tr("HTML: **bold**, *italic*, - lists and links are formatted; a \
@@ -612,7 +617,14 @@ impl Composer {
         cx.notify();
     }
 
+    /// An attached file's type, name and contents.
+    pub(crate) fn file(&self, index: usize) -> Option<(String, String, Vec<u8>)> {
+        let file = self.attachments.get(index)?;
+        Some((file.mime.clone(), file.name.clone(), file.bytes.clone()))
+    }
+
     fn remove_attachment(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.peek.close();
         if index < self.attachments.len() {
             self.attachments.remove(index);
             self.attachments_changed = true;
@@ -1566,7 +1578,7 @@ impl Composer {
                 .cursor_pointer()
                 .text_size(theme.small_text_size)
                 .text_color(theme.text_muted)
-                .hover(|s| s.bg(theme.hover).text_color(theme.text))
+                .hover(|s| s.bg(theme.hover).text_color(theme.text)).pressed(|s| s.bg(theme.selected))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.write_from_prompt(prompt.clone(), window, cx)
                 }))
@@ -1643,7 +1655,8 @@ fn answering(store: &Store, message: MessageId) -> Option<assist::Answering> {
 fn body_style(text_size: f32, cx: &App) -> AreaStyle {
     let (caret, selection) = page_marks(cx.theme());
     AreaStyle {
-        font_family: Some(cx.theme().mono_font.into()),
+        // The window's own, as the message is read in.
+        font_family: None,
         font_size: Some(px(text_size)),
         line_height: None,
         caret: Some(caret),
@@ -1729,42 +1742,21 @@ impl Composer {
     ) -> AnyElement {
         let current = self.from.addr.clone();
 
-        div()
+        popup::menu("identities", theme)
             .absolute()
-            .top(px(24.))
+            .top(px(26.))
             .left_0()
             .w(px(360.))
             .max_w_full()
-            .py_1()
-            .rounded_md()
-            .bg(theme.elevated)
-            .border_1()
-            .border_color(theme.border)
-            .shadow_lg()
-            .occlude()
             .children(self.identities.iter().enumerate().map(|(index, identity)| {
                 let chosen = identity.addr.eq_ignore_ascii_case(&current);
                 let picked = identity.clone();
 
-                div()
-                    .id(("identity", index))
-                    .flex()
-                    .items_baseline()
-                    .gap_2()
-                    .px_3()
-                    .py_1()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme.hover))
+                popup::menu_choice(("identity", index), false, theme)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.choose_identity(picked.clone(), cx);
                     }))
-                    .child(
-                        div()
-                            .w(px(12.))
-                            .flex_shrink_0()
-                            .text_color(theme.accent)
-                            .child(if chosen { "\u{2713}" } else { "" }),
-                    )
+                    .child(popup::tick(chosen, theme))
                     .child(
                         div()
                             .flex_1()
@@ -1845,6 +1837,12 @@ impl Composer {
             .map(|(index, file)| {
                 let label = format!("{}  {}", file.name, format_size(file.bytes.len() as u32));
                 div()
+                    .id(("attached", index))
+                    .when(crate::peek::may_be_picture(&file.mime, &file.name), |s| {
+                        s.on_hover_at(cx.listener(move |this, at: &Option<_>, _, cx| {
+                            this.peek_file(index, *at, cx)
+                        }))
+                    })
                     .flex()
                     .items_center()
                     .gap_1p5()
@@ -1927,16 +1925,7 @@ impl Composer {
             let is_selected = index == selected;
             let name = address.name.trim().to_string();
 
-            div()
-                .id(("suggestion", index))
-                .flex()
-                .items_baseline()
-                .gap_2()
-                .px_3()
-                .py_1p5()
-                .cursor_pointer()
-                .when(is_selected, |s| s.bg(theme.selected))
-                .when(!is_selected, |s| s.hover(|s| s.bg(theme.hover)))
+            popup::menu_choice(("suggestion", index), is_selected, theme)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(completion) = this.completion.as_mut() {
                         completion.selected = index;
@@ -1967,20 +1956,13 @@ impl Composer {
         // Raised, or the Subject row, a later sibling of this one, would be
         // drawn on top of the list.
         Some(
-                div()
+                popup::menu("suggestions", theme)
                     .z_index(10)
-                    .occlude()
                     .absolute()
                     .top(crate::ui::relative(1.))
-                    .left(px(76.))
+                    .left(px(68.))
                     .right(px(16.))
                     .mt_1()
-                    .py_1()
-                    .rounded_md()
-                    .bg(theme.elevated)
-                    .border_1()
-                    .border_color(theme.border)
-                    .shadow_lg()
                     .children(rows)
                     .into_any_element(),
         )
@@ -2074,7 +2056,7 @@ impl Render for Composer {
                 .rounded(px(tokens::CONTROL_RADIUS))
                 .text_size(theme.small_text_size)
                 .text_color(if on { theme.accent } else { theme.text_muted })
-                .hover(|s| s.bg(theme.hover).text_color(theme.text))
+                .hover(|s| s.bg(theme.hover).text_color(theme.text)).pressed(|s| s.bg(theme.selected))
                 .tooltip(tip)
                 .child(label)
         };
@@ -2114,6 +2096,7 @@ impl Render for Composer {
                             .bg(theme.primary)
                             .text_color(theme.on_primary)
                             .hover(|s| s.bg(theme.primary_hover))
+                            .pressed(|s| s.opacity(0.85))
                     })
                     // Disabled rather than absent: the reason it cannot send
                     // is shown along the same strip.
@@ -2142,6 +2125,7 @@ impl Render for Composer {
                     .rounded(px(tokens::CONTROL_RADIUS))
                     .cursor_pointer()
                     .hover(|s| s.bg(theme.hover))
+                    .pressed(|s| s.bg(theme.selected))
                     .on_click(cx.listener(|this, _, _, cx| this.choose_files(cx)))
                     .child(svg().path(icons::PAPERCLIP).size(px(14.)).text_color(theme.text_muted))
                     .child(tr("Attach")),
@@ -2168,6 +2152,7 @@ impl Render for Composer {
                     .rounded(px(tokens::CONTROL_RADIUS))
                     .cursor_pointer()
                     .hover(|s| s.bg(theme.hover))
+                    .pressed(|s| s.bg(theme.selected))
                     .tooltip(tr("Discard"))
                     .on_click(cx.listener(|this, _, window, cx| this.discard(window, cx)))
                     .child(svg().path(icons::DELETE).size(px(15.)).text_color(theme.red)),
@@ -2301,6 +2286,7 @@ impl Render for Composer {
             // The message, and beside it — for a group — who it goes to.
             .child(div().flex().flex_col().flex_1().min_w_0().h_full().child(toolbar).child(card))
             .children(group_panel)
+            .children(self.peek.render(&theme))
     }
 }
 
@@ -2710,6 +2696,7 @@ impl Workspace {
             min_size: Some((420., 320.)),
             position: None,
             maximized: false,
+            title_bar: None,
             fixed: false,
         };
 

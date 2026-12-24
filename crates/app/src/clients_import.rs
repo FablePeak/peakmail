@@ -25,6 +25,7 @@ use crate::{
     clients::{self, ClientBook},
     clients_profile::link,
     clients_window::{ClientsWindow, Sheet, chip},
+    popup::{self, ButtonKind},
     clock::now_seconds,
     text_input::TextInput,
     theme::Theme,
@@ -415,29 +416,16 @@ impl ClientsWindow {
             Sheet::Mailing => self.render_mailing(theme, cx),
         };
         Some(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
+            popup::scrim("sheet-scrim", theme)
                 .justify_center()
-                .bg(theme.scrim)
                 .occlude()
                 .child(
-                    div()
-                        .id("sheet")
+                    popup::sheet("sheet", theme)
                         .w(px(620.))
                         .max_h(px(620.))
                         .overflow_y_scroll()
-                        .flex()
-                        .flex_col()
                         .gap_3()
                         .p_5()
-                        .rounded_lg()
-                        .bg(theme.elevated)
-                        .border_1()
-                        .border_color(theme.border)
-                        .shadow_lg()
                         .child(body),
                 )
                 .into_any_element(),
@@ -506,11 +494,11 @@ impl ClientsWindow {
                 div().flex().flex_col().gap_1().child(caption(tr("Book"), theme)).child(chips)
             }))
             .child(buttons(
-                chip("new-cancel", tr("Cancel"), false, theme).on_click(cx.listener(|this, _, _, cx| {
+                cancel("new-cancel", tr("Cancel"), theme).on_click(cx.listener(|this, _, _, cx| {
                     this.sheet = None;
                     cx.notify();
                 })),
-                chip("new-create", tr("Add client  \u{21a9}"), true, theme).on_click(cx.listener(|this, _, _, cx| this.create_client(cx))),
+                confirm("new-create", tr("Add client  \u{21a9}"), theme).on_click(cx.listener(|this, _, _, cx| this.create_client(cx))),
             ))
             .into_any_element()
     }
@@ -640,11 +628,12 @@ impl ClientsWindow {
                     ),
             )
             .child(buttons(
-                chip("import-cancel", tr("Cancel"), false, theme).on_click(cx.listener(|this, _, _, cx| {
+                cancel("import-cancel", tr("Cancel"), theme).on_click(cx.listener(|this, _, _, cx| {
                     this.sheet = None;
                     cx.notify();
                 })),
-                chip("import-go", if importing { tr("Importing\u{2026}").to_string() } else { trf("Import {n}", &[("n", &with_address)]) }, with_address > 0, theme)
+                confirm("import-go", if importing { tr("Importing\u{2026}").to_string() } else { trf("Import {n}", &[("n", &with_address)]) }, theme)
+                    .when(with_address == 0, |s| s.opacity(0.5))
                     .on_click(cx.listener(|this, _, _, cx| this.run_import(cx))),
             ))
             .into_any_element()
@@ -738,11 +727,11 @@ impl ClientsWindow {
                 );
             }
             column = column.child(buttons(
-                chip("sources-close", tr("Done"), false, theme).on_click(cx.listener(|this, _, _, cx| {
+                cancel("sources-close", tr("Done"), theme).on_click(cx.listener(|this, _, _, cx| {
                     this.sheet = None;
                     cx.notify();
                 })),
-                chip("sources-add", tr("Add a source"), true, theme).on_click(cx.listener(|this, _, window, cx| this.edit_source(None, window, cx))),
+                confirm("sources-add", tr("Add a source"), theme).on_click(cx.listener(|this, _, window, cx| this.edit_source(None, window, cx))),
             ));
             return column.into_any_element();
         }
@@ -860,17 +849,17 @@ impl ClientsWindow {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(chip("source-test", if testing { tr("Testing\u{2026}") } else { tr("Test") }, false, theme).on_click(cx.listener(
+                    .child(cancel("source-test", if testing { tr("Testing\u{2026}") } else { tr("Test") }, theme).on_click(cx.listener(
                         |this, _, _, cx| this.test_source(cx),
                     )))
                     .child(div().flex_1())
-                    .child(chip("source-cancel", tr("Cancel"), false, theme).on_click(cx.listener(|this, _, _, cx| {
+                    .child(cancel("source-cancel", tr("Cancel"), theme).on_click(cx.listener(|this, _, _, cx| {
                         if let Some(Sheet::Sources(sheet)) = this.sheet.as_mut() {
                             sheet.form = None;
                         }
                         cx.notify();
                     })))
-                    .child(chip("source-save", tr("Save  \u{21a9}"), true, theme).on_click(cx.listener(|this, _, _, cx| this.save_source(cx)))),
+                    .child(confirm("source-save", tr("Save  \u{21a9}"), theme).on_click(cx.listener(|this, _, _, cx| this.save_source(cx)))),
             )
             .into_any_element()
     }
@@ -931,5 +920,14 @@ fn labelled(label: &'static str, input: &Entity<TextInput>, theme: &Theme, windo
 }
 
 fn buttons(cancel: impl crate::ui::ViewChild, confirm: impl crate::ui::ViewChild) -> Div {
-    div().flex().justify_end().gap_2().pt_1().child(cancel).child(confirm)
+    popup::sheet_buttons().child(cancel).child(confirm)
+}
+
+/// The button that leaves things as they are, and the one a sheet is for.
+pub(crate) fn cancel(id: &'static str, label: impl Into<SharedString>, theme: &Theme) -> Div {
+    popup::button(id, theme, ButtonKind::Secondary).child(label.into())
+}
+
+pub(crate) fn confirm(id: &'static str, label: impl Into<SharedString>, theme: &Theme) -> Div {
+    popup::button(id, theme, ButtonKind::Primary).child(label.into())
 }

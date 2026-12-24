@@ -17,19 +17,28 @@
 
 use crate::ui::prelude::*;
 use crate::ui::{
-    AnyElement, Context, MouseButton, Position, SharedString, Window, div, px,
+    Action, AnyElement, Context, MouseButton, Position, SharedString, Window, div, px,
 };
 use peakmail_core::{AccountId, MailboxId, MailboxRole};
 
 use crate::{
+    actions::{
+        Archive, DeleteMessage, Forward, MarkAsSpam, MoveToFolder, NotSpam, Reply, ReplyAll,
+        ToggleFlag, ToggleRead,
+    },
     folder_ui::FolderAction,
     i18n::{tr, trf},
+    icons, popup,
     theme::{Theme, tokens},
     workspace::Workspace,
 };
 
-/// What the menu is taken to measure when it is kept inside the window.
-const MENU_SIZE: (f32, f32) = (220., 150.);
+/// How wide a menu is at least, and the most it is taken to be when it is kept
+/// inside the window.
+const MENU_WIDTH: (f32, f32) = (200., 250.);
+/// What goes around the lines of a menu, and what a divider takes.
+const MENU_EDGE: f32 = 10.;
+const DIVIDER: f32 = 9.;
 
 /// What was right-clicked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +46,8 @@ pub enum MenuTarget {
     /// An account header: the only thing to do here is add a folder to it.
     Account(AccountId),
     Folder(MailboxId),
+    /// The selected messages: the row that was right-clicked is one of them.
+    Messages,
 }
 
 /// An open context menu.
@@ -70,6 +81,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let menu = self.folder_menu.as_ref()?;
+        if menu.target == MenuTarget::Messages {
+            let (items, height) = self.message_menu_items(theme, cx)?;
+            return Some(self.place_menu("message-menu", menu.at, height, items, theme, cx));
+        }
 
         // The account the new folder would belong to, and the folder the other
         // two would act on.
@@ -79,6 +94,7 @@ impl Workspace {
                 let folder = self.mailboxes.iter().find(|m| m.id == id)?;
                 (Some(folder.account_id), Some(folder))
             }
+            MenuTarget::Messages => return None,
         };
 
         // Special-use folders are load-bearing — sync files mail into them by
@@ -92,7 +108,7 @@ impl Workspace {
 
         if let Some(account) = account {
             items.push(
-                self.folder_menu_item(theme, tr("New Folder\u{2026}"), true, cx, move |this, window, cx| {
+                self.menu_item(theme, icons::PLUS, tr("New Folder\u{2026}"), true, cx, move |this, window, cx| {
                     this.open_folder_prompt(FolderAction::Create { account }, window, cx);
                 })
                 .into_any_element(),
@@ -101,15 +117,15 @@ impl Workspace {
 
         if let Some(folder) = folder {
             let id = folder.id;
-            items.push(divider(theme).into_any_element());
+            items.push(popup::menu_divider(theme).into_any_element());
             items.push(
-                self.folder_menu_item(theme, tr("Rename\u{2026}"), !protected, cx, move |this, window, cx| {
+                self.menu_item(theme, icons::PENCIL, tr("Rename\u{2026}"), !protected, cx, move |this, window, cx| {
                     this.open_folder_prompt(FolderAction::Rename { mailbox: id }, window, cx);
                 })
                 .into_any_element(),
             );
             items.push(
-                self.folder_menu_item(theme, tr("Delete\u{2026}"), !protected, cx, move |this, window, cx| {
+                self.menu_item(theme, icons::FOLDER_TRASH, tr("Delete\u{2026}"), !protected, cx, move |this, window, cx| {
                     this.open_folder_prompt(FolderAction::Delete { mailbox: id }, window, cx);
                 })
                 .into_any_element(),
@@ -118,10 +134,10 @@ impl Workspace {
             if protected {
                 items.push(
                     div()
-                        .px_3()
+                        .px_2()
                         .pt_1()
-                        .pb_0p5()
-                        .max_w(px(200.))
+                        .pb_1()
+                        .max_w(px(MENU_WIDTH.0))
                         .text_size(theme.small_text_size)
                         .text_color(theme.text_faint)
                         .child(trf(
@@ -133,15 +149,100 @@ impl Workspace {
             }
         }
 
+        let lines = if folder.is_some() { 3. } else { 1. };
+        let height = MENU_EDGE
+            + lines * tokens::MENU_ROW
+            + if folder.is_some() { DIVIDER } else { 0. }
+            + if protected { 44. } else { 0. };
+        Some(self.place_menu("folder-menu", menu.at, height, items, theme, cx))
+    }
+
+    /// What can be done with the selected messages, in the groups the command
+    /// bar has them in, and how tall that comes to.
+    fn message_menu_items(
+        &self,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<(Vec<AnyElement>, f32)> {
+        let selected = self.selected_envelope()?;
+        let one = !self.is_multi_select();
+        let in_junk = self
+            .mailboxes
+            .iter()
+            .any(|m| m.id == selected.mailbox_id && m.role == MailboxRole::Junk);
+        let flagged = selected.flags.is_flagged();
+        let unread = selected.any_unread();
+
+        type Line = (&'static str, &'static str, bool, Box<dyn Action>);
+        let groups: [Vec<Line>; 3] = [
+            vec![
+                (icons::REPLY, tr("Reply"), one, Box::new(Reply)),
+                (icons::REPLY_ALL, tr("Reply all"), one, Box::new(ReplyAll)),
+                (icons::FORWARD, tr("Forward"), one, Box::new(Forward)),
+            ],
+            vec![
+                (
+                    icons::READ,
+                    if unread { tr("Mark as read") } else { tr("Mark as unread") },
+                    true,
+                    Box::new(ToggleRead),
+                ),
+                (
+                    icons::FLAG,
+                    if flagged { tr("Clear flag") } else { tr("Flag") },
+                    true,
+                    Box::new(ToggleFlag),
+                ),
+            ],
+            vec![
+                (icons::ARCHIVE, tr("Archive"), true, Box::new(Archive)),
+                (icons::FOLDER, tr("Move to folder\u{2026}"), true, Box::new(MoveToFolder)),
+                match in_junk {
+                    true => (icons::FOLDER_INBOX, tr("Not spam"), true, Box::new(NotSpam) as Box<dyn Action>),
+                    false => (icons::FOLDER_JUNK, tr("Report junk"), true, Box::new(MarkAsSpam) as Box<dyn Action>),
+                },
+                (icons::FOLDER_TRASH, tr("Delete"), true, Box::new(DeleteMessage)),
+            ],
+        ];
+
+        let mut height = MENU_EDGE;
+        let mut items = Vec::new();
+        for (index, group) in groups.into_iter().enumerate() {
+            if index > 0 {
+                items.push(popup::menu_divider(theme).into_any_element());
+                height += DIVIDER;
+            }
+            for (icon, label, enabled, action) in group {
+                height += tokens::MENU_ROW;
+                items.push(
+                    self.menu_item(theme, icon, label, enabled, cx, move |_, window, cx| {
+                        window.dispatch_action(action.boxed_clone(), cx);
+                    })
+                    .into_any_element(),
+                );
+            }
+        }
+        Some((items, height))
+    }
+
+    /// Puts a menu at the pointer, over a scrim that takes the next press.
+    fn place_menu(
+        &self,
+        name: &'static str,
+        at: Position,
+        menu_height: f32,
+        items: Vec<AnyElement>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         // Kept inside the window, so a right-click near an edge opens the
         // menu the other way instead of off it.
         let (width, height) = crate::ui::Window::drawing()
             .window_bounds()
             .map_or((f32::MAX, f32::MAX), |(.., width, height, _)| (width, height));
-        let left = menu.at.x.0.min((width - MENU_SIZE.0).max(0.));
-        let top = menu.at.y.0.min((height - MENU_SIZE.1).max(0.));
+        let left = at.x.0.min((width - MENU_WIDTH.1).max(0.));
+        let top = at.y.0.min((height - menu_height - tokens::PANE_GAP).max(0.));
 
-        Some(
             // The same shape as the palette's scrim, and for the same reason:
             // a plain absolute overlay is what actually paints over the panes
             // drawn before it. Wrapping this in `deferred` collapsed it to
@@ -159,46 +260,28 @@ impl Workspace {
                     cx.listener(|this, _, _, cx| this.close_folder_menu(cx)),
                 )
                 .child(
-                    div()
+                    popup::menu(name, theme)
                         .absolute()
                         .left(px(left))
                         .top(px(top))
-                        .flex()
-                        .flex_col()
-                        .py_1()
-                        .min_w(px(180.))
-                        .rounded(px(tokens::CONTROL_RADIUS))
-                        .bg(theme.elevated)
-                        .border_1()
-                        .border_color(theme.border)
-                        .shadow_lg()
-                        .text_size(theme.text_size)
-                        // Takes the press, or the scrim underneath would
-                        // close the menu before the item's own click ran.
-                        .occlude()
+                        .min_w(px(MENU_WIDTH.0))
                         .children(items),
                 )
-                .into_any_element(),
-        )
+                .into_any_element()
     }
 
-    fn folder_menu_item(
+    fn menu_item(
         &self,
         theme: &Theme,
+        icon: &'static str,
         label: &'static str,
         enabled: bool,
         cx: &mut Context<Self>,
         run: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
     ) -> crate::ui::Div {
-        div()
-            .id(label)
-            .px_3()
-            .py_1()
-            .when(enabled, |this| {
-                this.cursor_pointer()
-                    .text_color(theme.text)
-                    .hover(|s| s.bg(theme.hover))
-                    .on_click(cx.listener(move |this, _, window, cx| {
+        let row = if enabled { popup::menu_choice(label, false, theme) } else { popup::menu_row(label, theme) };
+        row.when(enabled, |this| {
+                this.on_click(cx.listener(move |this, _, window, cx| {
                         // Closed first: the prompt that follows takes focus,
                         // and a menu still open behind it is a menu nothing
                         // will dismiss.
@@ -206,13 +289,12 @@ impl Workspace {
                         run(this, window, cx);
                     }))
             })
-            .when(!enabled, |this| this.text_color(theme.text_faint))
-            .child(label)
+            .child(
+                popup::menu_icon(icon, theme)
+                    .when(!enabled, |s| s.text_color(theme.text_faint.opacity(0.6))),
+            )
+            .child(div().when(!enabled, |s| s.text_color(theme.text_faint)).child(label))
     }
-}
-
-fn divider(theme: &Theme) -> crate::ui::Div {
-    div().my_1().h(px(1.)).bg(theme.border_subtle)
 }
 
 /// Whether a folder is one the app and the server both depend on.

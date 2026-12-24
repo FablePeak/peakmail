@@ -255,6 +255,7 @@ pub const VIETNAMESE: &[(&str, &str)] = &[
     ("Use system setting", "Theo hệ thống"),
     ("Report junk", "Đánh dấu là thư rác"),
     ("Flag", "Gắn cờ"),
+    ("Clear flag", "Bỏ gắn cờ"),
     ("All commands", "Tất cả lệnh"),
     ("Undo", "Hoàn tác"),
     ("Show or hide the folders", "Ẩn hoặc hiện thư mục"),
