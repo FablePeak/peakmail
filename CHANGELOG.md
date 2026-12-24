@@ -5,7 +5,7 @@ A section here for a version, if there is one, is its release notes;
 notes are the commit subjects since the last tag. Write for someone who has the
 app and not the source: what changed for them, not which files moved.
 
-## Unreleased
+## 0.2.0
 
 **PeakMail.** This is the first version under a new name. It is based on
 [wes/spool](https://github.com/wes/spool); everything from 0.1.20 down is
