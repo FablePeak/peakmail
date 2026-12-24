@@ -1,0 +1,3 @@
+# The same line endings on every system. Some tests read the source, and the
+# scripts do not run with Windows ones.
+* text=auto eol=lf
