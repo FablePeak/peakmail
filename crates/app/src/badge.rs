@@ -1,4 +1,4 @@
-//! The number on the Dock icon.
+//! The number on the Dock icon, or on the taskbar button on Windows.
 //!
 //! One fact, in the one place someone looks when the window is not in front.
 //! It is only worth having because the watcher keeps it true: a badge that is
@@ -12,19 +12,19 @@
 
 use peakmail_core::{Mailbox, MailboxRole};
 
+/// How many messages wait unread in an inbox.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+fn unread(mailboxes: &[Mailbox]) -> u32 {
+    mailboxes.iter().filter(|m| m.role == MailboxRole::Inbox).map(|m| m.unread).sum()
+}
+
 /// The number to show, or `None` when the icon should carry nothing.
 ///
 /// Separated from the drawing so the rule can be tested without AppKit, which
 /// is where the judgement is: *which* unread mail counts.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn unread_label(mailboxes: &[Mailbox]) -> Option<String> {
-    let unread: u32 = mailboxes
-        .iter()
-        .filter(|m| m.role == MailboxRole::Inbox)
-        .map(|m| m.unread)
-        .sum();
-
-    match unread {
+    match unread(mailboxes) {
         0 => None,
         // Past four digits the badge is unreadable and the exact number has
         // stopped meaning anything different.
@@ -57,7 +57,22 @@ pub fn set(mailboxes: &[Mailbox]) {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Puts the count on the taskbar button.
+#[cfg(windows)]
+pub fn set(mailboxes: &[Mailbox]) {
+    thread_local! {
+        /// What is there now: the folders are read far more often than their
+        /// count changes, and each change draws a picture.
+        static SHOWN: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    }
+    let unread = unread(mailboxes);
+    if SHOWN.replace(Some(unread)) != Some(unread) {
+        // Afterwards: the first count is in hand before there is a window.
+        crate::ui::spawn_local(async move { nsh_core::element::set_badge(unread) }).detach();
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn set(_mailboxes: &[Mailbox]) {}
 
 #[cfg(test)]

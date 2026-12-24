@@ -26,7 +26,7 @@ pub fn open(url: &str) {
 }
 
 #[cfg(windows)]
-fn launch(url: &str) {
+pub(crate) fn launch(url: &str) {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 

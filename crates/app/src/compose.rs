@@ -706,7 +706,7 @@ impl Composer {
         // One that came out of the store is another matter: it was written
         // before, and closing it unchanged must not throw it away.
         if !self.resumed && self.untouched(cx) {
-            self.forget();
+            self.forget(cx);
             return;
         }
         self.write_down(cx);
@@ -731,19 +731,29 @@ impl Composer {
             Ok(id) => {
                 self.draft_id = Some(id);
                 self.attachments_changed = false;
+                self.drafts_changed(cx);
             }
             Err(e) => log::error!("failed to save the draft: {e}"),
         }
     }
 
+    /// Has the mailbox list its drafts again. Afterwards rather than now: it
+    /// may be the mailbox that asked for this to be saved.
+    fn drafts_changed(&self, cx: &mut Context<Self>) {
+        let workspace = self.workspace.clone();
+        cx.defer(move |cx| {
+            let _ = workspace.update(cx, |workspace, cx| workspace.refresh_drafts(cx));
+        });
+    }
+
     /// Drops the stored copy: the draft was sent, discarded, or emptied.
-    fn forget(&mut self) {
+    fn forget(&mut self, cx: &mut Context<Self>) {
         self.save_task = None;
-        if let Some(id) = self.draft_id.take()
-            && let Err(e) = self.store.delete_draft(id)
-        {
+        let Some(id) = self.draft_id.take() else { return };
+        if let Err(e) = self.store.delete_draft(id) {
             log::error!("failed to delete draft {id}: {e}");
         }
+        self.drafts_changed(cx);
     }
 
     /// Saves and closes.
@@ -757,10 +767,8 @@ impl Composer {
 
     /// Saves, and hands an unfinished draft back to the mailbox.
     ///
-    /// Without this a draft closed mid-session is in the store but out of
-    /// reach until the app is restarted — there is no drafts list to open it
-    /// from yet. The mailbox holds it for the next composer, which is what it
-    /// already does for one left over from the last session.
+    /// It is in the mailbox's Drafts either way. This makes it the one that
+    /// "resume draft" goes on with, and says so.
     pub fn hand_back(&mut self, cx: &mut Context<Self>) {
         if self.settled.replace(true) || self.group.is_some() {
             return;
@@ -773,7 +781,7 @@ impl Composer {
 
         self.workspace
             .update(cx, |workspace, cx| {
-                workspace.restored_draft = Some((id, draft));
+                workspace.restored_draft = Some(id);
                 let key = crate::keys::native("cmd-shift-d");
                 workspace.status = match subject.as_str() {
                     "" => trf("Draft saved \u{2014} {key} to keep writing", &[("key", &key)]),
@@ -791,7 +799,7 @@ impl Composer {
     fn discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settled.set(true);
         if self.group.is_none() {
-            self.forget();
+            self.forget(cx);
             self.tell_mailbox(tr("Draft discarded").into(), cx);
         }
         window.remove_window();
@@ -2315,21 +2323,44 @@ impl Workspace {
 
     /// Reopens the draft that was last put down.
     ///
-    /// One draft, not a list: this holds whatever was most recently handed
-    /// back — closed, left over from the last session, or kept because its send
-    /// failed. A real drafts list is BACKLOG #9; until then this is what keeps
-    /// a closed draft reachable at all.
+    /// Whatever was most recently handed back — closed, left over from the
+    /// last session, or kept because its send failed — and after that the
+    /// newest of the drafts listed in the sidebar's Drafts.
     pub fn resume_draft(&mut self, cx: &mut Context<Self>) {
-        let Some((id, draft)) = self.restored_draft.take() else {
-            self.status = tr("No saved draft").into();
-            cx.notify();
-            return;
-        };
+        self.refresh_drafts(cx);
+        let listed = self.drafts.list.iter().map(|draft| draft.id);
+        let last = self.restored_draft.take().filter(|id| listed.clone().any(|d| d == *id));
+        let waiting: Vec<i64> = last.into_iter().chain(listed).collect();
+        match waiting.into_iter().find(|id| self.composer_of_draft(*id, cx).is_none()) {
+            Some(id) => self.open_saved_draft(id, cx),
+            None => self.say(tr("No saved draft"), cx),
+        }
+    }
 
+    /// Opens a draft that was saved, or brings forward the window it is
+    /// already open in.
+    pub(crate) fn continue_draft(&mut self, id: i64, draft: &Draft, cx: &mut Context<Self>) {
+        if let Some(open) = self.composer_of_draft(id, cx) {
+            open.update(cx, |_, window, _| window.activate_window()).ok();
+            return;
+        }
         // Focused in the body rather than the recipients: a draft being
         // resumed already has its recipients, and the cursor belongs where the
         // writing stopped.
-        self.open_composer(&draft, Focus::Body, Some(id), cx);
+        self.open_composer(draft, Focus::Body, Some(id), cx);
+    }
+
+    /// The composer a saved draft is open in.
+    pub(crate) fn composer_of_draft(
+        &mut self,
+        id: i64,
+        cx: &mut Context<Self>,
+    ) -> Option<WindowHandle<Composer>> {
+        self.composers.retain(|handle| handle.entity(cx).is_ok());
+        self.composers
+            .iter()
+            .find(|handle| handle.entity(cx).is_ok_and(|c| c.read(cx).draft_id == Some(id)))
+            .cloned()
     }
 
     /// Opens a reply to the selected message.
@@ -2664,7 +2695,10 @@ impl Workspace {
         // only moment worth sweeping them.
         self.composers.retain(|handle| handle.entity(cx).is_ok());
 
-        if let Some(answering) = draft.replying_to
+        // A saved draft is opened as itself, whatever else answers the same
+        // message.
+        if draft_id.is_none()
+            && let Some(answering) = draft.replying_to
             && let Some(open) = self.composer_answering(answering, cx)
         {
             open.update(cx, |_, window, _| window.activate_window()).ok();

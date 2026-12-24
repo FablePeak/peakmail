@@ -117,6 +117,25 @@ pub enum Scope {
     /// one list, the same front door [`Scope::Account`] is for one account.
     /// A search from it looks through every folder of every account.
     Everything,
+    /// The messages being written on this computer, which are drafts and not
+    /// mail: no list of messages has anything in it here. See
+    /// [`Store::draft_summaries`].
+    Drafts,
+}
+
+/// What a list of drafts says about one of them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DraftSummary {
+    pub id: i64,
+    /// Everyone it goes to, those in Cc and Bcc after the rest.
+    pub to: Vec<Address>,
+    pub subject: String,
+    /// The start of what was written.
+    pub snippet: String,
+    /// When it was last saved.
+    pub updated: i64,
+    /// How many files are on it.
+    pub files: usize,
 }
 
 /// Where a message can be found again on its server.
@@ -1418,6 +1437,9 @@ impl Store {
     /// Marks every message in a mailbox as read. One statement, so it stays
     /// fast on a mailbox with tens of thousands of unread messages.
     pub fn mark_all_read(&self, scope: Scope) -> Result<usize> {
+        if scope == Scope::Drafts {
+            return Ok(0);
+        }
         let mut this = self.lock();
         // The same predicate twice: once against the joined query below,
         // where the columns need qualifying, and once against the bare
@@ -1438,6 +1460,7 @@ impl Store {
                 "m.mailbox_id IN (SELECT id FROM mailboxes WHERE role = 'inbox') AND ?2 = ?2",
                 0,
             ),
+            Scope::Drafts => return Ok(0),
         };
         let tx = this.conn.transaction()?;
 
@@ -1594,15 +1617,50 @@ impl Store {
     ///
     /// Every unsent draft, most recently touched first.
     pub fn drafts(&self) -> Result<Vec<(i64, Draft)>> {
+        self.read_drafts(None)
+    }
+
+    /// One draft, whole.
+    pub fn draft(&self, id: i64) -> Result<Option<Draft>> {
+        Ok(self.read_drafts(Some(id))?.pop().map(|(_, draft)| draft))
+    }
+
+    /// Every unsent draft as a list shows it, most recently touched first:
+    /// without the files, and with only the start of the text.
+    pub fn draft_summaries(&self) -> Result<Vec<DraftSummary>> {
+        let this = self.lock();
+        let mut stmt = this.conn.prepare_cached(
+            "SELECT id, to_addrs, cc_addrs, bcc_addrs, subject, substr(body, 1, 2000), updated_ts,
+                    (SELECT COUNT(*) FROM draft_attachments WHERE draft_id = drafts.id)
+             FROM drafts ORDER BY updated_ts DESC, id DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let mut to = Vec::new();
+            for column in 1..=3 {
+                to.extend(address::decode_list(&row.get::<_, String>(column)?));
+            }
+            Ok(DraftSummary {
+                id: row.get(0)?,
+                to,
+                subject: row.get(4)?,
+                snippet: html::snippet(&row.get::<_, String>(5)?, "", 200),
+                updated: row.get(6)?,
+                files: row.get::<_, i64>(7)? as usize,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    fn read_drafts(&self, only: Option<i64>) -> Result<Vec<(i64, Draft)>> {
         let this = self.lock();
         let mut stmt = this.conn.prepare_cached(
             "SELECT id, from_addr, to_addrs, cc_addrs, bcc_addrs, subject, body,
                     in_reply_to, refs, replying_to, forwarding, format, quoted_html, html
-             FROM drafts ORDER BY updated_ts DESC",
+             FROM drafts WHERE ?1 IS NULL OR id = ?1 ORDER BY updated_ts DESC",
         )?;
 
         let rows = stmt
-            .query_map([], |row| {
+            .query_map([only], |row| {
                 let in_reply_to: String = row.get(7)?;
                 let refs: String = row.get(8)?;
                 let replying_to: Option<i64> = row.get(9)?;
@@ -1645,9 +1703,10 @@ impl Store {
 
         let mut rows = rows;
         let mut files = this.conn.prepare_cached(
-            "SELECT draft_id, name, mime, bytes FROM draft_attachments ORDER BY draft_id, idx",
+            "SELECT draft_id, name, mime, bytes FROM draft_attachments
+             WHERE ?1 IS NULL OR draft_id = ?1 ORDER BY draft_id, idx",
         )?;
-        let attached = files.query_map([], |row| {
+        let attached = files.query_map([only], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 Attached {
@@ -2113,6 +2172,7 @@ fn with_envelopes<R>(
     let mut values: Vec<Value> = Vec::new();
 
     let scope_sql: String = match scope {
+        Scope::Drafts => "1 = 0".to_string(),
         Scope::Mailbox(id) => {
             values.push(id.0.into());
             "m.mailbox_id = ?".to_string()
@@ -2284,6 +2344,7 @@ fn search_rows(conn: &Connection, scope: Scope, text: &str, limit: usize) -> Res
         Scope::Everything => in_folders(folders.keys().copied().collect()),
         Scope::Mailbox(id) => in_folders(vec![id.0]),
         Scope::Account(id) => in_folders(inbox_ids(conn, id)?),
+        Scope::Drafts => in_folders(Vec::new()),
     };
 
     let mut wanted: Vec<Value> = Vec::new();
@@ -3276,6 +3337,39 @@ mod tests {
 
         store.delete_draft(id).unwrap();
         assert!(store.drafts().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_list_of_drafts_says_what_each_is_without_reading_its_files() {
+        let store = Store::in_memory().unwrap();
+        let mut draft = Draft::new(Address::new("Me", "me@example.com"));
+        draft.to = vec![Address::new("Ana", "ana@example.com")];
+        draft.bcc = vec![Address::new("", "bo@example.com")];
+        draft.subject = "Lunch".into();
+        draft.body = "Friday?\n\n> On Monday you wrote".into();
+        draft.attachments = vec![Attached::new("menu.pdf", vec![1; 8])];
+        let id = store.save_draft(None, &draft, 100, DraftFiles::Replace).unwrap();
+        let other = store.save_draft(None, &Draft::default(), 50, DraftFiles::Replace).unwrap();
+
+        let list = store.draft_summaries().unwrap();
+        assert_eq!(list.iter().map(|d| d.id).collect::<Vec<_>>(), [id, other]);
+        assert_eq!(list[0].to.len(), 2, "a blind copy is somebody it goes to");
+        assert_eq!((list[0].subject.as_str(), list[0].updated, list[0].files), ("Lunch", 100, 1));
+        assert!(list[0].snippet.starts_with("Friday?"), "{}", list[0].snippet);
+        assert_eq!(list[1].files, 0);
+
+        assert_eq!(store.draft(id).unwrap().as_ref(), Some(&draft), "and one is read whole");
+        store.delete_draft(id).unwrap();
+        assert_eq!(store.draft(id).unwrap(), None);
+    }
+
+    #[test]
+    fn no_mail_is_listed_under_drafts() {
+        let store = Store::in_memory().unwrap();
+        demo::populate(&store, 20, 1).unwrap();
+        assert!(!store.envelopes(Scope::Everything, &Query::All, 10).unwrap().is_empty());
+        assert!(store.envelopes(Scope::Drafts, &Query::All, 10).unwrap().is_empty());
+        assert_eq!(store.mark_all_read(Scope::Drafts).unwrap(), 0);
     }
 
     #[test]

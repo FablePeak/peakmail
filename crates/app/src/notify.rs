@@ -10,6 +10,7 @@
 //! is *filed* into are not the folder it arrives in, and a first sync of two
 //! thousand messages must not become two thousand banners.
 
+use peakmail_core::MessageId;
 use peakmail_net::Arrival;
 
 /// What one banner says.
@@ -20,6 +21,8 @@ use peakmail_net::Arrival;
 pub struct Banner {
     pub title: String,
     pub body: String,
+    /// The message it is about, when it is about one.
+    pub message: Option<MessageId>,
 }
 
 /// Turns what arrived into what to show.
@@ -39,6 +42,7 @@ pub fn banners(arrived: &[Arrival], total: usize) -> Vec<Banner> {
         return vec![Banner {
             title: crate::i18n::trf("{total} new messages", &[("total", &total)]),
             body: summarize_senders(arrived),
+            message: None,
         }];
     }
 
@@ -50,6 +54,7 @@ pub fn banners(arrived: &[Arrival], total: usize) -> Vec<Banner> {
                 true => crate::i18n::tr("(no subject)").to_string(),
                 false => arrival.subject.clone(),
             },
+            message: Some(arrival.message),
         })
         .collect()
 }
@@ -204,8 +209,61 @@ fn escape_markup(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "freebsd")))]
-pub fn post(_banners: &[Banner]) {}
+/// Posts the banners as Windows' own notifications, which stay in the
+/// notification centre until they are seen to.
+///
+/// Not while PeakMail is what is being looked at: Windows shows them over the
+/// very list the mail has just appeared in, where the Mac holds them back.
+#[cfg(windows)]
+pub fn post(banners: &[Banner]) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static POSTED: AtomicU32 = AtomicU32::new(0);
+
+    if banners.is_empty() || in_front() {
+        return;
+    }
+    let banners = banners.to_vec();
+    crate::ui::spawn_local(async move {
+        for banner in banners {
+            // One with the name of another takes its place, so each has its
+            // own: this run, and how many it has shown.
+            let nth = POSTED.fetch_add(1, Ordering::Relaxed);
+            let id = pressed_id(banner.message, std::process::id(), nth);
+            let shown = nsh_core::element::show_notification(
+                nsh_core::notifications::Notification::new(id, banner.title, banner.body),
+            );
+            if !shown.await {
+                log::debug!("Windows did not show a notification");
+            }
+        }
+    })
+    .detach();
+}
+
+/// Whether the window in front is one of PeakMail's.
+#[cfg(windows)]
+fn in_front() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut process = 0;
+    // SAFETY: no window in front is a null handle, which the second call
+    // answers by leaving `process` at zero.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
+    process == std::process::id()
+}
+
+/// What a notification is called, which is all that comes back when it is
+/// pressed. So it says which message to open.
+#[cfg(windows)]
+fn pressed_id(message: Option<MessageId>, run: u32, nth: u32) -> String {
+    format!("mail-{}-{run}-{nth}", message.map_or(0, |id| id.0))
+}
+
+/// The message a pressed notification is about, if it is about one.
+#[cfg(windows)]
+pub fn pressed_message(id: &str) -> Option<MessageId> {
+    let id = id.strip_prefix("mail-")?.split('-').next()?.parse().ok()?;
+    (id > 0).then_some(MessageId(id))
+}
 
 #[cfg(test)]
 mod tests {
@@ -216,7 +274,19 @@ mod tests {
             account: "Work".into(),
             from: from.into(),
             subject: subject.into(),
+            message: MessageId(7),
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_pressed_notification_says_which_message_it_was_about() {
+        let one = banners(&[arrival("Ana", "One")], 1);
+        assert_eq!(pressed_message(&pressed_id(one[0].message, 4321, 0)), Some(MessageId(7)));
+        let many = banners(&[arrival("Ana", "One")], 40);
+        assert_eq!(pressed_message(&pressed_id(many[0].message, 4321, 1)), None);
+        assert_eq!(pressed_message("something else"), None);
+        assert_eq!(pressed_message("mail-x-1-2"), None);
     }
 
     #[test]
@@ -288,7 +358,7 @@ mod tests {
         if std::env::var_os("PEAKMAIL_TEST_NOTIFY").is_none() {
             return;
         }
-        let banner = Banner { title: "Ana Ruiz".into(), body: "Q&A <tomorrow>".into() };
+        let banner = Banner { title: "Ana Ruiz".into(), body: "Q&A <tomorrow>".into(), message: None };
         smol::block_on(post_over_dbus(&[banner])).expect("the notification service answered");
     }
 }

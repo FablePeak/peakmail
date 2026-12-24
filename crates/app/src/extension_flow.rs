@@ -543,7 +543,7 @@ impl Workspace {
                 Scope::Mailbox(id) => {
                     self.mailboxes.iter().find(|m| m.id == id).map(|m| m.account_id)
                 }
-                Scope::Everything => None,
+                Scope::Everything | Scope::Drafts => None,
             },
             search: self.search_text.clone(),
         };
@@ -658,11 +658,10 @@ impl Workspace {
                 moves.push((message, target));
                 None
             }
-            Effect::Notify { title, body, message: _ } => {
-                // The message an extension wanted opened goes unused: the
-                // notification path takes a title and a body and has no way to
-                // carry a click target yet. Dropped rather than faked.
-                crate::notify::post(&[crate::notify::Banner { title, body }]);
+            Effect::Notify { title, body, message } => {
+                // Opened when it is pressed on Windows. Nothing hears of a
+                // press on the other systems yet.
+                crate::notify::post(&[crate::notify::Banner { title, body, message }]);
                 None
             }
             Effect::Status(line) => Some(line),
@@ -710,7 +709,7 @@ impl Workspace {
                 .iter()
                 .find(|m| m.account_id == account && m.role == MailboxRole::Inbox)
                 .map(|m| m.id),
-            Scope::Everything => None,
+            Scope::Everything | Scope::Drafts => None,
         }
     }
 

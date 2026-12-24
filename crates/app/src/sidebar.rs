@@ -89,6 +89,7 @@ impl Workspace {
                             .unified_inbox
                             .then(|| self.render_unified_row(ring.as_ref(), theme, cx)),
                     )
+                    .children(self.lists_drafts().then(|| self.render_drafts_row(ring.as_ref(), theme, cx)))
                     .children(sections)
                     .child(self.render_add_account(theme, cx))
                     // Below the folders, because a folder is where mail is and
@@ -283,6 +284,45 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// Whether the sidebar has a row for drafts: not on the welcome screen,
+    /// where there is nothing to write from.
+    pub(crate) fn lists_drafts(&self) -> bool {
+        !self.accounts.is_empty() || !self.drafts.list.is_empty()
+    }
+
+    /// The messages being written, above the accounts because a message is
+    /// begun before it is anybody's.
+    fn render_drafts_row(&self, ring: Option<&RowKey>, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let here = self.scope == Scope::Drafts;
+        div()
+            .px_2()
+            .pb_1()
+            .child(
+                folder_row(
+                    "drafts-row",
+                    crate::icons::FOLDER_DRAFTS,
+                    tr("Drafts").into(),
+                    0,
+                    self.drafts.list.len() as u32,
+                    here,
+                    Corner::Count,
+                    theme.text_muted,
+                    theme,
+                    0,
+                    Disclosure::Omitted,
+                    cx.listener(|this, _, window, cx| {
+                        window.focus(&this.sidebar_focus);
+                        this.sidebar_cursor = Some(RowKey::Drafts);
+                        this.select_scope(Scope::Drafts, cx)
+                    }),
+                )
+                .when(ring == Some(&RowKey::Drafts) || (ring.is_none() && here), |row| {
+                    row.bg(theme.folder_selected)
+                }),
+            )
+            .into_any_element()
+    }
+
     /// The last line under the accounts: another one.
     fn render_add_account(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         div()
@@ -298,12 +338,7 @@ impl Workspace {
             .text_color(theme.accent)
             .hover(|s| s.bg(theme.hover)).pressed(|s| s.bg(theme.selected))
             .on_click(cx.listener(|_, _, _, cx| {
-                let workspace = cx.entity();
-                cx.defer(move |cx| {
-                    let section = crate::settings_ui::Section::Accounts;
-                    crate::settings_window::open_at(workspace.clone(), section, cx);
-                    workspace.update(cx, |workspace, cx| workspace.add_account(cx));
-                });
+                crate::settings_window::open_to_add_account(cx.entity(), cx);
             }))
             .child(tr("Add account"))
             .into_any_element()

@@ -65,7 +65,7 @@ impl Workspace {
             Scope::Mailbox(id) => {
                 self.mailboxes.iter().find(|m| m.id == id).map(|m| m.account_id)
             }
-            Scope::Everything => match self.accounts.as_slice() {
+            Scope::Everything | Scope::Drafts => match self.accounts.as_slice() {
                 [only] => Some(only.id),
                 _ => None,
             },

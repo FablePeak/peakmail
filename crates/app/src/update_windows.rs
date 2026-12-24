@@ -2,14 +2,12 @@
 //!
 //! `nsh-updater` does the parts that are the same for every program: reading
 //! what a release offers (`latest.json`, beside the download), checking the
-//! download against it, and swapping the files. What is decided here is when
-//! that may be done at all.
+//! download against it, and unpacking it.
 //!
-//! A download is one folder with the program in it, and an update replaces
-//! **everything** in that folder. Somebody who took `peakmail.exe` out of it
-//! and put it on the desktop has a folder holding a good deal more than
-//! PeakMail, so a folder with anything else in it is never touched: that copy
-//! is sent to the download page instead (see [`only_ours`]).
+//! What is replaced is the program and nothing else, so it does not matter
+//! where the file is or what it is called: on the desktop, in Downloads as
+//! `peakmail (1).exe`, among photos. The download is unpacked in the
+//! temporary folder, and only the program is brought over from there.
 //!
 //! The program is not signed, so nothing proves who built a download beyond
 //! where it came from: both files are asked for over TLS from this project's
@@ -17,9 +15,10 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use anyhow::{Context, Result, bail};
-use nsh_updater::install::{Installation, Staged};
+use nsh_updater::install::Installation;
 use nsh_updater::{Config, Download};
 
 use super::{MAX_DMG_BYTES, MAX_JSON_BYTES, Release, Version, current};
@@ -27,18 +26,32 @@ use super::{MAX_DMG_BYTES, MAX_JSON_BYTES, Release, Version, current};
 const REPOSITORY: &str = "FablePeak/peakmail";
 const PROGRAM: &str = "peakmail.exe";
 
-/// What a download holds beside the program, in lower case.
-const COMPANIONS: &[&str] = &["license.txt"];
+/// The licence as it is shipped beside the program.
+pub const LICENSE: &str = include_str!("../../../LICENSE");
+pub const LICENSE_FILE: &str = "LICENSE.txt";
 
-/// How the updater names what it has yet to clear away.
-const LEFTOVER: &str = ".nsh-updater-";
+/// The program an update took the place of, which can only be deleted once it
+/// has ended; and the new one while it is being copied.
+const OLD: &str = ".peakmail-old-";
+const NEW: &str = ".peakmail-new-";
+/// What an update by version 0.2.1 leaves behind.
+const OLDER: &str = ".nsh-updater-old-";
 
 /// Set for the copy an update starts: the process it takes over from.
 const REPLACES: &str = "PEAKMAIL_REPLACES";
 
-/// The new version, unpacked beside this one and ready to be swapped in.
-/// Dropping it removes what was unpacked.
-pub struct Mounted(Staged);
+/// The new version, unpacked in the temporary folder. Dropping it removes
+/// what was unpacked.
+pub struct Mounted {
+    scratch: PathBuf,
+    program: PathBuf,
+}
+
+impl Drop for Mounted {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.scratch).ok();
+    }
+}
 
 /// A folder to take `latest.json` and the download from instead of GitHub, for
 /// trying an update out before it is published. Not in a released program,
@@ -113,25 +126,70 @@ pub async fn download(release: &Release) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Unpacks the download beside this copy and sees that it holds a program.
+/// Unpacks the download and sees that it holds a program.
 pub fn verify(archive: &Path) -> Result<Mounted> {
-    let installed = installation().context("PeakMail is not in a folder of its own")?;
-    Ok(Mounted(installed.stage(archive)?))
+    static UNPACKED: AtomicU32 = AtomicU32::new(0);
+    let scratch = std::env::temp_dir().join(format!(
+        "peakmail-new-{}-{}",
+        std::process::id(),
+        UNPACKED.fetch_add(1, Ordering::Relaxed),
+    ));
+    std::fs::remove_dir_all(&scratch).ok();
+    let folder = scratch.join("PeakMail");
+    let program = folder.join(PROGRAM);
+    std::fs::create_dir_all(&folder).with_context(|| format!("creating {}", folder.display()))?;
+    let mut new = Mounted { scratch, program };
+    new.program = Installation::directory(&folder, &new.program)
+        .context("unpacking the new version")?
+        .install(archive)?;
+    Ok(new)
 }
 
 /// Puts the new version in place of this one and starts it. The caller quits
 /// at once: the new copy waits for that before it opens the mailbox.
 pub fn install(new: Mounted) -> Result<()> {
-    // Looked at again, because a file may have been put there since.
-    if installation().is_none() {
-        bail!("PeakMail is not in a folder of its own");
+    let program = std::env::current_exe()?;
+    replace(&program, &new.program)?;
+    // Only one that is ours: the same name is a common one.
+    let license = program.with_file_name(LICENSE_FILE);
+    let same = |text: &str| text.lines().eq(LICENSE.lines());
+    if std::fs::read_to_string(&license).is_ok_and(|text| same(&text)) {
+        std::fs::copy(new.program.with_file_name(LICENSE_FILE), &license).ok();
     }
-    let program = new.0.finish()?;
     Command::new(&program)
         .env(REPLACES, std::process::id().to_string())
         .spawn()
         .context("starting the new version")?;
     Ok(())
+}
+
+/// Puts `new` where `program` is, which may be running: Windows lets a running
+/// program be renamed, though not written to or deleted. On any failure the
+/// old one is where it was.
+pub fn replace(program: &Path, new: &Path) -> Result<()> {
+    let id = std::process::id();
+    let arriving = program.with_file_name(format!("{NEW}{id}.exe"));
+    let leaving = program.with_file_name(format!("{OLD}{id}.exe"));
+
+    let put = || -> std::io::Result<()> {
+        // Written out rather than copied, so that nothing noted about the
+        // download goes with it.
+        std::fs::write(&arriving, std::fs::read(new)?)?;
+        if !program.exists() {
+            return std::fs::rename(&arriving, program);
+        }
+        std::fs::rename(program, &leaving)?;
+        std::fs::rename(&arriving, program).inspect_err(|_| {
+            if let Err(e) = std::fs::rename(&leaving, program) {
+                log::error!("the old version could not be put back: {e}");
+            }
+        })
+    };
+    let done = put();
+    std::fs::remove_file(&arriving).ok();
+    // Gone at once when it was not running, and at the next start when it was.
+    std::fs::remove_file(&leaving).ok();
+    done.with_context(|| format!("replacing {}", program.display()))
 }
 
 /// Waits for the copy this one replaces to be gone, and clears away its files.
@@ -143,10 +201,26 @@ pub fn take_over() {
     if let Some(old) = std::env::var(REPLACES).ok().and_then(|id| id.parse().ok()) {
         wait_for(old);
     }
-    if can_install()
-        && let Some(installed) = installation()
+    if published()
+        && let Ok(program) = std::env::current_exe()
+        && let Some(folder) = program.parent()
     {
-        installed.remove_leftovers();
+        remove_leftovers(folder);
+    }
+}
+
+/// Deletes what updates left in `folder`. What is still running stays until
+/// the next time.
+pub fn remove_leftovers(folder: &Path) {
+    let Ok(entries) = std::fs::read_dir(folder) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let ours = (name.starts_with(OLD) || name.starts_with(NEW)) && name.ends_with(".exe")
+            || name.starts_with(OLDER);
+        if ours && entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            std::fs::remove_file(entry.path()).ok();
+        }
     }
 }
 
@@ -167,35 +241,22 @@ fn wait_for(process: u32) {
     }
 }
 
-/// Whether this copy could install an update over itself: a published one, in
-/// a folder of its own that this user may write to.
-pub fn can_install() -> bool {
+/// Whether this is a build that was published, rather than somebody's own.
+fn published() -> bool {
     super::WINDOWS_TAG.is_some_and(|tag| !tag.is_empty())
-        && installation().is_some_and(|installed| installed.can_install())
 }
 
-fn installation() -> Option<Installation> {
-    installation_at(&std::env::current_exe().ok()?)
+/// Whether this copy could install an update over itself: a published one, in
+/// a folder this user may write to.
+pub fn can_install() -> bool {
+    published()
+        && std::env::current_exe().is_ok_and(|program| program.parent().is_some_and(can_write))
 }
 
-fn installation_at(program: &Path) -> Option<Installation> {
-    let folder = program.parent()?;
-    // A drive has no folder around it to unpack beside.
-    folder.parent()?;
-    let named = program.file_name()?.to_string_lossy().eq_ignore_ascii_case(PROGRAM);
-    (named && only_ours(folder)).then(|| Installation::directory(folder, program)).flatten()
-}
-
-/// Whether there is nothing in `folder` but what came in the download. All of
-/// it goes when an update is put there, so one file more is one too many.
-fn only_ours(folder: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(folder) else { return false };
-    entries.into_iter().all(|entry| {
-        entry.is_ok_and(|entry| {
-            let name = entry.file_name().to_string_lossy().to_lowercase();
-            name == PROGRAM || COMPANIONS.contains(&name.as_str()) || name.starts_with(LEFTOVER)
-        })
-    })
+fn can_write(folder: &Path) -> bool {
+    let probe = folder.join(format!("{NEW}{}-probe.exe", std::process::id()));
+    let written = std::fs::write(&probe, "").is_ok();
+    written && std::fs::remove_file(&probe).is_ok()
 }
 
 #[cfg(test)]
@@ -237,26 +298,81 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_with_anything_else_in_it_is_left_alone() {
-        let dir = folder("ours");
-        let program = dir.join(PROGRAM);
-        std::fs::write(&program, "").unwrap();
-        std::fs::write(dir.join("LICENSE.txt"), "").unwrap();
-        std::fs::write(dir.join(".nsh-updater-old-1-peakmail.exe"), "").unwrap();
-        assert!(installation_at(&program).is_some());
+    fn only_the_program_is_replaced_whatever_else_is_there() {
+        let dir = folder("among-others");
+        let program = dir.join("peakmail (1).exe");
+        std::fs::write(&program, "old").unwrap();
+        std::fs::write(dir.join("photo.jpg"), "a photo").unwrap();
+        let new = folder("the-new-one").join(PROGRAM);
+        std::fs::write(&new, "new").unwrap();
 
-        // The desktop, or Downloads: an update would take the photo with it.
-        std::fs::write(dir.join("photo.jpg"), "").unwrap();
-        assert!(installation_at(&program).is_none());
+        replace(&program, &new).unwrap();
+        assert_eq!(std::fs::read_to_string(&program).unwrap(), "new", "under the name it had");
+        assert_eq!(std::fs::read_to_string(dir.join("photo.jpg")).unwrap(), "a photo");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "and nothing is left over");
+
+        std::fs::remove_file(&new).unwrap();
+        replace(&program, &new).unwrap_err();
+        assert_eq!(std::fs::read_to_string(&program).unwrap(), "new", "a failure changes nothing");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(new.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_running_program_is_replaced() {
+        let dir = folder("running");
+        let program = dir.join("sleeps.exe");
+        let system = std::env::var("SystemRoot").unwrap();
+        std::fs::copy(Path::new(&system).join("System32").join("PING.EXE"), &program).unwrap();
+        let mut running = Command::new(&program)
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let new = dir.join("new");
+        std::fs::write(&new, "new").unwrap();
+
+        replace(&program, &new).unwrap();
+        assert_eq!(std::fs::read_to_string(&program).unwrap(), "new");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "the old one waits to be deleted");
+
+        running.kill().unwrap();
+        running.wait().unwrap();
+        // Windows lets go of the file a moment after the program has ended.
+        for _ in 0..50 {
+            remove_leftovers(&dir);
+            if std::fs::read_dir(&dir).unwrap().count() == 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
-    fn a_program_by_another_name_is_left_alone() {
-        let dir = folder("renamed");
-        let program = dir.join("peakmail (1).exe");
-        std::fs::write(&program, "").unwrap();
-        assert!(installation_at(&program).is_none());
+    fn leftovers_are_cleared_and_other_files_are_not() {
+        let dir = folder("leftovers");
+        for name in [
+            ".peakmail-old-1.exe",
+            ".peakmail-new-2.exe",
+            ".nsh-updater-old-3-LICENSE.txt",
+            "peakmail.exe",
+            "notes.txt",
+            "my.peakmail-old-1.exe",
+        ] {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+        remove_leftovers(&dir);
+        let mut left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["my.peakmail-old-1.exe", "notes.txt", "peakmail.exe"]);
+        assert!(can_write(&dir));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

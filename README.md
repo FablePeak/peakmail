@@ -7,7 +7,7 @@ Outlook and any IMAP account. It is written in Rust with native controls, not
 Electron, so it opens at once, searches a large mailbox as you type, and works
 offline.
 
-**[Download for Windows](https://github.com/FablePeak/peakmail/releases/latest/download/peakmail-windows-x86_64.zip)** ·
+**[Download for Windows](https://github.com/FablePeak/peakmail/releases/latest/download/PeakMail-Setup.exe)** ·
 [What is new](CHANGELOG.md) · [Using PeakMail](docs/guide.md)
 
 <picture>
@@ -24,6 +24,8 @@ offline.
 - **Conversations, drafts, signatures and attachments**, with Undo after you
   archive or delete.
 - **Mouse or keyboard.** Every command has a key, and `Ctrl+K` finds the rest.
+- **At home on Windows.** New mail notifies you, unread mail is counted on the
+  taskbar, and PeakMail can be the app that mail links open in.
 - **Your mail stays on your computer.** Passwords are encrypted to your Windows
   account, and pictures from the web are not loaded until you say so.
 - **Optional extras:** a client book built from your mail, writing help from
@@ -32,14 +34,15 @@ offline.
 
 ## Install
 
-1. Download [PeakMail for Windows](https://github.com/FablePeak/peakmail/releases/latest/download/peakmail-windows-x86_64.zip)
-   and unzip it.
-2. Start `peakmail.exe`. It is not signed yet, so Windows may say "Windows
-   protected your PC" the first time: choose **More info**, then **Run anyway**.
+Download [PeakMail-Setup.exe](https://github.com/FablePeak/peakmail/releases/latest/download/PeakMail-Setup.exe)
+and open it. It is not signed yet, so Windows may say "Windows protected your PC"
+the first time: choose **More info**, then **Run anyway**.
 
-Leave the program in the folder it came in, and it updates itself when you press
-**Update Now**. To look around without an account, choose the demo mailbox on the
-first screen.
+It updates itself when you press **Update Now**, and Windows Settings removes it
+like any other app. To look around without an account, choose the demo mailbox on
+the first screen. There is also a
+[zip](https://github.com/FablePeak/peakmail/releases/latest/download/peakmail-windows-x86_64.zip)
+that runs without installing.
 
 ## More
 

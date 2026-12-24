@@ -268,11 +268,10 @@ impl Workspace {
                 .gap_2()
                 .child(
                     button("welcome-add-account", theme, ButtonKind::Primary)
-                        .on_click(cx.listener(|_, _, window, cx| {
-                            // Through the action rather than straight to the
-                            // window: opening Settings reads this workspace,
-                            // and this is the middle of an update to it.
-                            window.dispatch_action(Box::new(crate::actions::OpenSettings), cx);
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            // Straight to the form, once this update of the
+                            // workspace is over: Settings reads it to open.
+                            crate::settings_window::open_to_add_account(cx.entity(), cx);
                         }))
                         .child(tr("Add an Account")),
                 )

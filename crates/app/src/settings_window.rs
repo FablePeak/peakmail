@@ -120,6 +120,16 @@ pub fn open_at(workspace: Entity<Workspace>, section: crate::settings_ui::Sectio
     }
 }
 
+/// Opens the window on the form for a new account.
+///
+/// Later, once whatever is updating the workspace now is done with it.
+pub fn open_to_add_account(workspace: Entity<Workspace>, cx: &mut App) {
+    cx.defer(move |cx| {
+        open_at(workspace.clone(), crate::settings_ui::Section::Accounts, cx);
+        workspace.update(cx, |workspace, cx| workspace.add_account(cx));
+    });
+}
+
 pub fn open(workspace: Entity<Workspace>, cx: &mut App) {
     let existing = workspace.read(cx).settings_window.clone();
     if let Some(open) = existing
@@ -187,6 +197,24 @@ pub fn open(workspace: Entity<Workspace>, cx: &mut App) {
 }
 
 impl Workspace {
+    /// Closes the settings and brings the mailbox forward.
+    pub fn back_to_mail(&mut self, cx: &mut Context<Self>) {
+        let settings = self.settings_window.clone();
+        let mailbox = self.mail_window.clone();
+        self.settings_closed(cx);
+        // Once this update is over: a window that closes draws, and what it
+        // draws reads this workspace.
+        cx.spawn(async move |_, cx| {
+            if let Some(settings) = settings {
+                cx.update(|cx| settings.update(cx, |_, window, _| window.remove_window()).ok()).ok();
+            }
+            if let Some(mailbox) = mailbox {
+                cx.update(|cx| mailbox.update(cx, |_, window, _| window.activate_window()).ok()).ok();
+            }
+        })
+        .detach();
+    }
+
     /// What the window closing means here: the pane's state goes, and the
     /// workspace forgets the window it was in.
     ///

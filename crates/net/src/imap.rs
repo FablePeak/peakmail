@@ -122,6 +122,8 @@ pub struct Arrival {
     /// The sender's name, or their address when they gave no name.
     pub from: String,
     pub subject: String,
+    /// The message itself, for pressing the notification to open.
+    pub message: MessageId,
 }
 
 /// How many arrivals a sync will describe.
@@ -1358,6 +1360,7 @@ async fn sync_folder(
                         false => copy.from.name.clone(),
                     },
                     subject: copy.subject.clone(),
+                    message: copy.id,
                 });
             }
         }
@@ -1390,6 +1393,7 @@ async fn sync_folder(
                             false => msg.from.name.clone(),
                         },
                         subject: msg.subject.clone(),
+                        message: ingested.id,
                     });
                 }
             }

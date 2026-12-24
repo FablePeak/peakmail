@@ -387,10 +387,6 @@ now, so nothing stands in front of it but the agent itself.
 
 ## Caveats
 
-- **On Windows**, there are no new-mail notifications or unread badge yet,
-  and PeakMail cannot be set as the default mail app. A downloaded copy
-  installs a newer one when you press Update Now, as long as it is in a folder
-  with nothing else in it; anywhere else it opens the download page.
 - **An HTML message is written as text**, with the same marks for bold, lists
   and links.
 - **Changes made elsewhere do not arrive.** Archiving, moving and flagging are
@@ -398,13 +394,12 @@ now, so nothing stands in front of it but the agent itself.
   the other direction is not. Sync only asks for UIDs above the highest one it
   has, so a message you archived on your phone stays in the inbox here until
   something else moves it.
-- **No drafts list.** Unfinished drafts are kept, and `ctrl-shift-d` picks
-  them back up, but there is nowhere to browse them yet, and they are not
-  synced to the IMAP Drafts folder.
+- **Drafts stay on this computer.** They are listed under Drafts in the
+  sidebar, but not synced to the IMAP Drafts folder.
 - **A permanent delete cannot be undone.** Deleting out of the Trash removes
   the row, its body and its attachments; everywhere else delete means move to
   Trash, which undo covers.
-- **A tiling window manager outranks the remembered geometry.** If one is
-  running it will reposition the window on launch regardless of what was
-  saved. That is the window manager doing its job, not a bug here.
+- **A tiling window manager has the last word.** If one moves the window as it
+  opens, PeakMail puts it back where it was saved, once. A manager that moves it
+  again keeps it; set PeakMail to float there.
 - The demo mailbox is deterministic: the same size always gives the same mail.

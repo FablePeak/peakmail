@@ -25,6 +25,7 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RowKey {
     AllMail,
+    Drafts,
     Account(AccountId),
     Folder { email: String, path: String },
 }
@@ -60,6 +61,9 @@ impl Workspace {
         let mut rows = Vec::new();
         if self.settings.unified_inbox {
             rows.push(NavRow { key: RowKey::AllMail, depth: 0, children: None, opens: Some(Scope::Everything) });
+        }
+        if self.lists_drafts() {
+            rows.push(NavRow { key: RowKey::Drafts, depth: 0, children: None, opens: Some(Scope::Drafts) });
         }
         for account in self.sorted_accounts() {
             let folders: Vec<_> = self.mailboxes.iter().filter(|m| m.account_id == account.id).collect();
@@ -136,7 +140,7 @@ impl Workspace {
                 let (email, path) = (email.clone(), path.clone());
                 self.toggle_folder_collapsed(&email, &path, cx);
             }
-            RowKey::AllMail => {}
+            RowKey::AllMail | RowKey::Drafts => {}
         }
     }
 

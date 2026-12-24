@@ -200,6 +200,7 @@ impl Workspace {
                 .iter()
                 .find(|m| m.id == id && m.role == MailboxRole::Inbox)
                 .map(|m| Some(m.account_id)),
+            Scope::Drafts => None,
         }
     }
 

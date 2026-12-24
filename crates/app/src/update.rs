@@ -23,7 +23,10 @@
 mod windows;
 
 #[cfg(windows)]
-pub use windows::{Mounted, can_install, check, download, install, take_over, verify};
+pub use windows::{
+    LICENSE, LICENSE_FILE, Mounted, can_install, check, download, install, remove_leftovers, replace,
+    take_over, verify,
+};
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

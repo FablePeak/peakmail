@@ -12,6 +12,8 @@ OPTIONS
                       (or just press cmd-, and use Settings > Accounts)
     --clients         open Clients beside the mailbox
     --board           open Clients on the board
+    --install         install for this Windows user, as PeakMail-Setup.exe does
+    --uninstall       remove the installed copy; mail and settings are kept
     -h, --help        show this message
 
 KEYS
@@ -43,8 +45,8 @@ COMPOSING
     appearing in the message, and is named only on the copy filed in Sent.
 
     cmd-n is always a blank message. A draft you closed, or one whose send
-    failed, is picked back up with cmd-shift-d or File > Resume Draft --
-    never by New Message, which would otherwise open holding a reply to
+    failed, is under Drafts in the sidebar, and cmd-shift-d picks up the
+    last one -- never by New Message, which would otherwise open holding a reply to
     something you were looking at an hour ago.
 
     Attach... at the foot of the window adds files; so does dropping them on

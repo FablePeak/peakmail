@@ -19,8 +19,15 @@ use peakmail_core::mailto::Mailto;
 
 use crate::{theme::Theme, workspace::Workspace};
 
+#[cfg(windows)]
+#[path = "default_mail_windows.rs"]
+mod windows;
+
+#[cfg(windows)]
+pub use windows::{claim, current, register, repair, unregister};
+
 /// Who opens `mailto:` links.
-// Windows gives no way to ask, so only some of these are ever answered there.
+// Windows never answers with the last two.
 #[cfg_attr(windows, allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Handler {
@@ -82,11 +89,6 @@ pub fn current() -> Handler {
     linux::current()
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "freebsd")))]
-pub fn current() -> Handler {
-    Handler::Unbundled
-}
-
 /// Asks macOS to make this app the handler for `mailto:`.
 ///
 /// The answer arrives on whatever queue LaunchServices finishes on, so it is
@@ -121,13 +123,6 @@ pub fn claim() -> smol::channel::Receiver<Result<(), String>> {
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub fn claim() -> smol::channel::Receiver<Result<(), String>> {
     linux::claim()
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "freebsd")))]
-pub fn claim() -> smol::channel::Receiver<Result<(), String>> {
-    let (done, answer) = smol::channel::bounded(1);
-    let _ = done.try_send(Err(tr("Only available on macOS").to_string()));
-    answer
 }
 
 /// Linux keeps the choice in `mimeapps.list`, by desktop entry, and
@@ -290,6 +285,9 @@ impl Workspace {
                         log::info!("macOS did not make PeakMail the default email app: {why}");
                         this.say(tr("Email links still open in another app"), cx);
                     }
+                    (_, Ok(())) if cfg!(windows) => {
+                        this.say(tr("In the window that opens, choose PeakMail under Email"), cx);
+                    }
                     (_, Ok(())) => this.say(tr("Email links still open in another app"), cx),
                 }
                 cx.notify();
@@ -381,7 +379,10 @@ impl Workspace {
                         .gap_3()
                         .pt(px(2.))
                         .children(self.claiming_default_mail.then(|| {
-                            div().text_color(theme.text_faint).child(tr("Waiting for macOS\u{2026}"))
+                            div().text_color(theme.text_faint).child(match cfg!(target_os = "macos") {
+                                true => tr("Waiting for macOS\u{2026}"),
+                                false => tr("Waiting for the system\u{2026}"),
+                            })
                         }))
                         .when(!self.claiming_default_mail, |row| {
                             row.child(

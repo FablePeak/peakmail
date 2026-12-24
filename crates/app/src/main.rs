@@ -27,7 +27,14 @@ mod clients_window;
 mod crash;
 mod dates;
 mod default_mail;
+#[cfg(windows)]
+#[path = "install_windows.rs"]
+mod install;
+#[cfg(windows)]
+#[path = "registry_windows.rs"]
+mod registry;
 mod demo;
+mod drafts;
 mod extension_flow;
 mod extension_ui;
 mod extensions;
@@ -110,8 +117,15 @@ struct Args {
 }
 
 fn parse_args() -> Result<Args> {
+    parse(std::env::args().skip(1))
+}
+
+fn is_mailto(arg: &str) -> bool {
+    arg.get(..7).is_some_and(|scheme| scheme.eq_ignore_ascii_case("mailto:"))
+}
+
+fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args> {
     let mut args = Args { db: None, demo: None, write_config: false, clients: None, links: Vec::new() };
-    let mut argv = std::env::args().skip(1);
 
     while let Some(arg) = argv.next() {
         match arg.as_str() {
@@ -131,9 +145,14 @@ fn parse_args() -> Result<Args> {
                 println!("{}", help());
                 std::process::exit(0);
             }
-            link if link.get(..7).is_some_and(|scheme| scheme.eq_ignore_ascii_case("mailto:")) => {
-                args.links.push(link.to_string());
-            }
+            // How Windows hands over a link that was pressed. Whoever wrote
+            // the link wrote what follows, and a quote mark in it can end the
+            // argument it was put in, so nothing after this is an option.
+            "--mailto" => args.links.extend(argv.by_ref().filter(|arg| is_mailto(arg))),
+            // A notification was pressed with no PeakMail open. Windows adds
+            // the second of its own accord.
+            "-ToastActivated" | "-Embedding" => {}
+            link if is_mailto(link) => args.links.push(link.to_string()),
             other => anyhow::bail!("unrecognized argument: {other}"),
         }
     }
@@ -218,6 +237,13 @@ fn main() -> Result<()> {
     )
     .init();
 
+    #[cfg(windows)]
+    if let Ok(program) = std::env::current_exe()
+        && let Some(job) = install::job(&program, &std::env::args_os().skip(1).collect::<Vec<_>>())
+    {
+        return install::run(job);
+    }
+
     let args = parse_args()?;
 
     if args.write_config {
@@ -259,7 +285,11 @@ fn main() -> Result<()> {
     // top of one in use: if a copy of PeakMail already has this store, it gets
     // the links and this one goes. The Mac sees to that itself.
     #[cfg(windows)]
-    update::take_over();
+    {
+        update::take_over();
+        install::keep_listed();
+        default_mail::repair();
+    }
     #[cfg(not(target_os = "macos"))]
     let other_copies = match instance::claim(&path, &args.links) {
         instance::Start::HandedOver => {
@@ -442,7 +472,23 @@ fn run(start: Start, cx: &mut App) {
     // window already on its way to the screen.
     log::info!("window opened {:?} after launch", launched.elapsed());
 
+    // Only where there is a screen to put it on: off them, NSH has already
+    // found it a better place than the one remembered.
+    if let Some(place) = remembered.filter(on_a_display) {
+        let WindowState { x, y, width, height, maximized } = place;
+        let _ = mailbox.update(cx, |_, window, _| {
+            window.settle_at(ui::Place {
+                x,
+                y,
+                width: width.max(760.),
+                height: height.max(480.),
+                maximized,
+            })
+        });
+    }
+
     let workspace = mailbox.entity(cx).expect("the mailbox window was just opened");
+    workspace.update(cx, |workspace, _| workspace.mail_window = Some(mailbox.clone()));
     #[cfg(debug_assertions)]
     if demo && std::env::var("PEAKMAIL_STRESS_SCROLL").as_deref() == Ok("1") {
         scroll_stress::run(workspace.clone());
@@ -539,6 +585,24 @@ fn run(start: Start, cx: &mut App) {
     })
     .detach();
 
+    // Pressing a notification opens the message it was about. Somebody has to
+    // be listening for Windows to bring the window forward at all.
+    #[cfg(windows)]
+    cx.spawn({
+        let workspace = workspace.clone();
+        let mailbox = mailbox.clone();
+        async move |cx| {
+            loop {
+                let pressed = nsh_core::element::next_notification_press().await;
+                let _ = cx.update(|cx| mailbox.update(cx, |_, window, _| window.activate_window()));
+                if let Some(message) = notify::pressed_message(&pressed) {
+                    workspace.update(cx, |workspace, cx| workspace.open_notified(message, cx));
+                }
+            }
+        }
+    })
+    .detach();
+
     // Making PeakMail that app, from the palette, whichever window is in front.
     ui::on_action({
         let workspace = workspace.clone();
@@ -601,6 +665,19 @@ fn run(start: Start, cx: &mut App) {
     });
 }
 
+/// Whether a remembered place is on one of the displays there are now.
+fn on_a_display(state: &WindowState) -> bool {
+    element::desktop::displays().iter().any(|display| {
+        let bounds = display.bounds;
+        state.is_usable_on(settings::Bounds {
+            x: bounds.origin.x.0,
+            y: bounds.origin.y.0,
+            width: bounds.size.width.0,
+            height: bounds.size.height.0,
+        })
+    })
+}
+
 /// Writes down where the mailbox window is.
 pub(crate) fn remember_window(window: &Window) {
     let Some(geometry) = window_state(window) else { return };
@@ -618,6 +695,31 @@ pub(crate) fn window_state(window: &Window) -> Option<WindowState> {
     window
         .window_bounds()
         .map(|(x, y, width, height, maximized)| WindowState { x, y, width, height, maximized })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parsed(args: &[&str]) -> Result<Args> {
+        parse(args.iter().map(|arg| arg.to_string()))
+    }
+
+    #[test]
+    fn nothing_in_a_link_is_taken_for_an_option() {
+        let args =
+            parsed(&["--mailto", "mailto:ana@example.com", "--db", "x.db", "--write-config"]).unwrap();
+        assert_eq!(args.links, ["mailto:ana@example.com"]);
+        assert!(args.db.is_none() && !args.write_config);
+        assert!(parsed(&["--mailto", "--demo", "5"]).unwrap().demo.is_none());
+    }
+
+    #[test]
+    fn a_pressed_notification_starts_it_like_any_other_way() {
+        assert!(parsed(&["-ToastActivated", "-Embedding"]).unwrap().links.is_empty());
+        assert_eq!(parsed(&["MAILTO:a@example.com"]).unwrap().links.len(), 1);
+        assert!(parsed(&["--no-such-thing"]).is_err());
+    }
 }
 
 /// Writes a commented example `accounts.toml`, without clobbering a real one.

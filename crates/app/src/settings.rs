@@ -619,9 +619,6 @@ impl WindowState {
     /// Smallest window worth restoring. Anything under this is treated as
     /// junk — a minimized or mid-animation frame captured at quit — and the
     /// default placement is used instead.
-    // Nothing asks on Windows: NSH moves a window that would open off the
-    // screens back onto one.
-    #[cfg_attr(windows, allow(dead_code))]
     const MIN_SIDE: f32 = 400.;
 
     /// Whether the remembered rectangle still makes sense on this display.
@@ -630,7 +627,6 @@ impl WindowState {
     /// coordinates that no longer exist leaves someone with an app they can
     /// hear but cannot see, so the geometry has to earn its restoration: it
     /// must be a sane size and still substantially on screen.
-    #[cfg_attr(windows, allow(dead_code))]
     pub fn is_usable_on(&self, display: Bounds) -> bool {
         if !(self.width.is_finite() && self.height.is_finite())
             || !(self.x.is_finite() && self.y.is_finite())
@@ -654,7 +650,6 @@ impl WindowState {
 /// A rectangle in logical points, free of any UI types so that
 /// [`WindowState`] stays testable without an app running.
 #[derive(Debug, Clone, Copy, PartialEq)]
-#[cfg_attr(windows, allow(dead_code))]
 pub struct Bounds {
     pub x: f32,
     pub y: f32,

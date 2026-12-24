@@ -75,14 +75,19 @@ jobs:
           Copy-Item LICENSE (Join-Path $dir 'LICENSE.txt')
           $zip = 'out/peakmail-windows-x86_64.zip'
           Compress-Archive -Path $dir -DestinationPath $zip
-          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-          "$hash  peakmail-windows-x86_64.zip`n" | Set-Content out/SHA256SUMS -NoNewline
+          # The same program: started under this name, it installs itself.
+          Copy-Item target/x86_64-pc-windows-msvc/release/peakmail.exe out/PeakMail-Setup.exe
+          $sums = foreach ($name in 'PeakMail-Setup.exe', 'peakmail-windows-x86_64.zip') {
+            "$((Get-FileHash "out/$name" -Algorithm SHA256).Hash.ToLower())  $name`n"
+          }
+          -join $sums | Set-Content out/SHA256SUMS -NoNewline
           Get-Content out/SHA256SUMS
 
       - uses: actions/upload-artifact@v7
         with:
           name: peakmail-windows-x86_64
           path: |
+            out/PeakMail-Setup.exe
             out/peakmail-windows-x86_64.zip
             out/SHA256SUMS
           if-no-files-found: error
@@ -118,10 +123,11 @@ jobs:
 
           ---
 
-          **To install:** download `peakmail-windows-x86_64.zip`, unzip it and
-          start `peakmail.exe`. Keep it in that folder, by itself, and it can
-          update itself from then on. The program is not signed, so Windows may show
-          "Windows protected your PC" the first time.
+          **To install:** download `PeakMail-Setup.exe` and open it. The program
+          is not signed, so Windows may show "Windows protected your PC" the first
+          time: choose **More info**, then **Run anyway**. To use it without
+          installing, unzip `peakmail-windows-x86_64.zip` and start
+          `peakmail.exe`. Both update themselves from then on.
           NOTES
           # What an installed copy reads to update itself (`update_windows.rs`).
           # The download's own address, not the newest one's: that could be a
@@ -129,11 +135,11 @@ jobs:
           zip=peakmail-windows-x86_64.zip
           jq -n --arg version "${TAG#v}" --rawfile notes changes.md \
             --arg url "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$zip" \
-            --arg sha256 "$(cut -d' ' -f1 out/SHA256SUMS)" \
+            --arg sha256 "$(awk -v f="$zip" '$2 == f { print $1 }' out/SHA256SUMS)" \
             --argjson size "$(stat -c %s "out/$zip")" \
             '{id: "com.fablepeak.peakmail", version: $version, notes: $notes,
               platforms: {"windows-x86_64": {url: $url, sha256: $sha256, size: $size}}}' \
             > out/latest.json
           cat out/latest.json
-          gh release create "$TAG" out/peakmail-windows-x86_64.zip out/SHA256SUMS \
-            out/latest.json --verify-tag --title "PeakMail ${TAG#v}" --notes-file notes.md
+          gh release create "$TAG" out/PeakMail-Setup.exe out/peakmail-windows-x86_64.zip \
+            out/SHA256SUMS out/latest.json --verify-tag --title "PeakMail ${TAG#v}" --notes-file notes.md

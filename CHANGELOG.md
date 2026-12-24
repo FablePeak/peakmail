@@ -5,6 +5,41 @@ A section here for a version, if there is one, is its release notes;
 notes are the commit subjects since the last tag. Write for someone who has the
 app and not the source: what changed for them, not which files moved.
 
+## 0.3.0
+
+**An installer.** Open `PeakMail-Setup.exe` and PeakMail is in the Start menu and
+on the desktop. Windows Settings removes it like any other app, and keeps your
+mail unless you delete it yourself. The zip is still there for running it without
+installing.
+
+**New mail tells you.** A Windows notification says who wrote and about what;
+press it to open the message. Unread mail is counted on the taskbar button.
+
+**The app that mail links open in.** Choose PeakMail as the default mail app in
+Settings, and a mail address on a web page opens a new message here.
+
+**A drafts list.** Drafts, in the sidebar, holds every message you have not sent
+yet. Click one to go on writing it.
+
+**Adding Gmail or Outlook is one step.** Press Sign in, approve in the browser, and
+the account is saved under your name there and its mail starts to arrive. The
+list says that it is on its way, or why it could not be had.
+
+**A smaller download.** The zip is 14 MB instead of 19, and the program 36 MB
+instead of 51.
+
+**Fixed:**
+
+- Signing in to a new account and pressing Save did nothing when the account had no
+  name, with only a line at the foot of the form to say so.
+- Google signs in even when the box for your mail is not ticked. PeakMail now
+  says so instead of failing on every sync.
+- An account added while another was syncing waited for the next launch.
+- The buttons on a message could stay after the pointer had left it.
+- A copy in a folder with other files updates itself too, and leaves them alone.
+- A tiling window manager that moves the window as it opens no longer makes it
+  forget where you left it.
+
 ## 0.2.1
 
 **A roomier, calmer window.** The search shares one row with the window's own

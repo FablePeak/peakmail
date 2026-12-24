@@ -416,12 +416,13 @@ pub struct Workspace {
     /// Held so a second reply to the same message can bring the first forward,
     /// and so every draft can be written out when the app quits.
     pub composers: Vec<crate::ui::WindowHandle<crate::compose::Composer>>,
-    /// What was left unsent when the app last closed, waiting for the next
-    /// composer to pick it up.
+    /// The draft last put down, which is the one "resume draft" goes on with.
     ///
     /// Not opened at launch: a half-written message is something you left, and
     /// a window for it appearing over everything on start-up is not a greeting.
-    pub restored_draft: Option<(i64, peakmail_core::draft::Draft)>,
+    pub restored_draft: Option<i64>,
+    /// The drafts the sidebar's Drafts lists.
+    pub drafts: crate::drafts::Drafts,
     /// The account another is being dragged over, and the folder mail is.
     pub drop_account: Option<String>,
     pub drop_folder: Option<peakmail_core::MailboxId>,
@@ -464,6 +465,8 @@ pub struct Workspace {
     /// The settings window, so a second ⌘, brings it forward rather than
     /// opening a rival copy of the same state.
     pub settings_window: Option<crate::ui::WindowHandle<crate::settings_window::SettingsWindow>>,
+    /// The window this mailbox is in, for the others to bring forward.
+    pub mail_window: Option<crate::ui::WindowHandle<Workspace>>,
     /// The About window, so asking for it again brings it forward.
     pub about_window: Option<crate::ui::WindowHandle<crate::about_window::AboutWindow>>,
     pub sidebar_visible: bool,
@@ -547,6 +550,9 @@ pub struct Workspace {
     /// the middle of one is fetched the moment it ends, where it used to wait
     /// for the next time anything at all happened.
     pending_syncs: std::collections::BTreeSet<String>,
+    /// Whether everything is to be synced once the running sync ends: an
+    /// account was added while it ran, and it does not know of that one.
+    sync_again: bool,
     /// What is wrong with an account, by address, for the sidebar to say.
     ///
     /// Without this a failing account was silent: a sync's failures went to a
@@ -720,6 +726,7 @@ impl Workspace {
             },
             composers: Vec::new(),
             restored_draft: None,
+            drafts: Default::default(),
             drop_account: None,
             drop_folder: None,
             dragging: None,
@@ -734,6 +741,7 @@ impl Workspace {
             settings,
             settings_ui: None,
             settings_window: None,
+            mail_window: None,
             about_window: None,
             sidebar_visible: true,
             list_landed: false,
@@ -761,6 +769,7 @@ impl Workspace {
             watch_tasks: Vec::new(),
             watch_sync_task: None,
             pending_syncs: std::collections::BTreeSet::new(),
+            sync_again: false,
             account_problems: HashMap::new(),
             mark_read_task: None,
             asked_for_sync: false,
@@ -879,7 +888,7 @@ impl Workspace {
     /// That leaves out deleted mail and spam, so with one of those two open the
     /// search stays in it: what else would it be looking for. Unless it names
     /// a folder with `in:`, which is the answer to that.
-    fn listed_scope(&self) -> Scope {
+    pub(crate) fn listed_scope(&self) -> Scope {
         let binned = || {
             self.mailboxes.iter().any(|m| {
                 Scope::Mailbox(m.id) == self.scope && matches!(m.role, MailboxRole::Trash | MailboxRole::Junk)
@@ -1581,6 +1590,12 @@ impl Workspace {
         self.clear_marks();
         self.open = None;
         self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        if scope == Scope::Drafts {
+            // The messages make way at once, not when a query comes back with
+            // nothing: the drafts are drawn where they were.
+            self.replace_rows(Vec::new().into(), cx);
+            self.refresh_drafts(cx);
+        }
         self.reload(cx);
         self.load_follow_ups(cx);
     }
@@ -1745,14 +1760,14 @@ impl Workspace {
     fn select_next(&mut self, _: &SelectNext, _: &mut Window, cx: &mut Context<Self>) {
         // While the palette is open the same keys walk its list instead, so
         // arrow keys never move two cursors at once.
-        if self.move_palette_selection(1, cx) {
+        if self.move_palette_selection(1, cx) || self.step_draft(1, cx) {
             return;
         }
         self.select(self.step(true), cx);
     }
 
     fn select_prev(&mut self, _: &SelectPrev, _: &mut Window, cx: &mut Context<Self>) {
-        if self.move_palette_selection(-1, cx) {
+        if self.move_palette_selection(-1, cx) || self.step_draft(-1, cx) {
             return;
         }
         self.select(self.step(false), cx);
@@ -1874,6 +1889,9 @@ impl Workspace {
     }
 
     fn open_message(&mut self, _: &OpenSelected, _: &mut Window, cx: &mut Context<Self>) {
+        if self.open_draft_at_cursor(cx) {
+            return;
+        }
         self.open_selected(cx);
     }
 
@@ -2403,6 +2421,9 @@ impl Workspace {
     }
 
     fn delete_message(&mut self, _: &DeleteMessage, _: &mut Window, cx: &mut Context<Self>) {
+        if self.discard_draft_at_cursor(cx) {
+            return;
+        }
         let selection = self.selection();
         if selection.is_empty() {
             return;
@@ -3021,6 +3042,16 @@ impl Workspace {
         self.resume_draft(cx);
     }
 
+    /// Shows the message a pressed notification was about.
+    #[cfg(windows)]
+    pub(crate) fn open_notified(&mut self, message: MessageId, cx: &mut Context<Self>) {
+        // Gone by now is an ordinary thing for it to be: the window coming
+        // forward is all there is to do.
+        if let Ok(Some(envelope)) = self.store.envelope(message) {
+            self.reveal_message(&envelope, cx);
+        }
+    }
+
     fn compose_action(&mut self, _: &Compose, _: &mut Window, cx: &mut Context<Self>) {
         self.open_compose(cx);
     }
@@ -3045,16 +3076,10 @@ impl Workspace {
     /// now that a composer is a window of its own that would mean one
     /// appearing over everything at start-up.
     fn restore_draft(&mut self, cx: &mut Context<Self>) {
-        let Ok(mut drafts) = self.store.drafts() else { return };
-        if drafts.is_empty() {
-            return;
-        }
-
-        // The composer holds one draft, so the newest is the one to bring
-        // back. Any others stay in the table rather than being cleaned up:
-        // deleting something the user wrote, to tidy up, is not a trade this
-        // app gets to make.
-        let (id, draft) = drafts.remove(0);
+        self.refresh_drafts(cx);
+        // The newest is the one to bring back; the rest are listed in Drafts.
+        let Some(draft) = self.drafts.list.first() else { return };
+        let id = draft.id;
 
         // Sticky, because the first reload of the message list lands moments
         // after this and would otherwise clear it before it was read.
@@ -3066,7 +3091,7 @@ impl Workspace {
                 &[("subject", &truncate(subject, 40)), ("key", &key)],
             ),
         });
-        self.restored_draft = Some((id, draft));
+        self.restored_draft = Some(id);
         cx.notify();
     }
 
@@ -3102,6 +3127,7 @@ impl Workspace {
                 cx,
             );
             self.keep_unsent(draft_id, draft);
+            self.refresh_drafts(cx);
             return;
         }
 
@@ -3111,6 +3137,10 @@ impl Workspace {
         let subject = draft.subject.trim().to_string();
 
         self.activities.begin(ActivityKind::Send, tr("Sending\u{2026}"));
+        if let Some(id) = draft_id {
+            self.drafts.sending.insert(id);
+            self.refresh_drafts(cx);
+        }
         cx.notify();
 
         // Detached, not held: this must run to the end whatever happens to the
@@ -3121,6 +3151,9 @@ impl Workspace {
 
             this.update(cx, |this, cx| {
                 this.activities.end(ActivityKind::Send);
+                if let Some(id) = draft_id {
+                    this.drafts.sending.remove(&id);
+                }
 
                 match sent {
                     Ok(message_id) => {
@@ -3163,6 +3196,7 @@ impl Workspace {
                         this.keep_unsent(draft_id, draft);
                     }
                 }
+                this.refresh_drafts(cx);
                 cx.notify();
             })
             .ok();
@@ -3183,7 +3217,7 @@ impl Workspace {
             None => self.store.save_draft(None, &draft, now, peakmail_store::DraftFiles::Replace),
         };
         match id {
-            Ok(id) => self.restored_draft = Some((id, draft)),
+            Ok(id) => self.restored_draft = Some(id),
             Err(e) => log::error!("a message that was not sent could not be kept: {e}"),
         }
     }
@@ -4531,6 +4565,10 @@ impl Workspace {
     /// Syncs the inboxes watchers have asked about, unless a sync is running
     /// — in which case its end comes back here.
     fn run_pending_syncs(&mut self, cx: &mut Context<Self>) {
+        if !self.syncing && std::mem::take(&mut self.sync_again) {
+            self.sync_everything_soon(cx);
+            return;
+        }
         if self.syncing || self.pending_syncs.is_empty() {
             return;
         }
@@ -4538,6 +4576,42 @@ impl Workspace {
         // The server said mail arrived. Mail arrives in an inbox, so that is
         // all this looks at.
         self.start_sync_of(SyncMode::Inboxes, Some(accounts), cx);
+    }
+
+    /// Syncs every account now, or as soon as the sync that is running ends.
+    pub(crate) fn sync_everything_soon(&mut self, cx: &mut Context<Self>) {
+        if self.syncing {
+            self.sync_again = true;
+            return;
+        }
+        self.asked_for_sync = true;
+        self.start_sync(SyncMode::Everything, cx);
+    }
+
+    /// Why there is nothing to show although an account is set up: its mail is
+    /// on the way (`true`, with how far along it is), or could not be had
+    /// (`false`, with the reason).
+    pub(crate) fn waiting_for_mail(&self) -> Option<(bool, String)> {
+        let account = match self.scope {
+            Scope::Account(id) => Some(id),
+            Scope::Mailbox(id) => {
+                self.mailboxes.iter().find(|m| m.id == id).map(|m| m.account_id)
+            }
+            Scope::Everything => None,
+            Scope::Drafts => return None,
+        };
+        let email = account
+            .and_then(|id| self.accounts.iter().find(|a| a.id == id))
+            .map(|account| account_key(&account.email));
+        let problem = match &email {
+            Some(email) => self.account_problems.get(email),
+            None => self.account_problems.values().next(),
+        };
+        match (self.syncing, problem) {
+            (true, _) => Some((true, self.status.clone())),
+            (false, Some(problem)) => Some((false, problem.summary())),
+            (false, None) => None,
+        }
     }
 
     /// The folder being looked at, when the view is one folder.
@@ -4855,7 +4929,9 @@ impl Workspace {
                         this.last_arrival_reload = Instant::now();
                         this.reload(cx);
                     }
-                    cx.notify_panes(panes::SIDEBAR | panes::STATUS | panes::OVERLAY);
+                    // An empty list says how far along it is, too.
+                    let list = if this.envelopes.is_empty() { panes::LIST } else { 0 };
+                    cx.notify_panes(panes::SIDEBAR | panes::STATUS | panes::OVERLAY | list);
                 })
                 .ok();
             }
@@ -5721,6 +5797,7 @@ fn scope_lists(scope: Scope, mailboxes: &[Mailbox], mailbox: MailboxId) -> bool 
         // the row out, as it does from one inbox.
         Scope::Everything => mailboxes.iter().any(|m| m.id == mailbox && m.role == MailboxRole::Inbox),
         Scope::Mailbox(id) => id == mailbox,
+        Scope::Drafts => false,
         // The account row lists that account's inbox, so filing a message
         // anywhere else in the same account takes it out of the list — the
         // same way filing out of a folder view does.

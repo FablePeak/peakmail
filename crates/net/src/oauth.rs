@@ -71,11 +71,11 @@ impl Issuer {
     /// the narrower gmail.* scopes only reach the REST API. Microsoft's are on
     /// `outlook.office.com`, not on Graph, for the same reason, and
     /// `offline_access` is what makes it return a refresh token. The identity
-    /// scopes come along so the address can be filled in rather than asked for
-    /// twice.
+    /// scopes come along so the address and the name can be filled in rather
+    /// than asked for twice.
     fn scope(self) -> &'static str {
         match self {
-            Issuer::Google => "https://mail.google.com/ email",
+            Issuer::Google => "https://mail.google.com/ email profile",
             Issuer::Microsoft => {
                 "https://outlook.office.com/IMAP.AccessAsUser.All \
                  https://outlook.office.com/SMTP.Send \
@@ -345,6 +345,8 @@ pub struct Grant {
     /// The address the issuer says this is, from the id token. Used to fill the
     /// form in, and to catch signing in as the wrong account.
     pub email: Option<String>,
+    /// What the person is called there, for naming the account.
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -531,8 +533,28 @@ struct TokenResponse {
     refresh_token: Option<String>,
     #[serde(default)]
     id_token: Option<String>,
+    /// What was granted, which can be less than was asked for.
+    #[serde(default)]
+    scope: Option<String>,
     #[serde(default = "default_expiry")]
     expires_in: u64,
+}
+
+/// Shown when a sign-in went through without the permission to read mail.
+pub const MAIL_NOT_GRANTED: &str = "Google signed you in but did not give PeakMail access to your \
+     mail. Sign in again, and on Google\u{2019}s page tick the box that lets it read, compose and \
+     send your Gmail.";
+
+/// Whether `granted` leaves out the mail.
+///
+/// Google's page has a box to tick for it, and signs in just as well with the
+/// box empty: every sync after that is refused as if the password were wrong.
+/// An answer that does not say what was granted is taken at its word.
+fn lacks_mail(issuer: Issuer, granted: Option<&str>) -> bool {
+    issuer == Issuer::Google
+        && granted.is_some_and(|granted| {
+            !granted.split_whitespace().any(|scope| scope == "https://mail.google.com/")
+        })
 }
 
 fn default_expiry() -> u64 {
@@ -566,6 +588,9 @@ async fn exchange(
 
     let token: TokenResponse = serde_json::from_str(&response.body)
         .with_context(|| format!("{name}'s token response was not the JSON we expected"))?;
+    if lacks_mail(issuer, token.scope.as_deref()) {
+        bail!("{MAIL_NOT_GRANTED}");
+    }
 
     Ok(Grant {
         refresh_token: token.refresh_token.unwrap_or_default(),
@@ -574,6 +599,7 @@ async fn exchange(
             expires_at: Instant::now() + Duration::from_secs(token.expires_in),
         },
         email: token.id_token.as_deref().and_then(email_from_id_token),
+        name: token.id_token.as_deref().and_then(name_from_id_token),
     })
 }
 
@@ -650,16 +676,26 @@ fn without_trace(description: &str) -> &str {
 /// Microsoft leaves `email` out for many work accounts. The name they sign in
 /// with is then the address, unless it has no `@` in it.
 fn email_from_id_token(id_token: &str) -> Option<String> {
-    #[derive(Deserialize)]
-    struct Claims {
-        email: Option<String>,
-        preferred_username: Option<String>,
-    }
-
-    let payload = id_token.split('.').nth(1)?;
-    let json = base64_decode(payload)?;
-    let claims = serde_json::from_slice::<Claims>(&json).ok()?;
+    let claims = claims_of(id_token)?;
     claims.email.or(claims.preferred_username).filter(|address| address.contains('@'))
+}
+
+/// The name in an id token, read on the same terms as the address.
+fn name_from_id_token(id_token: &str) -> Option<String> {
+    let name = claims_of(id_token)?.name?;
+    Some(name.trim().to_string()).filter(|name| !name.is_empty())
+}
+
+#[derive(Deserialize)]
+struct Claims {
+    email: Option<String>,
+    preferred_username: Option<String>,
+    name: Option<String>,
+}
+
+fn claims_of(id_token: &str) -> Option<Claims> {
+    let json = base64_decode(id_token.split('.').nth(1)?)?;
+    serde_json::from_slice(&json).ok()
 }
 
 /// Waits for the browser to come back with a code. `provider` names who the
@@ -787,6 +823,15 @@ mod tests {
     }
 
     #[test]
+    fn a_sign_in_without_the_mail_is_noticed() {
+        let without = Some("openid https://www.googleapis.com/auth/userinfo.email");
+        assert!(lacks_mail(Issuer::Google, without));
+        assert!(!lacks_mail(Issuer::Google, Some("openid https://mail.google.com/")));
+        assert!(!lacks_mail(Issuer::Google, None), "not said");
+        assert!(!lacks_mail(Issuer::Microsoft, without), "says it in words of its own");
+    }
+
+    #[test]
     fn the_scope_is_the_one_that_reaches_imap() {
         // The gmail.readonly / gmail.modify scopes authenticate against the
         // REST API but are rejected by imap.gmail.com, with an error that
@@ -800,6 +845,16 @@ mod tests {
         let payload = crate::encoding::base64_url(br#"{"email":"me@gmail.com","sub":"1"}"#);
         let token = format!("eyJhbGciOiJSUzI1NiJ9.{payload}.signature");
         assert_eq!(email_from_id_token(&token).as_deref(), Some("me@gmail.com"));
+    }
+
+    #[test]
+    fn an_id_token_yields_the_name() {
+        let named = |claims: &str| {
+            name_from_id_token(&format!("h.{}.s", base64_url(claims.as_bytes())))
+        };
+        assert_eq!(named(r#"{"name":" Ana Ruiz "}"#).as_deref(), Some("Ana Ruiz"));
+        assert_eq!(named(r#"{"email":"me@gmail.com"}"#), None);
+        assert_eq!(named(r#"{"name":""}"#), None);
     }
 
     #[test]

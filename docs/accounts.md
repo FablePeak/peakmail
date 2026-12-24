@@ -4,8 +4,10 @@
 
 Press `ctrl-,` and go to **Accounts**. There are three kinds:
 
-**Gmail** is one button. Pick *Gmail*, name the account, press **Sign in with
-Google** — your browser opens, you approve, and that is the setup. PeakMail
+**Gmail** is one button. Pick *Gmail* and press **Sign in with Google** — your
+browser opens, you approve, and that is the setup: the account is saved under
+your name there, and its mail starts to arrive. If Google shows a box for
+reading, composing and sending your mail, tick it. PeakMail
 never sees your Google password, and access is revocable from your Google
 account's security settings at any time.
 
@@ -17,8 +19,8 @@ way, and neither is in PeakMail:
 - Outlook.com leaves IMAP off. Turn it on at outlook.com, under **Settings →
   Mail → Forwarding and IMAP**.
 - An organization can require an administrator to approve an app, and can switch
-  off IMAP or SMTP for its mailboxes. **Test connection** shows which of the two
-  servers refused.
+  off IMAP or SMTP for its mailboxes. **Test connection**, under **Edit**, shows
+  which of the two servers refused.
 
 **Everything else** is a standard IMAP/SMTP server: host, port, SSL/TLS or
 STARTTLS, and a password. **Test connection** authenticates against IMAP *and*
@@ -57,7 +59,8 @@ every copy of the app, so it cannot be kept, and OAuth calls such a client
 loopback redirect, both of which this flow uses: PeakMail opens a listener on an
 OS-assigned port, sends the browser to Google with an S256 challenge, and
 checks the `state` on the way back. The scope requested is
-`https://mail.google.com/`, the only one that reaches IMAP and SMTP. The
+`https://mail.google.com/`, the only one that reaches IMAP and SMTP, along with
+the address and the name, which fill in the account. The
 refresh token goes to the keychain; the hour-long access token is kept in
 memory and never written down.
 

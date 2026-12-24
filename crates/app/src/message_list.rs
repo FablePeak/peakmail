@@ -149,6 +149,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
         let inputs = self.row_inputs;
+        let hovered = self.hovered_row;
         let header = pane(self, window, cx, panes::LIST, Self::list_pane);
         div()
             .flex()
@@ -168,6 +169,14 @@ impl Workspace {
                         crate::ui::MouseButton::Left,
                         cx.listener(|this, _, window, _| window.focus(&this.list_focus)),
                     )
+                    // A row made again under the pointer is never told that the
+                    // pointer left, and opening a message makes the rows again.
+                    // This outlives them, so it hears of it for them.
+                    .on_hover(move |over| {
+                        if !over && hovered.get_untracked().is_some() {
+                            hovered.set(None);
+                        }
+                    })
                     .flex()
                     .flex_col()
                     .flex_1()
@@ -179,6 +188,9 @@ impl Workspace {
 
     fn list_footer_pane(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = cx.theme().clone();
+        if self.showing_drafts() {
+            return vec![self.render_drafts(&theme, cx)];
+        }
         let mut parts = Vec::new();
         if self.envelopes.is_empty() {
             parts.push(self.render_empty_state(&theme).into_any_element());
@@ -238,6 +250,9 @@ impl Workspace {
                 background: theme.background,
                 list,
             }));
+        }
+        if self.showing_drafts() {
+            return vec![self.render_drafts_header(&theme)];
         }
         let mut parts = vec![self.render_list_header(&theme, cx).into_any_element()];
         parts.extend(self.render_label_bar(&theme, cx));
@@ -588,25 +603,36 @@ impl Workspace {
         theme: &Theme,
     ) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
         let searching = !self.search_text.trim().is_empty();
-        let (title, hint) = if searching {
-            (tr("No matches"), tr("Try fewer words, or narrow with an operator"))
+        let waiting = match self.filter {
+            crate::workspace::Filter::All => self.waiting_for_mail(),
+            _ => None,
+        };
+        let (title, hint): (&'static str, SharedString) = if let Some((on_its_way, about)) =
+            waiting.filter(|_| !searching && self.label_filter.is_none() && !self.is_first_run())
+        {
+            match on_its_way {
+                true => (tr("Getting your mail\u{2026}"), about.into()),
+                false => (tr("Could not get your mail"), about.into()),
+            }
+        } else if searching {
+            (tr("No matches"), tr("Try fewer words, or narrow with an operator").into())
         } else if self.label_filter.is_some() {
             (
                 tr("None of these"),
-                tr("Nothing here is this kind of message \u{2014} choose All to see the rest"),
+                tr("Nothing here is this kind of message \u{2014} choose All to see the rest").into(),
             )
         } else if self.is_first_run() {
-            (tr("No mail yet"), tr("Your mail shows here once an account is added"))
+            (tr("No mail yet"), tr("Your mail shows here once an account is added").into())
         } else {
             match self.filter {
                 crate::workspace::Filter::Unread => {
-                    (tr("All caught up"), tr("Nothing unread here"))
+                    (tr("All caught up"), tr("Nothing unread here").into())
                 }
-                crate::workspace::Filter::Flagged => (tr("Nothing flagged"), tr("Press f to flag")),
-                crate::workspace::Filter::All => (tr("Empty"), tr("No messages in this mailbox")),
+                crate::workspace::Filter::Flagged => (tr("Nothing flagged"), tr("Press f to flag").into()),
+                crate::workspace::Filter::All => (tr("Empty"), tr("No messages in this mailbox").into()),
                 crate::workspace::Filter::Priority => (
                     tr("Nothing needs you"),
-                    tr("New mail that does shows here, sorted as it arrives"),
+                    tr("New mail that does shows here, sorted as it arrives").into(),
                 ),
             }
         };
@@ -684,6 +710,7 @@ impl Workspace {
             theme: &theme,
         };
         let row = (!folded).then(|| self.render_row(index, envelope, &row_cx, cx));
+        let hovered = self.hovered_row;
         div()
             .flex()
             .flex_col()
@@ -709,6 +736,13 @@ impl Workspace {
                     .cursor_pointer()
                     .hover(|s| s.bg(theme.hover))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_fold(label, cx)))
+                    // No message is under the pointer here, whatever a row
+                    // made again since has left behind.
+                    .on_hover(move |over| {
+                        if over && hovered.get_untracked().is_some() {
+                            hovered.set(None);
+                        }
+                    })
                     .child(lead().child(
                         svg().path(chevron).size(px(12.)).text_color(theme.text_muted),
                     ))

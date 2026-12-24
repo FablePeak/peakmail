@@ -60,8 +60,11 @@ used to hand back whatever was waiting, which meant it could open holding a
 half-written reply to a message selected an hour ago, recipients and quote
 included. The one command that has to be predictable is the one called New.
 
-Until there is a drafts list to open them from, that hand-back is what keeps a
-closed draft reachable at all.
+**Drafts** in the sidebar lists every message you have not sent yet, newest
+first, and is there whenever there is one. Click a draft, or press `enter` on it,
+to go on writing. Press **Discard** on it, or `backspace`, to delete it: twice, since a deleted draft
+does not come back. Drafts are kept on this computer and are
+not copied to your mail server.
 
 **Attachments** go on with **Attach** at the top, by dropping files
 anywhere on the composer window, or by pasting an image straight from the
@@ -168,6 +171,9 @@ Remembered geometry has to earn its restoration: if it is absurdly small, or
 sits on a display that is no longer attached, it is discarded in favour of a
 centred default. Restoring a window onto coordinates that no longer exist
 leaves you with an app you can hear but cannot see.
+
+If a tiling window manager moves the window as it opens, PeakMail puts it back,
+once. When the manager insists, it wins; set PeakMail to float in it.
 
 Geometry is read once at quit rather than tracked per frame — polling the
 platform for a window rectangle at 120Hz to catch a value that changes when

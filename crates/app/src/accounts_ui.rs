@@ -159,6 +159,10 @@ impl StoredClient {
     }
 }
 
+/// Where making a client of one's own is walked through.
+const GOOGLE_CLIENT_GUIDE: &str = "https://github.com/FablePeak/peakmail/blob/master/docs/accounts.md#using-your-own-google-cloud-client";
+const MICROSOFT_CLIENT_GUIDE: &str = "https://github.com/FablePeak/peakmail/blob/master/docs/accounts.md#the-microsoft-client";
+
 /// How tall the signature's box is: a few lines of a typed signature
 /// without scrolling, and a window onto a longer one.
 const SIGNATURE_HEIGHT: f32 = 96.;
@@ -324,9 +328,11 @@ impl AccountEditor {
     fn to_config(&self, cx: &Context<Workspace>) -> AccountConfig {
         let optional = |value: String| Some(value).filter(|v| !v.is_empty());
 
+        let email = self.value(Field::Email, cx);
         AccountConfig {
-            name: self.value(Field::Name, cx),
-            email: self.value(Field::Email, cx),
+            // Its address is name enough for one nobody has named.
+            name: optional(self.value(Field::Name, cx)).unwrap_or_else(|| email.clone()),
+            email,
             imap_host: self.value(Field::ImapHost, cx),
             // An unparseable port becomes 0, which validation rejects by
             // name — better than silently substituting 993 for a typo.
@@ -342,6 +348,14 @@ impl AccountEditor {
             signature: self.signature.read(cx).text().trim_end().to_string(),
             ..self.carried.clone()
         }
+    }
+
+    /// Whether this is a new account that is signed in to in the browser.
+    ///
+    /// Signing in then says everything there is to say, address included, so
+    /// the form asks nothing else and there is no Save to press after it.
+    fn adds_by_browser(&self) -> bool {
+        self.index.is_none() && self.auth.issuer().is_some()
     }
 
     fn title(&self) -> &'static str {
@@ -501,9 +515,12 @@ impl Workspace {
                 .map_or(0, |s| s.accounts.accounts.len() as u8),
             ..Default::default()
         };
-        Provider::get(ProviderId::Other).apply_to(&mut account);
+        // The one most people come with. The others are a press away.
+        Provider::get(ProviderId::Google).apply_to(&mut account);
 
-        let editor = AccountEditor::new(None, &account, false, cx);
+        let mut editor = AccountEditor::new(None, &account, false, cx);
+        // Told, for with no address yet there is nothing to guess it from.
+        editor.provider = ProviderId::Google;
         if let Some(accounts) = self.accounts_mut() {
             accounts.notice = None;
             accounts.editor = Some(editor);
@@ -753,7 +770,12 @@ impl Workspace {
                 .map(|s| s.accounts.accounts.clone())
                 .unwrap_or_default(),
         };
-        config.upsert(index, draft.clone());
+        // Adding an address that is already here is setting it up again, not
+        // having it twice.
+        let place = index.or_else(|| {
+            config.accounts.iter().position(|a| a.email.eq_ignore_ascii_case(&draft.email))
+        });
+        config.upsert(place, draft.clone());
 
         if let Some(editor) = self.editor_mut() {
             editor.problems.clear();
@@ -762,6 +784,8 @@ impl Workspace {
         cx.notify();
 
         let added = index.is_none();
+        // A new way in is worth trying at once, whatever came of the old one.
+        let reconnected = signed_in || !password.is_empty();
         cx.spawn(async move |this, cx| {
             let email = draft.email.clone();
             let written = cx
@@ -806,12 +830,26 @@ impl Workspace {
                             // that is where it gets synced: the copy that
                             // opens there starts on it straight away.
                             this.leave_demo(None, cx);
-                        } else if added {
+                        } else if added || reconnected {
                             // A new account's mail, now rather than at the
                             // next launch: on a first run, an empty window
                             // after pressing Save reads as a failure.
-                            this.asked_for_sync = true;
-                            this.start_sync(peakmail_net::SyncMode::Everything, cx);
+                            this.account_problems
+                                .remove(&crate::workspace::account_key(&draft.email));
+                            this.sync_everything_soon(cx);
+                            if added {
+                                // And the window it arrives in, not the one
+                                // that was in front of it.
+                                this.select_scope(peakmail_store::Scope::Everything, cx);
+                                this.say(
+                                    trf(
+                                        "Added {email}. Its mail is on its way.",
+                                        &[("email", &draft.email)],
+                                    ),
+                                    cx,
+                                );
+                                this.back_to_mail(cx);
+                            }
                         }
                     }
                     Err(e) => {
@@ -1018,7 +1056,7 @@ impl Workspace {
             Scope::Mailbox(id) => {
                 self.mailboxes.iter().any(|m| m.id == id && m.account_id == account)
             }
-            Scope::Everything => false,
+            Scope::Everything | Scope::Drafts => false,
         }
     }
 
@@ -1170,7 +1208,7 @@ impl Workspace {
                         true => StoredClient::Own(client),
                         false => StoredClient::BuiltIn,
                     };
-                    anyhow::Ok((email, stored))
+                    anyhow::Ok((email, grant.name, stored))
                 })
                 .await;
 
@@ -1179,7 +1217,25 @@ impl Workspace {
                 // provider may have been picked while the browser was open.
                 let editor = this.editor_mut().filter(|e| e.auth.issuer() == Some(issuer));
                 match result {
-                    Ok((email, stored)) => {
+                    Ok((email, called, stored)) => {
+                        // Called what they are called there, unless the form
+                        // already has a name of their own choosing.
+                        // Two accounts of one person need telling apart, and
+                        // the second keeps its address for that.
+                        let taken = this.settings_ui.as_ref().is_some_and(|state| {
+                            state.accounts.accounts.iter().any(|a| Some(&a.name) == called.as_ref())
+                        });
+                        if let Some(editor) = this.editor_mut()
+                            && let Some(called) = called.filter(|_| !taken)
+                        {
+                            let name = editor.input(Field::Name).clone();
+                            if name.read(cx).text().trim().is_empty() {
+                                name.update(cx, |input, cx| input.set_content(called, cx));
+                            }
+                        }
+                        // Borrowed anew, for the form was given back above.
+                        let editor =
+                            this.editor_mut().filter(|e| e.auth.issuer() == Some(issuer));
                         let fields = editor.map(|editor| {
                             editor.sign_in = SignInState::Done(email.clone());
                             editor.signed_in = Some(issuer);
@@ -1193,10 +1249,15 @@ impl Workspace {
                             // in the form; blank means "the stored one".
                             secret.update(cx, |input, cx| input.set_content("", cx));
                         }
+                        // Signed in is what a new account needed to be.
+                        if this.editor_mut().is_some_and(|editor| editor.adds_by_browser()) {
+                            this.save_account(cx);
+                        }
                     }
                     Err(e) => {
                         if let Some(editor) = editor {
-                            editor.sign_in = SignInState::Failed(format!("{e:#}"));
+                            let why = crate::i18n::translated(&format!("{e:#}"));
+                            editor.sign_in = SignInState::Failed(why);
                         }
                     }
                 }
@@ -1641,6 +1702,10 @@ impl Workspace {
         // ask about is the person, not the plumbing.
         let preset = provider.is_preset();
         let busy = editor.busy;
+        let adding = editor.index.is_none();
+        let by_browser = editor.adds_by_browser();
+        // Only when the sign-in could not say which address it was for.
+        let ask_address = !by_browser || matches!(editor.sign_in, SignInState::Failed(_));
         // The signature is shaped outside the element tree's text style, so
         // without the theme's ink it is the window's default black, whatever
         // the theme. Set on every render so a theme change follows it.
@@ -1670,17 +1735,23 @@ impl Workspace {
                 ),
             )
             // Identity
-            .child(
-                div()
-                    .flex()
-                    .gap_3()
-                    .child(self.render_field(Field::Name, None, theme, window, cx))
-                    .child(self.render_field(Field::Email, None, theme, window, cx)),
-            )
+            .when(ask_address, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .gap_3()
+                        .child(self.render_field(Field::Email, None, theme, window, cx))
+                        .when(!by_browser, |this| {
+                            this.child(self.render_field(Field::Name, None, theme, window, cx))
+                        }),
+                )
+            })
             // Colour. Sits with the name and the address because that is what
             // it is: the account's third identifying mark, and the one doing
             // the work in a unified list where the other two are not showing.
-            .child(
+            // A new account has one picked for it, and can be given another
+            // once it is there.
+            .when(!adding, |this| this.child(
                 group(theme, tr("Colour"))
                     .child(
                         div().flex().flex_wrap().gap_2().children(
@@ -1694,7 +1765,7 @@ impl Workspace {
                         ),
                     )
                     .child(hint(theme, tr("Marks this account's mail and folders in the sidebar."))),
-            )
+            ))
             // Authentication. A preset already knows how its provider signs
             // in — Gmail is OAuth — so the choice is offered only where
             // there is one to make. Picking it is the whole point of picking
@@ -1721,7 +1792,7 @@ impl Workspace {
             // that must not be edited read as four fields that could be.
             // Stated as a line of text instead, so the form is short without
             // being a black box about what it connects to.
-            .when(preset, |this| {
+            .when(preset && !by_browser, |this| {
                 this.child(hint(
                     theme,
                     trf(
@@ -1796,7 +1867,7 @@ impl Workspace {
                         ),
                 )
             })
-            .child(
+            .when(!adding, |this| this.child(
                 group(theme, tr("Signature"))
                     .child(
                         // The area grows to fit what is in it, so the box
@@ -1822,7 +1893,7 @@ impl Workspace {
                         theme,
                         tr("Added above the quoted text when you reply, under a \u{201c}-- \u{201d} line. Text or HTML."),
                     )),
-            )
+            ))
             // Problems, then the test results, then the buttons.
             .when(!editor.problems.is_empty(), |this| {
                 this.child(
@@ -1851,25 +1922,27 @@ impl Workspace {
                     .items_center()
                     .gap_2()
                     .pt_1()
-                    .child(
+                    .when(!by_browser, |this| this.child(
                         button("accounts-test", theme, ButtonKind::Secondary)
                             .on_click(cx.listener(|this, _, _, cx| this.test_account(cx)))
                             .child(match editor.probe {
                                 ProbeState::Running => tr("Testing\u{2026}"),
                                 _ => tr("Test connection"),
                             }),
-                    )
+                    ))
                     .child(div().flex_1())
                     .child(
                         button("accounts-cancel", theme, ButtonKind::Secondary)
                             .on_click(cx.listener(|this, _, _, cx| this.close_account_editor(cx)))
                             .child(tr("Cancel")),
                     )
-                    .child(
+                    // Signing in saves it, so this is only for a save that
+                    // failed after that.
+                    .when(!by_browser || editor.connected(), |this| this.child(
                         button("accounts-save", theme, ButtonKind::Primary)
                             .on_click(cx.listener(|this, _, _, cx| this.save_account(cx)))
                             .child(if busy { tr("Saving\u{2026}") } else { tr("Save") }),
-                    ),
+                    )),
             )
             .into_any_element()
     }
@@ -1960,17 +2033,15 @@ impl Workspace {
         let fields_hint = match (issuer, available, stored_own) {
             (Issuer::Google, false, _) => tr("This build has no Google client of its own, so signing in needs one \
                            from your own Google Cloud project: a Desktop app client, with the \
-                           Gmail API turned on. PeakMail\u{2019}s README walks through making one."),
+                           Gmail API turned on."),
             (Issuer::Google, true, false) => tr("A Desktop app client from your own Google Cloud project, with the \
-                              Gmail API turned on. PeakMail\u{2019}s README walks through making \
-                              one."),
+                              Gmail API turned on."),
             (Issuer::Google, true, true) => tr("Leave the secret blank to keep the one already stored. Changing \
                              the client means signing in again."),
             (Issuer::Microsoft, false, _) => tr("This build has no Microsoft client of its own, so signing in needs \
-                             an app you register in Microsoft Entra. PeakMail\u{2019}s README walks \
-                             through it."),
-            (Issuer::Microsoft, true, _) => tr("An app you registered in Microsoft Entra. PeakMail\u{2019}s README \
-                             walks through it. Changing it means signing in again."),
+                             an app you register in Microsoft Entra."),
+            (Issuer::Microsoft, true, _) => tr("An app you registered in Microsoft Entra. Changing it means signing \
+                             in again."),
         };
         let fields: Vec<_> = Field::client(issuer)
             .iter()
@@ -1990,6 +2061,21 @@ impl Workspace {
                     div().flex().gap_3().children(fields),
                 )
                 .child(hint(theme, fields_hint))
+                .child(
+                    div().flex().child(
+                        div()
+                            .id("accounts-client-guide")
+                            .cursor_pointer()
+                            .text_size(theme.small_text_size)
+                            .text_color(theme.accent)
+                            .hover(|s| s.underline())
+                            .on_click(move |_, _, _| open_in_browser(match issuer {
+                                Issuer::Google => GOOGLE_CLIENT_GUIDE,
+                                Issuer::Microsoft => MICROSOFT_CLIENT_GUIDE,
+                            }))
+                            .child(tr("Show Me How to Make One")),
+                    ),
+                )
             })
             // Wrapped in a row: a button is a child of a flex *column* here,
             // and a column stretches its children, which would give this one

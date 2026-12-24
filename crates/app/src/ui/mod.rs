@@ -28,7 +28,7 @@ pub use global_actions::on_action;
 pub use keys::{Action, KeyBinding};
 pub use list::{ListHandle, ScrollStrategy, VirtualList, virtual_list, virtual_list_by_key};
 pub use window::{
-    Render, Window, WindowHandle, WindowId, WindowSpec, activate_context, open_window, pane, region,
+    Place, Render, Window, WindowHandle, WindowId, WindowSpec, activate_context, open_window, pane, region,
     Surroundings, on_surroundings, repaint_title_bars,
 };
 

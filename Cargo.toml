@@ -13,7 +13,7 @@ members = ["crates/core", "crates/store", "crates/net", "crates/ext", "crates/ap
 exclude = ["extensions"]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 
@@ -32,11 +32,66 @@ futures = "0.3"
 log = "0.4"
 env_logger = "0.11"
 
-# This is a UI app; ship it optimized.
+# Ship it optimized, and small enough to download. Most of the program is not
+# what anybody waits for: built for size it is 36 MB instead of 51. What a
+# search, a scroll or a picture does wait for is named below and built for
+# speed.
+#
+# `panic = "abort"` would make it smaller still, and cannot be used: nsh
+# stops work it no longer needs by unwinding out of it.
 [profile.release]
-opt-level = 3
-lto = "thin"
+opt-level = "s"
+lto = "fat"
 codegen-units = 1
+strip = true
+
+[profile.release.package.peakmail-store]
+opt-level = 3
+[profile.release.package.libsqlite3-sys]
+opt-level = 3
+[profile.release.package.rusqlite]
+opt-level = 3
+[profile.release.package.memchr]
+opt-level = 3
+[profile.release.package.hashbrown]
+opt-level = 3
+[profile.release.package.nsh-engine]
+opt-level = 3
+[profile.release.package.taffy]
+opt-level = 3
+[profile.release.package.harfrust]
+opt-level = 3
+[profile.release.package.zlib-rs]
+opt-level = 3
+[profile.release.package.zune-jpeg]
+opt-level = 3
+[profile.release.package.png]
+opt-level = 3
+[profile.release.package.fdeflate]
+opt-level = 3
+
+# What compiles and runs extensions, a sixth of the program and used at most
+# once a launch.
+[profile.release.package.cranelift-codegen]
+opt-level = "z"
+[profile.release.package.cranelift-assembler-x64]
+opt-level = "z"
+[profile.release.package.cranelift-frontend]
+opt-level = "z"
+[profile.release.package.regalloc2]
+opt-level = "z"
+[profile.release.package.wasmparser]
+opt-level = "z"
+[profile.release.package.wasmprinter]
+opt-level = "z"
+[profile.release.package.wasmtime]
+opt-level = "z"
+[profile.release.package.wasmtime-environ]
+opt-level = "z"
+[profile.release.package.wasmtime-internal-cranelift]
+opt-level = "z"
+[profile.release.package.wasmtime-wasi]
+opt-level = "z"
 
 # Dependencies are optimized even in dev builds, so the debug build of the app
 # still renders at full speed while staying fast to recompile.

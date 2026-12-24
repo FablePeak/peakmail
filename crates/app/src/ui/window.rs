@@ -374,6 +374,52 @@ impl Window {
         ))
     }
 
+    /// Sees that a window that has just been opened stays where it was asked
+    /// to be.
+    ///
+    /// A tiling window manager puts every new window in a place of its own.
+    /// This window is put back, once: a manager that insists has the last
+    /// word, because two programs moving one window by turns would leave it
+    /// jumping. Nor is it taken out of the hand of somebody dragging it.
+    pub fn settle_at(&self, place: Place) {
+        let id = self.id;
+        spawn_local(async move {
+            let wait = |ms| BackgroundExecutor.timer(std::time::Duration::from_millis(ms));
+            for _ in 0..25 {
+                wait(80).await;
+                let Some(now) = (Window { id }).place() else { continue };
+                if !place.is_left(now) {
+                    continue;
+                }
+                // A manager may move it in more than one go.
+                wait(200).await;
+                let window = Window { id };
+                if mouse_down() || !window.place().is_some_and(|now| place.is_left(now)) {
+                    return;
+                }
+                log::info!("the window was moved as it opened, and is put back");
+                let mut placement = nsh_core::desktop::WindowPlacement::default();
+                placement.bounds = nsh_core::geometry::Bounds {
+                    origin: nsh_core::geometry::point(nsh_core::geometry::px(place.x), nsh_core::geometry::px(place.y)),
+                    size: nsh_core::geometry::size(nsh_core::geometry::px(place.width), nsh_core::geometry::px(place.height)),
+                };
+                if place.maximized {
+                    placement.mode = nsh_core::desktop::WindowMode::Maximized;
+                }
+                if let Some(native) = window.native() {
+                    native.set_placement(placement);
+                }
+                return;
+            }
+        })
+        .detach();
+    }
+
+    fn place(&self) -> Option<Place> {
+        self.window_bounds()
+            .map(|(x, y, width, height, maximized)| Place { x, y, width, height, maximized })
+    }
+
     pub fn dispatch_action(&mut self, action: Box<dyn Action>, cx: &mut App) {
         let id = self.id;
         cx.defer(move |cx| super::keys::dispatch(cx, id, action.as_ref()));
@@ -622,6 +668,47 @@ thread_local! {
     static WATCHERS: RefCell<Vec<Watcher>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Where a window is, in points.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Place {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub maximized: bool,
+}
+
+impl Place {
+    /// Whether a window that belongs here is somewhere else at `now`.
+    ///
+    /// By more than a few points: a display's scale rounds what it is given.
+    /// One that has been maximized since is where somebody wanted it.
+    fn is_left(&self, now: Place) -> bool {
+        const ROUNDING: f32 = 12.;
+        match (self.maximized, now.maximized) {
+            (true, now) => !now,
+            (false, true) => false,
+            (false, false) => {
+                [(self.x, now.x), (self.y, now.y), (self.width, now.width), (self.height, now.height)]
+                    .iter()
+                    .any(|(then, now)| (then - now).abs() > ROUNDING)
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn mouse_down() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    // SAFETY: only reads the state of a button.
+    unsafe { GetAsyncKeyState(VK_LBUTTON.into()) < 0 }
+}
+
+#[cfg(not(windows))]
+fn mouse_down() -> bool {
+    false
+}
+
 /// Runs `f` whenever a window's width or its light or dark changes. Views are
 /// drawn without watching what they read, so what follows either is told.
 pub fn on_surroundings(f: impl Fn(&mut App, Surroundings) + 'static) {
@@ -760,4 +847,22 @@ fn draw(id: WindowId) -> AnyElement {
 /// The element behind a focus handle.
 pub(super) fn new_element_ref() -> ElementRef {
     root_owner().run(element::element_ref)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Place;
+
+    #[test]
+    fn a_window_has_left_its_place_when_something_moved_it() {
+        let place = Place { x: 100., y: 50., width: 1280., height: 820., maximized: false };
+        assert!(!place.is_left(place));
+        assert!(!place.is_left(Place { x: 100.4, width: 1279.5, ..place }), "a scaled display rounds");
+        assert!(place.is_left(Place { x: 0., y: 0., width: 960., height: 1040., ..place }), "tiled");
+        assert!(!place.is_left(Place { x: 0., maximized: true, ..place }), "maximized since");
+
+        let filling = Place { maximized: true, ..place };
+        assert!(filling.is_left(place));
+        assert!(!filling.is_left(Place { x: 0., ..filling }));
+    }
 }

@@ -19,14 +19,15 @@ publishes it with its notes (`.github/workflows/release-windows.yml`).
 
 The build stops early if the tag, `Cargo.toml` and `CHANGELOG.md` disagree, and
 nothing is published unless every test passes. The release holds
-`peakmail-windows-x86_64.zip`, its checksum, and `latest.json`. Installed copies
+`PeakMail-Setup.exe`, `peakmail-windows-x86_64.zip` with the same program in it,
+their checksums, and `latest.json`. Installed copies
 read that last one and update themselves from it, so **a published release is
 what every copy will download and run**. Since the program is not signed, what
-stands behind an update is GitHub's own TLS and the checksum in that file. The name never changes, so this
-is always the newest one:
+stands behind an update is GitHub's own TLS and the checksum in that file. The names never
+change, so this is always the newest one:
 
 ```
-https://github.com/FablePeak/peakmail/releases/latest/download/peakmail-windows-x86_64.zip
+https://github.com/FablePeak/peakmail/releases/latest/download/PeakMail-Setup.exe
 ```
 
 To try a build without publishing it, run **Release for Windows** by hand on the
