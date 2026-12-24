@@ -5,20 +5,29 @@
 
 use std::path::{Path, PathBuf};
 
-/// `~/.config/spool`, or the platform equivalent.
+/// The user's folder: `HOME`, or what Windows calls it.
+///
+/// Not `HOME` on Windows even when it is set. Git's shell sets it and nothing
+/// else does, and the same mailbox has to be found from either.
+const HOME_VAR: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+
+/// `~/.config/spool`, or the platform equivalent: `%APPDATA%\spool` on Windows.
 pub fn config_dir() -> PathBuf {
     resolve(
         "XDG_CONFIG_HOME",
+        cfg!(windows).then_some("APPDATA"),
         ".config",
         |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from),
     )
     .join("spool")
 }
 
-/// `~/.local/share/spool`, or the platform equivalent.
+/// `~/.local/share/spool`, or the platform equivalent: `%LOCALAPPDATA%\spool`
+/// on Windows, because a mail store is too big to roam with a profile.
 pub fn data_dir() -> PathBuf {
     resolve(
         "XDG_DATA_HOME",
+        cfg!(windows).then_some("LOCALAPPDATA"),
         ".local/share",
         |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from),
     )
@@ -31,9 +40,9 @@ pub fn data_dir() -> PathBuf {
 /// folder is translated there along with everything else, and the desktop
 /// writes down what it was translated to.
 pub fn downloads_dir() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from)?;
+    let home = std::env::var_os(HOME_VAR).filter(|v| !v.is_empty()).map(PathBuf::from)?;
     let named = cfg!(target_os = "linux")
-        .then(|| resolve("XDG_CONFIG_HOME", ".config", |name| {
+        .then(|| resolve("XDG_CONFIG_HOME", None, ".config", |name| {
             std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from)
         }))
         .and_then(|config| std::fs::read_to_string(config.join("user-dirs.dirs")).ok())
@@ -66,11 +75,13 @@ fn user_dir(text: &str, name: &str, home: &Path) -> Option<PathBuf> {
 /// credentials in whatever directory the app happened to start in.
 fn resolve(
     xdg_var: &str,
+    system_var: Option<&str>,
     home_suffix: &str,
     var: impl Fn(&str) -> Option<PathBuf>,
 ) -> PathBuf {
     var(xdg_var)
-        .or_else(|| var("HOME").map(|home| home.join(home_suffix)))
+        .or_else(|| system_var.and_then(&var))
+        .or_else(|| var(HOME_VAR).map(|home| home.join(home_suffix)))
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
@@ -90,6 +101,9 @@ mod tests {
         move |name| pairs.iter().find(|(k, _)| k == name).map(|(_, v)| PathBuf::from(v))
     }
 
+    // The file is a Linux desktop's, and `/home/me` is no absolute path on
+    // Windows, where it is never read.
+    #[cfg(not(windows))]
     #[test]
     fn a_translated_downloads_folder_is_found() {
         let home = Path::new("/home/me");
@@ -108,18 +122,18 @@ mod tests {
 
     #[test]
     fn the_xdg_variable_wins_when_set() {
-        let dir = resolve("XDG_CONFIG_HOME", ".config", env(&[
+        let dir = resolve("XDG_CONFIG_HOME", None, ".config", env(&[
             ("XDG_CONFIG_HOME", "/xdg"),
-            ("HOME", "/u/me"),
+            (HOME_VAR, "/u/me"),
         ]));
         assert_eq!(dir, PathBuf::from("/xdg"));
     }
 
     #[test]
     fn an_empty_variable_falls_through_instead_of_going_relative() {
-        let dir = resolve("XDG_CONFIG_HOME", ".config", env(&[
+        let dir = resolve("XDG_CONFIG_HOME", None, ".config", env(&[
             ("XDG_CONFIG_HOME", ""),
-            ("HOME", "/u/me"),
+            (HOME_VAR, "/u/me"),
         ]));
         assert_eq!(
             dir,
@@ -130,19 +144,31 @@ mod tests {
 
     #[test]
     fn data_and_config_use_different_home_suffixes() {
-        let vars = [("HOME", "/u/me")];
+        let vars = [(HOME_VAR, "/u/me")];
         assert_eq!(
-            resolve("XDG_CONFIG_HOME", ".config", env(&vars)),
+            resolve("XDG_CONFIG_HOME", None, ".config", env(&vars)),
             PathBuf::from("/u/me/.config")
         );
         assert_eq!(
-            resolve("XDG_DATA_HOME", ".local/share", env(&vars)),
+            resolve("XDG_DATA_HOME", None, ".local/share", env(&vars)),
             PathBuf::from("/u/me/.local/share")
         );
     }
 
     #[test]
+    fn the_systems_own_folder_comes_between_xdg_and_home() {
+        let find = |pairs: &[(&str, &str)]| {
+            resolve("XDG_CONFIG_HOME", Some("APPDATA"), ".config", env(pairs))
+        };
+        let (xdg, system, home) =
+            (("XDG_CONFIG_HOME", "/xdg"), ("APPDATA", "/roaming"), (HOME_VAR, "/u/me"));
+        assert_eq!(find(&[xdg, system, home]), PathBuf::from("/xdg"));
+        assert_eq!(find(&[system, home]), PathBuf::from("/roaming"));
+        assert_eq!(find(&[("APPDATA", ""), home]), PathBuf::from("/u/me/.config"));
+    }
+
+    #[test]
     fn with_no_environment_at_all_the_path_is_still_usable() {
-        assert_eq!(resolve("XDG_CONFIG_HOME", ".config", env(&[])), PathBuf::from("."));
+        assert_eq!(resolve("XDG_CONFIG_HOME", None, ".config", env(&[])), PathBuf::from("."));
     }
 }

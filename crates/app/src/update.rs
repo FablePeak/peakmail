@@ -110,6 +110,11 @@ pub async fn check() -> Result<Option<Release>> {
     if cfg!(target_os = "linux") {
         return check_linux().await;
     }
+    // The releases have a disk image and Linux archives in them and nothing
+    // for Windows, so neither "up to date" nor "there is a new one" is true.
+    if cfg!(windows) {
+        bail!("there are no Windows releases to update from; build a newer version from source");
+    }
 
     let (status, body) = spool_net::http::fetch_status(
         RELEASES_API,
@@ -543,12 +548,24 @@ impl UpdateState {
     /// The line the sidebar row shows.
     pub fn label(&self) -> String {
         match &self.stage {
-            Stage::Checking => "Checking for updates\u{2026}".into(),
-            Stage::Found(r) => format!("Spool {} is available", r.version),
-            Stage::Downloading(r) => format!("Downloading Spool {}\u{2026}", r.version),
-            Stage::Ready(r) => format!("Spool {} is ready to install", r.version),
-            Stage::Installing(r) => format!("Installing Spool {}\u{2026}", r.version),
-            Stage::UpToDate => format!("Spool {} is the latest version", current()),
+            Stage::Checking => crate::i18n::tr("Checking for updates\u{2026}").into(),
+            Stage::Found(r) => {
+                crate::i18n::trf("Spool {version} is available", &[("version", &r.version)])
+            }
+            Stage::Downloading(r) => {
+                crate::i18n::trf("Downloading Spool {version}\u{2026}", &[("version", &r.version)])
+            }
+            Stage::Ready(r) => crate::i18n::trf(
+                "Spool {version} is ready to install",
+                &[("version", &r.version)],
+            ),
+            Stage::Installing(r) => {
+                crate::i18n::trf("Installing Spool {version}\u{2026}", &[("version", &r.version)])
+            }
+            Stage::UpToDate => crate::i18n::trf(
+                "Spool {version} is the latest version",
+                &[("version", &current())],
+            ),
             Stage::Failed(why) => why.clone(),
         }
     }
@@ -557,11 +574,11 @@ impl UpdateState {
     /// happening. `None` when the button says it instead.
     pub fn status(&self) -> Option<&'static str> {
         match &self.stage {
-            Stage::Checking => Some("Checking\u{2026}"),
-            Stage::Downloading(_) => Some("Downloading\u{2026}"),
-            Stage::Installing(_) => Some("Installing\u{2026}"),
-            Stage::UpToDate => Some("Up to date"),
-            Stage::Failed(_) => Some("Update failed"),
+            Stage::Checking => Some(crate::i18n::tr("Checking\u{2026}")),
+            Stage::Downloading(_) => Some(crate::i18n::tr("Downloading\u{2026}")),
+            Stage::Installing(_) => Some(crate::i18n::tr("Installing\u{2026}")),
+            Stage::UpToDate => Some(crate::i18n::tr("Up to date")),
+            Stage::Failed(_) => Some(crate::i18n::tr("Update failed")),
             Stage::Found(_) | Stage::Ready(_) => None,
         }
     }
@@ -574,13 +591,13 @@ impl UpdateState {
             // -- is still worth telling about the release. It just has to send
             // them somewhere that can do something about it, rather than
             // downloading 30 MB in order to fail at the last step.
-            Stage::Found(_) if !self.installable => Some("Download"),
+            Stage::Found(_) if !self.installable => Some(crate::i18n::tr("Download")),
             // One press: download, prove it is ours, install, restart.
-            Stage::Found(_) => Some("Update Now"),
-            Stage::Ready(_) => Some("Install and Restart"),
+            Stage::Found(_) => Some(crate::i18n::tr("Update Now")),
+            Stage::Ready(_) => Some(crate::i18n::tr("Install and Restart")),
             // A failure is worth a second try; the usual cause is a network
             // that was not there a moment ago.
-            Stage::Failed(_) => Some("Try Again"),
+            Stage::Failed(_) => Some(crate::i18n::tr("Try Again")),
             _ => None,
         }
     }

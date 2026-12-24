@@ -8,10 +8,4 @@ crates/ext/tests/fixtures/*/target/
 *.db-wal
 *.db-shm
 .DS_Store
-
-# The comparative benchmark's instrument is built on the machine that runs it
-# (bench/run.sh does it), never committed: a binary from another macOS is a
-# different instrument.
-bench/measure
-bench/calibrate
 __pycache__/

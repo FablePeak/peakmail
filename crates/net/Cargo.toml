@@ -23,6 +23,12 @@ async-imap = { version = "0.11", default-features = false, features = ["runtime-
 async-native-tls = "0.6"
 mail-parser = "0.11"
 
+# DPAPI, which encrypts stored secrets to the Windows account; the system's
+# random numbers; and starting a command without a console window.
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.61"
+features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Threading"]
+
 # The desktop keyring, through the Secret Service. The features are gpui's own,
 # so this is the copy it already builds rather than a second one.
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.oo7]

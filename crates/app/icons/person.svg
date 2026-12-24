@@ -5,7 +5,7 @@
   The shoulders are an arc cut flat at the bottom rather than a closed shape:
   closed, at thirteen points, the counter fills in and it becomes a blob.
 
-  gpui rasterises this to an alpha mask and tints it with the element's text
+  The app rasterises this to an alpha mask and tints it with the element's text
   colour, so the stroke colour below only makes the file valid on its own.
 -->
 <svg viewBox="1 1 14 14" fill="none" xmlns="http://www.w3.org/2000/svg">

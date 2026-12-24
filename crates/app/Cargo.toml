@@ -20,15 +20,28 @@ serde_json.workspace = true
 toml.workspace = true
 log.workspace = true
 env_logger.workspace = true
-gpui = "0.2.2"
-unicode-segmentation = "1"
+# The UI: Longbridge's Native Shell, in its Rust-only mode (no JavaScript
+# VM). One platform crate per system, chosen below.
+nsh-core = "=0.11.0"
+nsh-base = { version = "=0.11.0", default-features = false }
 # For the one thing std will not tell us: the viewer's UTC offset.
 libc = "0.2"
 smol.workspace = true
+async-task = "4"
 
-# The reader embeds a real WKWebView for HTML mail, which means talking to
-# AppKit directly. macOS only, deliberately: there is no cross-platform web
-# view worth having, and the block renderer stays the fallback everywhere else.
+[target.'cfg(windows)'.dependencies.nsh-platform-windows]
+version = "=0.11.0"
+default-features = false
+features = ["svg", "webp"]
+
+[target.'cfg(target_os = "macos")'.dependencies.nsh-platform-macos]
+version = "=0.11.0"
+default-features = false
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.nsh-platform-linux]
+version = "=0.11.0"
+default-features = false
+
 # Notifications, over the session bus. The copy the keyring already brings in.
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 zbus = { version = "5", default-features = false, features = ["async-io"] }
@@ -36,7 +49,6 @@ zbus = { version = "5", default-features = false, features = ["async-io"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 block2 = "0.6"
-raw-window-handle = "0.6"
 objc2-user-notifications = { version = "0.3.2", default-features = false, features = ["std", "block2", "UNUserNotificationCenter", "UNNotificationRequest", "UNNotificationContent", "UNNotificationSound", "UNNotificationTrigger", "UNError"] }
 
 [target.'cfg(target_os = "macos")'.dependencies.objc2-foundation]
@@ -46,44 +58,21 @@ features = ["NSString", "NSURL", "NSGeometry", "NSObject", "NSDictionary", "NSAr
 [target.'cfg(target_os = "macos")'.dependencies.objc2-app-kit]
 version = "0.3"
 features = [
-    "NSView",
-    "NSWindow",
-    "NSScreen",
     "NSResponder",
     "NSWorkspace",
-    "NSColor",
-    "NSGraphics",
     "NSApplication",
     "NSDockTile",
-    # Dragging an attachment out to Finder.
-    "NSDragging",
-    "NSDraggingItem",
-    "NSDraggingSession",
-    "NSFilePromiseProvider",
-    "NSPasteboard",
-    "NSEvent",
-    "NSImage",
 ]
 
-[target.'cfg(target_os = "macos")'.dependencies.objc2-web-kit]
-version = "0.3"
+
+# The viewer's UTC offset, which `clock` asks Windows for.
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.61"
 features = [
-    "WKWebView",
-    "WKWebViewConfiguration",
-    "WKWebpagePreferences",
-    "WKPreferences",
-    "WKNavigation",
-    "WKNavigationDelegate",
-    "WKNavigationAction",
-    "WKFrameInfo",
-    # A `target="_blank"` link asks the UI delegate for a new window rather
-    # than asking the navigation delegate; the reader answers it too.
-    "WKUIDelegate",
-    "WKWindowFeatures",
-    # The HTML editor's line back to Rust: the page posts what changed, and
-    # the composer reads it.
-    "WKUserContentController",
-    "WKScriptMessage",
-    "WKScriptMessageHandler",
+    "Win32_Foundation",
+    "Win32_System_Time",
+    "Win32_Globalization",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Threading",
 ]
-

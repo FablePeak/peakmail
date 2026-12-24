@@ -11,6 +11,10 @@
 //! service and account names, so `secret-tool` can read what Spool wrote.
 //! Where there is no keyring at all — a machine with no desktop session — it
 //! falls back to a file only the owner can read, which is weaker and says so.
+//!
+//! On Windows it is that same file, with each secret in it encrypted by DPAPI
+//! to the Windows account. Not the Credential Manager, which refuses anything
+//! over 2,560 bytes, and a ChatGPT sign-in can be longer than that.
 
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
@@ -38,6 +42,10 @@ const ENCODED_PREFIX: &str = "spool-b64:";
 /// the literal string `spool-b64:...` to the server as a password — an
 /// authentication failure with nothing on screen to explain it.
 const LEGACY_ENCODED_PREFIX: &str = "mailbox-b64:";
+
+/// Marks a value encrypted to the Windows account, base64 of what DPAPI made.
+#[cfg(windows)]
+const PROTECTED_PREFIX: &str = "spool-dpapi:";
 
 /// Which secret. An account can have three at once, so they need separate
 /// keys rather than one entry per address.
@@ -131,6 +139,7 @@ pub fn kept_in() -> &'static str {
     match backend() {
         Backend::Keychain => "your keychain",
         Backend::Keyring => "your keyring",
+        Backend::File if cfg!(windows) => "a file encrypted to your Windows account",
         Backend::File => "a file only you can read",
     }
 }
@@ -188,7 +197,7 @@ pub fn load(slot: Slot, account: &str) -> Result<Option<String>> {
             .and_then(|m| m.get(account))
             // Stored before the app was renamed to Spool.
             .or_else(|| slot.legacy_service().and_then(|l| all.get(l)).and_then(|m| m.get(account)))
-            .map(|stored| decode(stored))
+            .map(|stored| unseal(stored))
             .transpose()
     }
 }
@@ -430,6 +439,100 @@ mod keyring {
     }
 }
 
+/// What goes in the file for a secret.
+#[cfg(not(windows))]
+fn seal(secret: &str) -> Result<String> {
+    Ok(encode(secret))
+}
+
+#[cfg(windows)]
+fn seal(secret: &str) -> Result<String> {
+    let sealed = dpapi::protect(secret.as_bytes()).context("could not encrypt the secret")?;
+    Ok(format!("{PROTECTED_PREFIX}{}", base64(&sealed)))
+}
+
+/// Undoes [`seal`]. A value that was not sealed, because somebody wrote it in
+/// by hand, is read the way [`decode`] reads it.
+fn unseal(stored: &str) -> Result<String> {
+    #[cfg(windows)]
+    if let Some(sealed) = stored.strip_prefix(PROTECTED_PREFIX) {
+        let sealed = base64_decode(sealed)
+            .context("the stored secret is marked as encrypted but is not valid base64")?;
+        let bytes = dpapi::unprotect(&sealed).context(
+            "could not decrypt the stored secret; it can only be read by the Windows account that saved it",
+        )?;
+        return String::from_utf8(bytes).context("the stored secret did not decrypt to text");
+    }
+    decode(stored)
+}
+
+/// Encryption with a key Windows keeps for the signed-in user.
+#[cfg(windows)]
+mod dpapi {
+    use anyhow::{Context, Result};
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::Cryptography::{
+            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+        },
+    };
+
+    pub fn protect(plain: &[u8]) -> Result<Vec<u8>> {
+        run(plain, |input, output| {
+            // SAFETY: both blobs are valid for the call; the rest is optional.
+            unsafe {
+                CryptProtectData(
+                    input,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    output,
+                )
+            }
+        })
+    }
+
+    pub fn unprotect(sealed: &[u8]) -> Result<Vec<u8>> {
+        run(sealed, |input, output| {
+            // SAFETY: as in `protect`.
+            unsafe {
+                CryptUnprotectData(
+                    input,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    output,
+                )
+            }
+        })
+    }
+
+    fn run(
+        bytes: &[u8],
+        call: impl FnOnce(*const CRYPT_INTEGER_BLOB, *mut CRYPT_INTEGER_BLOB) -> i32,
+    ) -> Result<Vec<u8>> {
+        let input = CRYPT_INTEGER_BLOB {
+            cbData: u32::try_from(bytes.len()).context("the secret is too long")?,
+            pbData: bytes.as_ptr().cast_mut(),
+        };
+        let mut output = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
+        if call(&input, &mut output) == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: on success Windows hands back `cbData` bytes that are ours
+        // to copy and then free.
+        unsafe {
+            let result = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+            LocalFree(output.pbData.cast());
+            Ok(result)
+        }
+    }
+}
+
 fn encode(secret: &str) -> String {
     format!("{ENCODED_PREFIX}{}", base64(secret.as_bytes()))
 }
@@ -473,7 +576,7 @@ fn file_store(slot: Slot, account: &str, secret: Option<&str>) -> Result<()> {
             // `decode` is the only thing that has to know the difference.
             all.entry(slot.service().to_string())
                 .or_default()
-                .insert(account.to_string(), encode(secret));
+                .insert(account.to_string(), seal(secret)?);
         }
         None => {
             let Some(entries) = all.get_mut(slot.service()) else { return Ok(()) };
@@ -494,9 +597,14 @@ fn file_store(slot: Slot, account: &str, secret: Option<&str>) -> Result<()> {
             .with_context(|| format!("creating {}", parent.display()))?;
     }
 
-    let text = format!(
+    let note = if cfg!(windows) {
+        "# Secrets, encrypted to your Windows account. Do not commit it."
+    } else {
         "# Secrets, because this platform has no keychain Spool knows how to\n\
-         # use. Readable only by you. Do not commit it.\n{}",
+         # use. Readable only by you. Do not commit it."
+    };
+    let text = format!(
+        "{note}\n{}",
         toml::to_string_pretty(&all).context("serializing secrets")?
     );
 
@@ -590,6 +698,22 @@ mod tests {
         assert_eq!(decode("plain-password").unwrap(), "plain-password");
         // Including one that happens to look like base64.
         assert_eq!(decode("aGVsbG8=").unwrap(), "aGVsbG8=");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_sealed_secret_is_unreadable_until_it_is_unsealed() {
+        // Longer than the Credential Manager would take, which is why it is
+        // not what this uses.
+        for secret in ["hunter2", "", "e\u{301}\u{4e2d}", &"x".repeat(6_000)] {
+            let sealed = seal(secret).unwrap();
+            assert!(sealed.starts_with(PROTECTED_PREFIX), "{sealed}");
+            assert_ne!(sealed, format!("{PROTECTED_PREFIX}{}", base64(secret.as_bytes())));
+            assert_eq!(unseal(&sealed).unwrap(), secret);
+        }
+        assert!(unseal(&format!("{PROTECTED_PREFIX}{}", base64(b"nonsense"))).is_err());
+        // Written in by hand, it is taken as it is.
+        assert_eq!(unseal("plain-password").unwrap(), "plain-password");
     }
 
     #[test]

@@ -1,17 +1,19 @@
 //! The command palette.
 //!
-//! Because every operation is already an [`Action`](gpui::Action), this is not
+//! Because every operation is already an [`Action`](crate::ui::Action), this is not
 //! a second implementation of the menu — it is a list that dispatches the same
 //! actions the keymap does. Adding a command to `actions::commands()` makes it
 //! reachable here, from a keystroke, and from a click, with no further wiring.
 
-use gpui::{Context, Entity, SharedString, Window, div, prelude::*, px};
+use crate::ui::prelude::*;
+use crate::ui::{Context, Entity, SharedString, Subscription, Window, div, px};
 use spool_core::MailboxId;
 
 use crate::{
     actions::{Command, commands},
     text_input::{InputChanged, TextInput},
-    theme::Theme,
+    i18n::tr,
+    theme::{Theme, tokens},
     workspace::Workspace,
 };
 
@@ -44,17 +46,17 @@ pub struct PaletteState {
     pub filter: String,
     pub selected: usize,
     pub mode: PaletteMode,
-    _subscription: gpui::Subscription,
+    _subscription: Subscription,
 }
 
 impl PaletteState {
     pub fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
-        Self::in_mode(PaletteMode::Commands, "Type a command\u{2026}", window, cx)
+        Self::in_mode(PaletteMode::Commands, tr("Type a command\u{2026}"), window, cx)
     }
 
     /// The palette as a folder picker.
     pub fn folders(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
-        Self::in_mode(PaletteMode::Folders, "Move to which folder?", window, cx)
+        Self::in_mode(PaletteMode::Folders, tr("Move to which folder?"), window, cx)
     }
 
     fn in_mode(
@@ -76,6 +78,7 @@ impl PaletteState {
                 cx.notify();
             });
 
+        input.update(cx, |_, cx| cx.shown_in_pane(crate::ui::panes::OVERLAY));
         let handle = input.read(cx).focus_handle.clone();
         window.focus(&handle);
 
@@ -98,9 +101,14 @@ fn score(needle: &str, haystack: &str) -> Option<i32> {
         return Some(0);
     }
 
-    let lowered = haystack.to_lowercase();
-    let chars: Vec<char> = lowered.chars().collect();
+    let mut lowered = haystack.to_lowercase();
     let needle: String = needle.to_lowercase();
+    // Typed without its accents, Vietnamese still finds what it means: "thu"
+    // is how "th\u{1b0}" gets typed without an input method.
+    if needle.is_ascii() {
+        lowered = lowered.chars().map(crate::i18n::unaccented).collect();
+    }
+    let chars: Vec<char> = lowered.chars().collect();
 
     let nearest = walk(&needle, &chars, false);
     let boundaries = walk(&needle, &chars, true);
@@ -204,7 +212,7 @@ fn row(
     is_selected: bool,
     name: SharedString,
     hint: SharedString,
-) -> gpui::Stateful<gpui::Div> {
+) -> crate::ui::Div {
     div()
         .id(("command", index))
         .flex()
@@ -213,7 +221,7 @@ fn row(
         .gap_4()
         .px_3()
         .py_1p5()
-        .rounded_md()
+        .rounded(px(tokens::CONTROL_RADIUS))
         .cursor_pointer()
         .when(is_selected, |s| s.bg(theme.selected))
         .when(!is_selected, |s| s.hover(|s| s.bg(theme.hover)))
@@ -249,7 +257,7 @@ impl Workspace {
         &mut self,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
+    ) -> Option<impl crate::ui::ViewChild + nsh_core::element::IntoElement> {
         let palette = self.palette.as_ref()?;
         let input = palette.input.clone();
         let selected = palette.selected;
@@ -257,7 +265,7 @@ impl Workspace {
         let filter = palette.filter.clone();
 
         // Both modes draw the same row; only what a click does differs.
-        let rows: Vec<gpui::AnyElement> = match mode {
+        let rows: Vec<crate::ui::AnyElement> = match mode {
             PaletteMode::Commands => matching_in(self.palette_commands(), &filter)
                 .into_iter()
                 .take(VISIBLE)
@@ -319,16 +327,14 @@ impl Workspace {
                         .max_h(px(420.))
                         .flex()
                         .flex_col()
-                        .rounded_lg()
+                        .rounded(px(tokens::PANE_RADIUS))
                         .bg(theme.elevated)
                         .border_1()
                         .border_color(theme.border)
                         .shadow_lg()
-                        // See the settings pane: swallowing the press is what
+                        // See the settings pane: taking the press is what
                         // stops a click inside from reaching the scrim.
-                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation()
-                        })
+                        .occlude()
                         .child(
                             div()
                                 .flex()
@@ -346,7 +352,7 @@ impl Workspace {
                                 .id("palette-list")
                                 .flex()
                                 .flex_col()
-                                .gap_px()
+                                .gap(px(1.))
                                 .p_1p5()
                                 .overflow_y_scroll()
                                 .when(empty, |this| {
@@ -356,7 +362,7 @@ impl Workspace {
                                             .py_2()
                                             .text_color(theme.text_faint)
                                             .child(match mode {
-                                                PaletteMode::Commands => "No matching commands",
+                                                PaletteMode::Commands => tr("No matching commands"),
                                                 // Distinct from "no folder
                                                 // matched what you typed":
                                                 // a selection spanning two
@@ -364,7 +370,7 @@ impl Workspace {
                                                 // to go, and saying so is
                                                 // more use than an empty list.
                                                 PaletteMode::Folders => {
-                                                    "No folder this can be moved to"
+                                                    tr("No folder this can be moved to")
                                                 }
                                             }),
                                     )

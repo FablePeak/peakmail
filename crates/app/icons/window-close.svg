@@ -1,9 +1,0 @@
-<!--
-  The window buttons, drawn by Spool where the desktop leaves them to the app:
-  close, minimise, maximise, restore. One stroke weight across the four, a
-  little lighter than the sidebar's chevrons, because they are always on
-  screen and never the thing being looked at.
--->
-<svg viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <path d="M4 4 L12 12 M12 4 L4 12" stroke="#000" stroke-width="1.4" stroke-linecap="round"/>
-</svg>

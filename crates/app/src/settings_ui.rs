@@ -10,15 +10,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use gpui::{
-    AnyElement, Context, Entity, FontWeight, SharedString, Window, div, prelude::*, px,
+use crate::ui::prelude::*;
+use crate::ui::{
+    AnyElement, App, Context, Div, ElementId, Entity, FontWeight, SharedString, Stateful, Window, div, px, svg,
 };
 
 use crate::{
     accounts_ui::AccountsState,
+    i18n::{Language, tr, trf, trn},
+    icons,
     settings::{Column, Density, Preview},
     text_input::TextInput,
-    theme::{Theme, ThemeId},
+    theme::{Theme, ThemeId, tokens},
     workspace::Workspace,
 };
 
@@ -42,19 +45,33 @@ impl Section {
 
     pub fn name(self) -> &'static str {
         match self {
-            Section::Accounts => "Accounts",
-            Section::Appearance => "Appearance",
-            Section::Ai => "AI",
-            Section::Extensions => "Extensions",
+            Section::Accounts => crate::i18n::tr("Accounts"),
+            Section::Appearance => crate::i18n::tr("General"),
+            Section::Ai => crate::i18n::tr("AI"),
+            Section::Extensions => crate::i18n::tr("Extensions"),
         }
     }
 
+    /// The pages of the category, as the second column lists them.
+    pub fn pages(self) -> Vec<&'static str> {
+        use crate::i18n::tr;
+        match self {
+            Section::Accounts => vec![tr("Email accounts")],
+            Section::Appearance => {
+                vec![tr("Appearance"), tr("Message list"), tr("Folder pane"), tr("Reading")]
+            }
+            Section::Ai => vec![tr("AI")],
+            Section::Extensions => vec![tr("Extensions")],
+        }
+    }
+
+    /// The drawing beside its name, of the app's own.
     pub fn glyph(self) -> &'static str {
         match self {
-            Section::Accounts => "\u{2709}",
-            Section::Appearance => "\u{25D0}",
-            Section::Ai => "\u{2726}",
-            Section::Extensions => "\u{2699}",
+            Section::Accounts => icons::MAIL,
+            Section::Appearance => icons::PALETTE,
+            Section::Ai => icons::SPARKLE,
+            Section::Extensions => icons::PUZZLE,
         }
     }
 }
@@ -62,6 +79,8 @@ impl Section {
 #[derive(Default)]
 pub struct SettingsState {
     pub section: Section,
+    /// Which of the category's pages is showing, counted from the top.
+    pub page: usize,
     pub accounts: AccountsState,
     pub extensions: ExtensionSettings,
     /// Where an Anthropic API key is pasted, made when the AI section is
@@ -107,31 +126,37 @@ impl Workspace {
     ) -> Option<AnyElement> {
         let state = self.settings_ui.as_ref()?;
         let section = state.section;
+        let page = state.page.min(section.pages().len() - 1);
 
+        // Three columns: the categories, the chosen one's pages, and the page.
+        // Each chosen line is marked by a bar of the accent and bold.
         let rail = div()
             .flex()
             .flex_col()
-            .gap_px()
-            .w(px(168.))
+            .gap_0p5()
+            .w(px(216.))
             .flex_shrink_0()
             .p_2()
-            .border_r_1()
-            .border_color(theme.border)
+            .bg(theme.canvas)
             .children(Section::ALL.map(|item| {
                 let selected = item == section;
                 div()
                     .id(("settings-section", item as usize))
+                    .relative()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .px_2()
-                    .py_1p5()
-                    .rounded_md()
+                    .gap_2p5()
+                    .px_3()
+                    .h(px(34.))
+                    .rounded(px(tokens::CONTROL_RADIUS))
                     .cursor_pointer()
-                    .when(selected, |s| s.bg(theme.selected))
+                    .when(selected, |s| s.bg(theme.folder_selected))
                     .when(!selected, |s| s.hover(|s| s.bg(theme.hover)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(state) = this.settings_ui.as_mut() {
+                            if state.section != item {
+                                state.page = 0;
+                            }
                             state.section = item;
                         }
                         if item == Section::Accounts {
@@ -145,83 +170,197 @@ impl Workspace {
                         }
                         cx.notify();
                     }))
+                    .when(selected, |s| {
+                        s.child(
+                            div()
+                                .absolute()
+                                .left(px(0.))
+                                .top(px(8.))
+                                .w(px(3.))
+                                .h(px(18.))
+                                .rounded_full()
+                                .bg(theme.accent),
+                        )
+                    })
                     .child(
-                        div()
-                            .w(px(14.))
+                        svg()
+                            .path(item.glyph())
+                            .size(px(16.))
                             .flex_shrink_0()
-                            .text_color(if selected { theme.accent } else { theme.text_faint })
-                            .child(item.glyph()),
+                            .text_color(if selected { theme.accent } else { theme.text_muted }),
                     )
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_color(if selected { theme.text } else { theme.text_muted })
+                            .truncate()
+                            .when(selected, |s| s.font_weight(FontWeight::SEMIBOLD))
+                            .text_color(theme.text)
                             .child(item.name()),
                     )
             }));
 
+        let pages = div()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .w(px(180.))
+            .flex_shrink_0()
+            .p_2()
+            .bg(theme.canvas)
+            .border_l_1()
+            .border_color(theme.border_subtle)
+            .children(section.pages().into_iter().enumerate().map(|(index, name)| {
+                let selected = index == page;
+                div()
+                    .id(("settings-page", index))
+                    .flex()
+                    .items_center()
+                    .px_3()
+                    .h(px(34.))
+                    .rounded(px(tokens::CONTROL_RADIUS))
+                    .cursor_pointer()
+                    .text_color(theme.text)
+                    .when(selected, |s| {
+                        s.bg(theme.folder_selected).font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!selected, |s| s.hover(|s| s.bg(theme.hover)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(state) = this.settings_ui.as_mut() {
+                            state.page = index;
+                        }
+                        cx.notify();
+                    }))
+                    .child(div().min_w_0().truncate().child(name))
+            }));
+
         let body = match section {
             Section::Accounts => self.render_accounts(theme, window, cx),
-            Section::Appearance => self.render_appearance(theme, cx),
+            Section::Appearance => self.render_general(page, theme, cx),
             Section::Ai => self.render_ai(theme, window, cx),
             Section::Extensions => self.render_extensions(theme, window, cx),
         };
 
+        // The page's name, a rule, and what it holds.
         Some(
             div()
                 .flex()
                 .flex_1()
                 .min_h_0()
+                .bg(theme.canvas)
                 .child(rail)
-                .child(div().flex().flex_1().min_w_0().child(body))
+                .child(pages)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .bg(theme.background)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .px_4()
+                                .pt_3()
+                                .pb_2p5()
+                                .flex_shrink_0()
+                                .border_b_1()
+                                .border_color(theme.border_subtle)
+                                .text_size(px(tokens::TITLE))
+                                .line_height(px(tokens::TITLE * 1.4))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text)
+                                .child(section.pages()[page]),
+                        )
+                        .child(div().flex().flex_1().min_w_0().min_h_0().child(body)),
+                )
                 .into_any_element(),
         )
     }
 
+    /// The General category's pages.
+    fn render_general(&self, page: usize, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let column = || {
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .gap_3()
+                .p_4()
+                .overflow_y_scroll()
+        };
+        match page {
+            1 => column()
+                .id("settings-message-list")
+                .child(self.render_message_list_settings(theme, cx))
+                .into_any_element(),
+            2 => column()
+                .id("settings-folder-pane")
+                .child(self.render_sidebar_settings(theme, cx))
+                .into_any_element(),
+            3 => column()
+                .id("settings-reading")
+                .child(self.render_reading_settings(theme, cx))
+                .into_any_element(),
+            _ => column()
+                .id("settings-appearance")
+                .child(self.render_appearance(theme, cx))
+                .into_any_element(),
+        }
+    }
+
+    /// The theme, as three pictures to pick from, and the language. Both take
+    /// effect as they are pressed.
     fn render_appearance(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let follows = self.settings.theme_follows_system;
         let active = self.settings.theme;
+        let language = self.settings.language;
+        let light = Theme::new(ThemeId::Light);
+        let dark = Theme::new(ThemeId::Dark);
+
+        let cards = div()
+            .flex()
+            .flex_wrap()
+            .gap_3()
+            .children(ThemeId::ALL.map(|id| {
+                let shown = if id == ThemeId::Light { &light } else { &dark };
+                theme_card(
+                    ("theme", id as usize),
+                    theme,
+                    !follows && id == active,
+                    id.name(),
+                    vec![picture(shown, PICTURE_WIDTH)],
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.choose_theme(id, cx)))
+            }))
+            .child(
+                theme_card(
+                    ("theme", ThemeId::ALL.len()),
+                    theme,
+                    follows,
+                    tr("Use system setting"),
+                    vec![
+                        picture(&light, PICTURE_WIDTH / 2.),
+                        picture(&dark, PICTURE_WIDTH / 2.),
+                    ],
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.follow_system_theme(cx))),
+            );
 
         div()
-            .id("settings-appearance")
             .flex()
             .flex_col()
-            .flex_1()
-            .min_w_0()
             .gap_3()
-            .p_4()
-            .overflow_y_scroll()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.text)
-                            .child("Theme"),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme.small_text_size)
-                            .text_color(theme.text_faint)
-                            .child("Applies immediately."),
-                    ),
-            )
-            .child(
-                div().flex().gap_1p5().children(ThemeId::ALL.map(|id| {
-                    toggle(("theme", id as usize), theme, id == active)
-                        .on_click(cx.listener(move |this, _, _, cx| this.choose_theme(id, cx)))
-                        .child(id.name())
-                })),
-            )
-            .child(div().h(px(1.)).my_2().bg(theme.border_subtle))
-            .child(self.render_message_list_settings(theme, cx))
-            .child(div().h(px(1.)).my_2().bg(theme.border_subtle))
-            .child(self.render_sidebar_settings(theme, cx))
-            .child(div().h(px(1.)).my_2().bg(theme.border_subtle))
-            .child(self.render_reading_settings(theme, cx))
+            .child(heading(theme, tr("Theme"), tr("Applies immediately.")))
+            .child(cards)
+            .child(div().h(px(1.)).flex_shrink_0().my_2().bg(theme.border_subtle))
+            .child(heading(theme, tr("Language"), tr("Applies immediately.")))
+            .child(div().flex().flex_col().gap_1().children(Language::ALL.map(|option| {
+                radio(("language", option as usize), theme, option == language, option.name().into(), None)
+                    .on_click(cx.listener(move |this, _, _, cx| this.apply_language(option, cx)))
+            })))
             .into_any_element()
     }
 
@@ -251,7 +390,7 @@ impl Workspace {
                 .child(
                     div()
                         .text_color(theme.text_muted)
-                        .child("Other extensions are not available in this build."),
+                        .child(tr("Other extensions are not available in this build.")),
                 )
                 .into_any_element();
         };
@@ -265,18 +404,17 @@ impl Workspace {
                 .gap_1()
                 .child(div().font_weight(FontWeight::MEDIUM).text_color(theme.text).child(
                     match installed.len() {
-                        0 => "No extensions installed".to_string(),
-                        1 => "1 extension".to_string(),
-                        n => format!("{n} extensions"),
+                        0 => tr("No extensions installed").to_string(),
+                        n => trn(n, "{n} extension", "{n} extensions"),
                     },
                 ))
                 .child(
                     div()
                         .text_size(theme.small_text_size)
                         .text_color(theme.text_faint)
-                        .child(SharedString::from(format!(
-                            "Installed in {}. Switching one off takes effect at the next launch.",
-                            host.root().display()
+                        .child(SharedString::from(trf(
+                            "Installed in {path}. Switching one off takes effect at the next launch.",
+                            &[("path", &host.root().display())],
                         ))),
                 ),
         );
@@ -347,14 +485,14 @@ impl Workspace {
                             .truncate()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.text)
-                            .child("Clients"),
+                            .child(tr("Clients")),
                     )
                     .child(
                         div()
                             .flex_shrink_0()
                             .text_size(theme.small_text_size)
                             .text_color(theme.text_faint)
-                            .child(if on { "Added" } else { "Built in" }),
+                            .child(if on { tr("Added") } else { tr("Built in") }),
                     )
                     .when(on, |row| {
                         row.child(
@@ -362,25 +500,25 @@ impl Workspace {
                                 .on_click(cx.listener(|_, _, window, cx| {
                                     window.dispatch_action(Box::new(crate::actions::OpenClients), cx)
                                 }))
-                                .child("Open"),
+                                .child(tr("Open")),
                         )
                     })
                     .child(
                         toggle("clients-add", theme, !on)
                             .on_click(cx.listener(move |this, _, _, cx| this.set_clients_enabled(!on, cx)))
-                            .child(if on { "Remove" } else { "Add" }),
+                            .child(if on { tr("Remove") } else { tr("Add") }),
                     ),
             )
             .child(
                 div()
                     .text_size(theme.small_text_size)
                     .text_color(theme.text_muted)
-                    .child(format!(
+                    .child(trf(
                         "A client book and a sales board, built from your mail: everyone you write to and \
                          everything you have said to each other, notes and tags, a board of where each sale \
                          stands, and a way to write to a group of them at once. Opens from the Window menu, \
-                         {}, or the mark beside a sender.",
-                        crate::keys::label("cmd-shift-c"),
+                         {shortcut}, or the mark beside a sender.",
+                        &[("shortcut", &crate::keys::label("cmd-shift-c"))],
                     )),
             )
             .children(on.then(|| self.render_client_books(theme, cx)))
@@ -389,10 +527,10 @@ impl Workspace {
                     .text_size(px(10.))
                     .text_color(theme.text_faint)
                     .child(match on {
-                        false => "Adding it indexes who is on each message, a few seconds' work in the background. \
-                                  Nothing leaves this Mac.",
-                        true => "Removing it stops the index and puts Clients away. The book \u{2014} notes, tags, \
-                                 the board \u{2014} is kept for if you add it back.",
+                        false => tr("Adding it indexes who is on each message, a few seconds' work in the background. \
+                                  Nothing leaves this Mac."),
+                        true => tr("Removing it stops the index and puts Clients away. The book \u{2014} notes, tags, \
+                                 the board \u{2014} is kept for if you add it back."),
                     }),
             )
             .into_any_element()
@@ -409,7 +547,7 @@ impl Workspace {
             div()
                 .text_size(theme.small_text_size)
                 .text_color(theme.text_muted)
-                .child("Books to keep clients in"),
+                .child(tr("Books to keep clients in")),
         );
         for account in &self.accounts {
             let email = spool_core::address::normalize(&account.email);
@@ -462,8 +600,8 @@ impl Workspace {
         let pending = self.extension_switches.get(&id).copied();
         let enabled = pending.unwrap_or(extension.enabled);
         let summary = match pending.filter(|on| *on != extension.enabled) {
-            Some(true) => "On at next launch".to_string(),
-            Some(false) => "Off at next launch".to_string(),
+            Some(true) => tr("On at next launch").to_string(),
+            Some(false) => tr("Off at next launch").to_string(),
             None => status.summary(),
         };
 
@@ -541,9 +679,9 @@ impl Workspace {
                             .min_w_0()
                             .text_size(px(10.))
                             .text_color(theme.text_faint)
-                            .child(SharedString::from(format!(
-                                "Saved to {}",
-                                extension.config_file().display()
+                            .child(SharedString::from(trf(
+                                "Saved to {path}",
+                                &[("path", &extension.config_file().display())],
                             ))),
                     )
                     .child(
@@ -551,7 +689,7 @@ impl Workspace {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.save_extension_settings(&for_save, cx);
                             }))
-                            .child("Save"),
+                            .child(tr("Save")),
                     )
             }))
             // Why it will not start, where that is the answer. The one thing
@@ -686,7 +824,7 @@ impl Workspace {
             .cloned()
             .unwrap_or_default();
 
-        let boxed = |input: Entity<TextInput>, window: &Window, cx: &gpui::App| {
+        let boxed = |input: Entity<TextInput>, window: &Window, cx: &App| {
             let focused = input.read(cx).focus_handle.is_focused(window);
             div()
                 .flex()
@@ -771,7 +909,7 @@ impl Workspace {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.remove_list_row(&for_remove, &key_remove, index, cx)
                     }))
-                    .child("Remove"),
+                    .child(tr("Remove")),
             );
 
             // Each row its own raised card, so where one label ends and the
@@ -819,7 +957,7 @@ impl Workspace {
                 div().flex().child(
                     toggle(SharedString::from(format!("list-{extension}-{key}-add")), theme, false)
                         .on_click(cx.listener(move |this, _, _, cx| this.add_list_row(&for_add, &key_add, cx)))
-                        .child("Add"),
+                        .child(tr("Add")),
                 ),
             )
             .into_any_element()
@@ -833,35 +971,16 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap_3()
+            .child(heading(
+                theme,
+                tr("Images"),
+                tr("Fetching an image from a sender's server tells them when \
+                    their mail was opened, and from where. Off, every message \
+                    still offers to load its own."),
+            ))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.text)
-                            .child("Images"),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme.small_text_size)
-                            .text_color(theme.text_faint)
-                            .child(
-                                "Fetching an image from a sender's server tells them when \
-                                 their mail was opened, and from where. Off, every message \
-                                 still offers to load its own.",
-                            ),
-                    ),
-            )
-            .child(
-                toggle("remote-images", theme, on)
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_remote_images_now(cx)))
-                    .child(format!(
-                        "{} Load images in messages",
-                        if on { "\u{2713}" } else { "\u{2003}" }
-                    )),
+                checkbox("remote-images", theme, on, tr("Load images in messages").into())
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_remote_images_now(cx))),
             )
             .children(self.render_trusted_senders(theme, cx))
             .into_any_element()
@@ -893,10 +1012,11 @@ impl Workspace {
                     div()
                         .text_size(theme.small_text_size)
                         .text_color(theme.text_faint)
-                        .child(match domains.len() {
-                            1 => "Images always load from this sender:".to_string(),
-                            n => format!("Images always load from these {n} senders:"),
-                        }),
+                        .child(trn(
+                            domains.len(),
+                            "Images always load from this sender:",
+                            "Images always load from these {n} senders:",
+                        )),
                 )
                 .children(domains.into_iter().map(|domain| {
                     let id = SharedString::from(domain.clone());
@@ -933,7 +1053,7 @@ impl Workspace {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.forget_image_domain(domain.clone(), cx)
                                 }))
-                                .child("Stop"),
+                                .child(tr("Stop")),
                         )
                 }))
                 .into_any_element(),
@@ -948,34 +1068,15 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap_3()
+            .child(heading(
+                theme,
+                tr("Folder pane"),
+                tr("\u{201c}All Mail\u{201d} stacks every account\u{2019}s inbox \
+                    into one list. Useful for triage, and off unless you want it."),
+            ))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.text)
-                            .child("Sidebar"),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme.small_text_size)
-                            .text_color(theme.text_faint)
-                            .child(
-                                "\u{201c}All Mail\u{201d} stacks every account\u{2019}s inbox \
-                                 into one list. Useful for triage, and off unless you want it.",
-                            ),
-                    ),
-            )
-            .child(
-                toggle("unified-inbox", theme, on)
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_unified_inbox_now(cx)))
-                    .child(format!(
-                        "{} Show All Mail",
-                        if on { "\u{2713}" } else { "\u{2003}" }
-                    )),
+                checkbox("unified-inbox", theme, on, tr("Show All Mail").into())
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_unified_inbox_now(cx))),
             )
             .into_any_element()
     }
@@ -993,124 +1094,142 @@ impl Workspace {
             Density::Slim => div()
                 .flex()
                 .flex_col()
-                .gap_1p5()
-                .child(caption(theme, "Columns"))
-                .child(
-                    div().flex().flex_wrap().gap_1p5().children(Column::ALL.map(|column| {
-                        let on = settings.columns.shows(column);
-                        // The last remaining column cannot be turned off: a
-                        // row with nothing in it is not a state worth being
-                        // able to click your way into.
-                        let locked = !settings.columns.can_toggle(column);
-                        toggle(("column", column as usize), theme, on)
-                            .when(locked, |s| s.opacity(0.5))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_column(column, cx)
-                            }))
-                            .child(format!(
-                                "{} {}",
-                                if on { "\u{2713}" } else { "\u{2003}" },
-                                column.label()
-                            ))
-                    })),
-                ),
+                .gap_1()
+                .child(caption(theme, tr("Columns")))
+                .children(Column::ALL.map(|column| {
+                    let on = settings.columns.shows(column);
+                    // The last remaining column cannot be turned off: a row
+                    // with nothing in it is not a state worth being able to
+                    // click your way into.
+                    let locked = !settings.columns.can_toggle(column);
+                    checkbox(("column", column as usize), theme, on, column.label().into())
+                        .when(locked, |s| s.opacity(0.5))
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_column(column, cx)))
+                })),
 
             // Detail rows have a preview, and the question is how much of it.
             Density::Detail => div()
                 .flex()
                 .flex_col()
-                .gap_1p5()
-                .child(caption(theme, "Message preview"))
-                .child(
-                    div().flex().gap_1p5().children(Preview::ALL.map(|option| {
-                        toggle(("preview", option as usize), theme, option == settings.preview)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.choose_preview(option, cx)
-                            }))
-                            .child(option.label())
-                    })),
-                ),
+                .gap_1()
+                .child(caption(theme, tr("Message preview")))
+                .children(Preview::ALL.map(|option| {
+                    radio(("preview", option as usize), theme, option == settings.preview, option.label().into(), None)
+                        .on_click(cx.listener(move |this, _, _, cx| this.choose_preview(option, cx)))
+                })),
         };
 
         div()
             .flex()
             .flex_col()
             .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.text)
-                            .child("Message list"),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme.small_text_size)
-                            .text_color(theme.text_faint)
-                            .child("Applies immediately."),
-                    ),
-            )
-            .child(
-                div().flex().gap_2().children(Density::ALL.map(|option| {
-                    let selected = option == self.settings.messages.density;
-                    div()
-                        .id(("density", option as usize))
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .w(px(220.))
-                        .px_3()
-                        .py_2()
-                        .rounded_lg()
-                        .cursor_pointer()
-                        .border_1()
-                        .border_color(if selected { theme.text } else { theme.border })
-                        // Inverted, like a chosen toggle.
-                        .when(selected, |s| s.bg(theme.text))
-                        .when(!selected, |s| s.hover(|s| s.bg(theme.hover)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.choose_density(option, cx)
-                        }))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if selected { theme.background } else { theme.text })
-                                        .child(option.label()),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(theme.background)
-                                        .child(if selected { "\u{2713}" } else { "" }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(theme.small_text_size)
-                                .text_color(match selected {
-                                    true => theme.background.opacity(0.65),
-                                    false => theme.text_faint,
-                                })
-                                .child(option.description()),
-                        )
-                })),
-            )
+            .child(heading(theme, tr("Message list"), tr("Applies immediately.")))
+            .child(div().flex().flex_col().gap_1().children(Density::ALL.map(|option| {
+                let selected = option == self.settings.messages.density;
+                radio(
+                    ("density", option as usize),
+                    theme,
+                    selected,
+                    option.label().into(),
+                    Some(option.description().into()),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.choose_density(option, cx)))
+            })))
             .child(body)
             .into_any_element()
     }
 
 }
 
+const PICTURE_WIDTH: f32 = 132.;
+
+/// A small drawing of the window in one theme.
+fn picture(shown: &Theme, width: f32) -> Div {
+    let bar = |color, w: f32| div().h(px(4.)).w(px(w)).rounded_full().bg(color);
+    div()
+        .flex()
+        .w(px(width))
+        .h(px(80.))
+        .flex_shrink_0()
+        .overflow_hidden()
+        .bg(shown.canvas)
+        .child(div().w(px(width * 0.1)).h_full().flex_shrink_0().bg(shown.rail))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .p_1()
+                .child(bar(shown.primary, width * 0.25))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .gap_1p5()
+                        .p_1()
+                        .rounded_sm()
+                        .bg(shown.background)
+                        .child(bar(shown.accent, width * 0.3))
+                        .child(bar(shown.text_muted, width * 0.55))
+                        .child(bar(shown.text_faint, width * 0.45))
+                        .child(bar(shown.text_muted, width * 0.5)),
+                ),
+        )
+}
+
+/// A theme to pick: its picture, ringed when it is the one, over its name.
+fn theme_card(
+    id: impl Into<ElementId>,
+    theme: &Theme,
+    on: bool,
+    label: &'static str,
+    pictures: Vec<Div>,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap_1p5()
+        .cursor_pointer()
+        .child(
+            div()
+                .flex()
+                .p(px(2.))
+                .rounded(px(tokens::PANE_RADIUS))
+                .border_2()
+                .border_color(if on { theme.accent } else { theme.border })
+                .children(pictures),
+        )
+        .child(
+            div()
+                .text_color(theme.text)
+                .when(on, |s| s.font_weight(FontWeight::SEMIBOLD))
+                .child(label),
+        )
+}
+
+/// A section's name, bold, and the one line that says what it is about.
+fn heading(theme: &Theme, title: &'static str, detail: &'static str) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .child(
+            div()
+                .text_size(px(tokens::HEADING))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text)
+                .child(title),
+        )
+        .child(div().text_size(theme.small_text_size).text_color(theme.text_muted).child(detail))
+}
+
 /// A label above a group of controls.
-pub(crate) fn caption(theme: &Theme, text: &'static str) -> gpui::Div {
+pub(crate) fn caption(theme: &Theme, text: &'static str) -> Div {
     div()
         .text_size(theme.small_text_size)
         .font_weight(FontWeight::MEDIUM)
@@ -1118,52 +1237,118 @@ pub(crate) fn caption(theme: &Theme, text: &'static str) -> gpui::Div {
         .child(text)
 }
 
-/// A small on/off or one-of-many control.
+/// One of several, as a ring that fills, with its words beside it.
+pub(crate) fn radio(
+    id: impl Into<ElementId>,
+    theme: &Theme,
+    on: bool,
+    label: SharedString,
+    detail: Option<SharedString>,
+) -> Stateful<Div> {
+    let ring = div()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .size(px(16.))
+        .rounded_full()
+        .border_1()
+        .border_color(if on { theme.accent } else { theme.text_faint })
+        .when(on, |s| s.child(div().size(px(8.)).rounded_full().bg(theme.accent)));
+    choice(id, theme, ring, label, detail)
+}
+
+/// On or off, as a box that is ticked, with its words beside it.
+pub(crate) fn checkbox(id: impl Into<ElementId>, theme: &Theme, on: bool, label: SharedString) -> Stateful<Div> {
+    let square = div()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .size(px(16.))
+        .rounded(px(3.))
+        .border_1()
+        .border_color(if on { theme.primary } else { theme.text_faint })
+        .when(on, |s| {
+            s.bg(theme.primary)
+                .text_color(theme.on_primary)
+                .text_size(px(11.))
+                .line_height(px(14.))
+                .child("\u{2713}")
+        });
+    choice(id, theme, square, label, None)
+}
+
+fn choice(
+    id: impl Into<ElementId>,
+    theme: &Theme,
+    mark: Div,
+    label: SharedString,
+    detail: Option<SharedString>,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_2p5()
+        .px_1()
+        .py_1()
+        .rounded(px(tokens::CONTROL_RADIUS))
+        .cursor_pointer()
+        .hover(|s| s.bg(theme.hover))
+        .child(mark)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .child(div().text_color(theme.text).child(label))
+                .when_some(detail, |s, detail| {
+                    s.child(div().text_size(theme.small_text_size).text_color(theme.text_faint).child(detail))
+                }),
+        )
+}
+
 /// An on/off switch: a track with a knob that sits right when on.
 ///
 /// The one drawing of it, for everything that is a switch rather than a
 /// choice — an extension, and an extension's work in a mailbox.
-pub(crate) fn switch(id: impl Into<gpui::ElementId>, theme: &Theme, on: bool) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn switch(id: impl Into<ElementId>, theme: &Theme, on: bool) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
         .flex_shrink_0()
         .items_center()
-        .w(px(24.))
-        .h(px(14.))
+        .w(px(32.))
+        .h(px(18.))
         .px(px(2.))
         .rounded_full()
         .cursor_pointer()
         .bg(if on { theme.accent } else { theme.border })
         .when(on, |s| s.justify_end())
-        .child(div().size(px(10.)).rounded_full().bg(theme.background))
+        .child(div().size(px(14.)).rounded_full().bg(if on { theme.text_on_accent } else { theme.background }))
 }
 
-pub(crate) fn toggle(
-    id: impl Into<gpui::ElementId>,
-    theme: &Theme,
-    on: bool,
-) -> gpui::Stateful<gpui::Div> {
+/// A small on/off or one-of-many control.
+pub(crate) fn toggle(id: impl Into<ElementId>, theme: &Theme, on: bool) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
         .flex_shrink_0()
         .items_center()
-        .px_2()
-        .py_1()
-        .rounded_md()
+        .h(px(tokens::CONTROL_HEIGHT))
+        .px_3()
+        .rounded(px(tokens::CONTROL_RADIUS))
         .cursor_pointer()
         .text_size(theme.small_text_size)
         .border_1()
-        // Chosen is inverted — filled with the text colour, lettered in the
-        // background's — so it reads at a glance in either theme rather than
-        // being told apart from its neighbours by a slightly lighter grey.
+        // Chosen is filled with the accent, so it reads at a glance.
         .when(on, |s| {
-            s.border_color(theme.text).bg(theme.text).text_color(theme.background)
+            s.border_color(theme.accent).bg(theme.accent).text_color(theme.text_on_accent)
         })
         .when(!on, |s| {
             s.border_color(theme.border)
-                .text_color(theme.text_muted)
+                .text_color(theme.text)
                 .hover(|s| s.bg(theme.hover))
         })
 }

@@ -24,6 +24,7 @@
 //! the composer sends: text, or HTML with a text version beside it, signed,
 //! with whatever is attached.
 
+use crate::i18n::{tr, trf, trn};
 use std::{
     collections::HashSet,
     sync::{
@@ -33,7 +34,8 @@ use std::{
     time::Duration,
 };
 
-use gpui::{AnyElement, App, Context, FontWeight, SharedString, div, prelude::*, px};
+use crate::ui::prelude::*;
+use crate::ui::{AnyElement, App, Context, Div, FontWeight, SharedString, div, px, relative};
 use spool_core::{
     Address, address,
     draft::{Draft, Format},
@@ -42,7 +44,6 @@ use spool_core::{
 use spool_store::Store;
 
 use crate::{
-    chrome::Tip,
     clients::{ClientBook, Entry},
     clients_window::{ClientsWindow, Sheet, chip},
     theme::Theme,
@@ -119,7 +120,7 @@ fn real_name(entry: &Entry) -> Option<String> {
     let local = entry.addrs.first().and_then(|a| a.split('@').next()).unwrap_or_default();
     let made_up = name.is_empty()
         || name.contains('@')
-        || name == "Unnamed"
+        || name == tr("Unnamed")
         || name.eq_ignore_ascii_case(local)
         || entry.domains.iter().any(|d| name.eq_ignore_ascii_case(d));
     (!made_up).then(|| name.to_string())
@@ -252,18 +253,32 @@ impl Mailing {
     pub fn summary(&self) -> String {
         let total = self.recipients.len();
         match self.finished {
-            false => format!("Sending \u{201c}{}\u{201d}: {} of {total}", self.subject, self.done()),
+            false => trf(
+                "Sending \u{201c}{subject}\u{201d}: {done} of {total}",
+                &[("subject", &self.subject), ("done", &self.done()), ("total", &total)],
+            ),
             true => match self.failed.len() {
-                0 => format!("Sent \u{201c}{}\u{201d} to {} {}", self.subject, self.sent, people(self.sent)),
-                failed => format!("Sent \u{201c}{}\u{201d} to {} of {total}; {failed} did not go", self.subject, self.sent),
+                0 => trf(
+                    "Sent \u{201c}{subject}\u{201d} to {people}",
+                    &[
+                        ("subject", &self.subject),
+                        ("people", &trn(self.sent, "{n} person", "{n} people")),
+                    ],
+                ),
+                failed => trf(
+                    "Sent \u{201c}{subject}\u{201d} to {sent} of {total}; {failed} did not go",
+                    &[
+                        ("subject", &self.subject),
+                        ("sent", &self.sent),
+                        ("total", &total),
+                        ("failed", &failed),
+                    ],
+                ),
             },
         }
     }
 }
 
-fn people(n: usize) -> &'static str {
-    if n == 1 { "person" } else { "people" }
-}
 
 /// One thing the run has to report.
 enum Step {
@@ -289,9 +304,9 @@ pub(crate) struct Job {
 
 /// Starts sending, unless something is already being sent.
 pub(crate) fn start(job: Job, group: String, store: Store, cx: &mut App) -> Result<(), String> {
-    let Some(clients) = cx.try_global::<ClientBook>() else { return Err("Clients is not running".into()) };
+    let Some(clients) = cx.try_global::<ClientBook>() else { return Err(tr("Clients is not running").into()) };
     if clients.mailing.as_ref().is_some_and(|m| !m.finished) {
-        return Err("Another message to a group is still being sent".into());
+        return Err(tr("Another message to a group is still being sent").into());
     }
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -385,14 +400,14 @@ async fn run(job: Job, store: Store, tx: smol::channel::Sender<Step>, stop: Arc<
         config.accounts.into_iter().find(|a| a.email.eq_ignore_ascii_case(&job.from.addr))
     });
     let Some(account) = account else {
-        say(Step::Stopped(format!("{} is not set up to send from", job.from.addr)));
+        say(Step::Stopped(trf("{address} is not set up to send from", &[("address", &job.from.addr)])));
         say(Step::Filed(None));
         return;
     };
     let credentials = match account.credentials().await {
         Ok(credentials) => credentials,
         Err(e) => {
-            say(Step::Stopped(format!("No password for {}: {e:#}", account.email)));
+            say(Step::Stopped(trf("No password for {email}: {error}", &[("email", &account.email), ("error", &format!("{e:#}"))])));
             say(Step::Filed(None));
             return;
         }
@@ -400,7 +415,7 @@ async fn run(job: Job, store: Store, tx: smol::channel::Sender<Step>, stop: Arc<
     let mut session = match spool_net::smtp::Session::open(&account, &credentials).await {
         Ok(session) => Some(session),
         Err(e) => {
-            say(Step::Stopped(format!("Could not log in to send: {e:#}")));
+            say(Step::Stopped(trf("Could not log in to send: {error}", &[("error", &format!("{e:#}"))])));
             say(Step::Filed(None));
             return;
         }
@@ -414,7 +429,7 @@ async fn run(job: Job, store: Store, tx: smol::channel::Sender<Step>, stop: Arc<
 
     for (i, recipient) in job.recipients.iter().enumerate() {
         if stop.load(Ordering::Relaxed) {
-            say(Step::Stopped("Stopped".into()));
+            say(Step::Stopped(tr("Stopped").into()));
             break;
         }
         if i > 0 {
@@ -426,7 +441,7 @@ async fn run(job: Job, store: Store, tx: smol::channel::Sender<Step>, stop: Arc<
             None => match spool_net::smtp::Session::open(&account, &credentials).await {
                 Ok(fresh) => session.insert(fresh),
                 Err(e) => {
-                    say(Step::Stopped(format!("Lost the connection and could not log in again: {e:#}")));
+                    say(Step::Stopped(trf("Lost the connection and could not log in again: {error}", &[("error", &format!("{e:#}"))])));
                     break;
                 }
             },
@@ -447,12 +462,12 @@ async fn run(job: Job, store: Store, tx: smol::channel::Sender<Step>, stop: Arc<
                 // Not sent again: the connection went somewhere between
                 // handing it over and hearing back, and a second copy is
                 // worse than a question.
-                say(Step::Failed(recipient.addr.clone(), format!("The connection dropped while sending, so it may not have arrived ({e})")));
+                say(Step::Failed(recipient.addr.clone(), trf("The connection dropped while sending, so it may not have arrived ({e})", &[("e", &e)])));
                 session = None;
             }
             Err(e) if e.is_temporary() => {
                 say(Step::Failed(recipient.addr.clone(), e.to_string()));
-                say(Step::Stopped(format!("The server asked to wait before sending more ({e})")));
+                say(Step::Stopped(trf("The server asked to wait before sending more ({e})", &[("e", &e)])));
                 break;
             }
             Err(e) => say(Step::Failed(recipient.addr.clone(), e.to_string())),
@@ -474,7 +489,7 @@ async fn run(job: Job, store: Store, tx: smol::channel::Sender<Step>, stop: Arc<
 /// Brings the progress of a sending forward in the Clients window, which is
 /// where it is reported and where it can be stopped.
 pub(crate) fn show_progress(cx: &mut App) {
-    let Some(window) = cx.try_global::<ClientBook>().and_then(|c| c.window) else { return };
+    let Some(window) = cx.try_global::<ClientBook>().and_then(|c| c.window.clone()) else { return };
     window
         .update(cx, |clients, _, cx| {
             clients.sheet = Some(Sheet::Mailing);
@@ -506,7 +521,7 @@ impl ClientsWindow {
             self.account_email(busiest).map(str::to_string)
         });
         let Some(from) = self.sender(from.as_deref()) else {
-            self.status = "No account to send from".into();
+            self.status = tr("No account to send from").into();
             cx.notify();
             return;
         };
@@ -515,7 +530,12 @@ impl ClientsWindow {
         // message in the composer starts.
         let signature = crate::compose::signature_of(&from.addr);
         let mut draft = Draft::new(from);
-        draft.body = format!("Hi {{first_name|there}},\n\n{}", spool_core::draft::sign("", &signature));
+        // A greeting to start from, in the language the writer reads.
+        let greeting = match crate::i18n::is_vietnamese() {
+            true => "Ch\u{e0}o {first_name|b\u{1ea1}n},",
+            false => "Hi {first_name|there},",
+        };
+        draft.body = format!("{greeting}\n\n{}", spool_core::draft::sign("", &signature));
         self.open_group_composer(crate::compose::Group::new(group, recipients), draft, cx);
     }
 
@@ -550,7 +570,7 @@ impl ClientsWindow {
     fn open_group_composer(&mut self, group: crate::compose::Group, draft: Draft, cx: &mut Context<Self>) {
         let opened = self.workspace.update(cx, |workspace, cx| workspace.open_group_composer(group, draft, cx));
         if opened.is_err() {
-            self.status = "The mailbox window is gone, and the composer opens from it".into();
+            self.status = tr("The mailbox window is gone, and the composer opens from it").into();
             cx.notify();
         }
     }
@@ -576,21 +596,22 @@ impl ClientsWindow {
                 div().h(px(4.)).w_full().rounded_full().bg(theme.border).overflow_hidden().child(
                     div()
                         .h_full()
-                        .w(gpui::relative(fraction))
+                        .w(relative(fraction))
                         .rounded_full()
                         .bg(if failed.is_empty() { theme.accent } else { theme.yellow }),
                 ),
             )
             .children((!finished).then(|| {
                 div().text_size(theme.small_text_size).text_color(theme.text_faint).child(
-                    "A little apart, so the server does not take it for a flood. \
-                     Closing this window does not stop it; quitting Spool does.",
+                    tr("A little apart, so the server does not take it for a flood. \
+                     Closing this window does not stop it; quitting Spool does."),
                 )
             }))
             .children(stopped.map(|why| div().text_size(theme.small_text_size).text_color(theme.red).child(SharedString::from(why))))
             .children(filing.map(|why| {
-                div().text_size(theme.small_text_size).text_color(theme.yellow).child(SharedString::from(format!(
-                    "Sent, but the copies could not all be filed in Sent: {why}"
+                div().text_size(theme.small_text_size).text_color(theme.yellow).child(SharedString::from(trf(
+                    "Sent, but the copies could not all be filed in Sent: {why}",
+                    &[("why", &why)],
                 )))
             }))
             .children((!failed.is_empty()).then(|| {
@@ -601,7 +622,7 @@ impl ClientsWindow {
                     .gap_1()
                     .max_h(px(220.))
                     .overflow_y_scroll()
-                    .child(caption(format!("Did not go \u{2014} {}", failed.len()), theme))
+                    .child(caption(trf("Did not go \u{2014} {n}", &[("n", &failed.len())]), theme))
                     .children(failed.iter().enumerate().map(|(i, (addr, why))| {
                         let why: SharedString = why.clone().into();
                         div()
@@ -611,7 +632,7 @@ impl ClientsWindow {
                             .text_size(theme.small_text_size)
                             .child(div().w(px(200.)).flex_shrink_0().truncate().child(SharedString::from(addr.clone())))
                             .child(div().flex_1().min_w_0().truncate().text_color(theme.text_faint).child(why.clone()))
-                            .tooltip(move |_, cx| cx.new(|_| Tip { text: why.clone() }).into())
+                            .tooltip(why.clone())
                     }))
             }))
             .child(
@@ -621,11 +642,11 @@ impl ClientsWindow {
                     .gap_2()
                     .pt_1()
                     .when(!finished, |row| {
-                        row.child(chip("mail-hide", "Hide", false, theme).on_click(cx.listener(|this, _, _, cx| {
+                        row.child(chip("mail-hide", tr("Hide"), false, theme).on_click(cx.listener(|this, _, _, cx| {
                             this.sheet = None;
                             cx.notify();
                         })))
-                        .child(chip("mail-stop", "Stop", true, theme).on_click(cx.listener(|_, _, _, cx| {
+                        .child(chip("mail-stop", tr("Stop"), true, theme).on_click(cx.listener(|_, _, _, cx| {
                             if let Some(mailing) = cx.try_global::<ClientBook>().and_then(|c| c.mailing.as_ref()) {
                                 mailing.stop();
                             }
@@ -633,12 +654,12 @@ impl ClientsWindow {
                     })
                     .when(finished && !failed.is_empty(), |row| {
                         row.child(
-                            chip("mail-retry", format!("Write to the {} again", failed.len()), false, theme)
+                            chip("mail-retry", trf("Write to the {n} again", &[("n", &failed.len())]), false, theme)
                                 .on_click(cx.listener(|this, _, _, cx| this.retry_failed(cx))),
                         )
                     })
                     .when(finished, |row| {
-                        row.child(chip("mail-done", "Done", true, theme).on_click(cx.listener(|this, _, _, cx| {
+                        row.child(chip("mail-done", tr("Done"), true, theme).on_click(cx.listener(|this, _, _, cx| {
                             cx.update_global::<ClientBook, _>(|clients, _| clients.mailing = None);
                             this.sheet = None;
                             cx.notify();
@@ -656,7 +677,7 @@ pub(crate) fn area_style(theme: &Theme) -> crate::text_area::AreaStyle {
     crate::text_area::AreaStyle { font_size: Some(theme.text_size), ink: Some(theme.text), ..Default::default() }
 }
 
-fn caption(text: impl Into<SharedString>, theme: &Theme) -> gpui::Div {
+fn caption(text: impl Into<SharedString>, theme: &Theme) -> Div {
     div().text_size(theme.small_text_size).font_weight(FontWeight::MEDIUM).text_color(theme.text_muted).child(text.into())
 }
 

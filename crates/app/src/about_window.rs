@@ -5,15 +5,17 @@
 //! version — the thing someone reporting a problem is asked for first — and
 //! the way to a newer one.
 
-use gpui::{
-    App, Bounds, Context, Entity, FocusHandle, Focusable, SharedString, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, div, img, prelude::*, px, size,
+use crate::ui::prelude::*;
+use crate::ui::{
+    App, Context, Entity, FocusHandle, Focusable, FontWeight, Render, SharedString, Subscription, Window,
+    WindowSpec, div, img, open_window, px,
 };
 
 use crate::{
     actions::Cancel,
+    i18n::{tr, trf},
     menus::CloseWindow,
-    theme::ThemeAccess,
+    theme::{ThemeAccess, tokens},
     update::Stage,
     workspace::Workspace,
 };
@@ -28,7 +30,7 @@ pub struct AboutWindow {
     focus_handle: FocusHandle,
     /// Repaints as an update check moves along, since that state lives on
     /// the workspace.
-    _observation: gpui::Subscription,
+    _observation: Subscription,
 }
 
 impl AboutWindow {
@@ -56,7 +58,8 @@ impl Render for AboutWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let workspace = self.workspace.clone();
-        let update = workspace.read(cx).update.as_ref();
+        let mailbox = workspace.read(cx);
+        let update = mailbox.update.as_ref();
 
         // What checking found, when it has found anything: the same state the
         // foot of the sidebar shows, so the two never disagree.
@@ -91,11 +94,7 @@ impl Render for AboutWindow {
             .flex()
             .flex_col()
             .items_center()
-            // On the Mac, clear of the traffic lights, which sit over the
-            // content: the title bar is part of the window here, as it is in
-            // every About. Elsewhere there is a strip above this with the
-            // close button in it.
-            .pt(px(if cfg!(target_os = "macos") { 36. } else { 8. }))
+            .pt(px(tokens::PANE_GAP * 2.))
             .px_6()
             .pb_5()
             .gap_1()
@@ -103,13 +102,13 @@ impl Render for AboutWindow {
             .font_family(theme.font)
             .text_size(theme.text_size)
             .text_color(theme.text)
-            .child(img(crate::icons::app_icon()).size(px(112.)).mb_2())
-            .child(div().text_size(px(20.)).font_weight(gpui::FontWeight::SEMIBOLD).child("Spool"))
+            .child(img(crate::icons::app_icon()).size(px(96.)).mb_2())
+            .child(div().text_size(px(tokens::TITLE)).font_weight(FontWeight::SEMIBOLD).child("Spool"))
             .child(
                 div()
                     .text_size(theme.small_text_size)
                     .text_color(theme.text_muted)
-                    .child(SharedString::from(format!("Version {}", crate::update::current()))),
+                    .child(SharedString::from(trf("Version {version}", &[("version", &crate::update::current())]))),
             )
             .child(
                 div()
@@ -118,9 +117,9 @@ impl Render for AboutWindow {
                     .text_color(theme.text_faint)
                     .text_center()
                     .child(if cfg!(target_os = "macos") {
-                        "Mail for the Mac, from the keyboard."
+                        tr("Mail for the Mac, from the keyboard.")
                     } else {
-                        "Mail, from the keyboard."
+                        tr("Mail, from the keyboard.")
                     }),
             )
             .child(div().flex_1())
@@ -137,7 +136,7 @@ impl Render for AboutWindow {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.workspace.update(cx, |workspace, cx| workspace.check_for_updates(true, cx));
                             }))
-                            .child("Check for Updates\u{2026}")
+                            .child(tr("Check for Updates\u{2026}"))
                     }))
                     .children(update_line.map(|line| {
                         div()
@@ -160,18 +159,24 @@ impl Render for AboutWindow {
                     .flex()
                     .gap_3()
                     .text_size(theme.small_text_size)
-                    .child(link("about-notes", "Release Notes", RELEASES_URL))
-                    .child(link("about-issues", "Report an Issue", ISSUES_URL)),
+                    .child(link("about-notes", tr("Release Notes"), RELEASES_URL))
+                    .child(link("about-issues", tr("Report an Issue"), ISSUES_URL)),
             )
             .child(
                 div()
                     .mt_2()
-                    .text_size(px(10.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .text_size(theme.small_text_size)
                     .text_color(theme.text_faint)
-                    .child("\u{a9} 2026 Wes Edling \u{b7} MIT License"),
+                    // The project this is built from, as its licence asks.
+                    .child(tr("Based on wes/spool, MIT License"))
+                    .child("Copyright (c) 2026 Wes Edling"),
             );
 
-        crate::frame::wrap(crate::frame::TitleBar::Fixed, content, window, cx)
+        window.set_window_title(tr("About Spool"));
+        content
     }
 }
 
@@ -181,37 +186,29 @@ impl Render for AboutWindow {
 /// the same reason: opening a window draws it once, and this one reads the
 /// workspace while it draws.
 pub fn open(workspace: Entity<Workspace>, cx: &mut App) {
-    let existing = workspace.read(cx).about_window;
+    let existing = workspace.read(cx).about_window.clone();
     if let Some(open) = existing
         && open.update(cx, |_, window, _| window.activate_window()).is_ok()
     {
         return;
     }
 
-    let options = WindowOptions {
-        titlebar: Some(TitlebarOptions {
-            // No title: an About window's title bar is part of the window,
-            // with the traffic lights sitting over its top edge.
-            title: None,
-            appears_transparent: true,
-            traffic_light_position: None,
-        }),
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(300.), px(400.)), cx))),
-        // Fixed, as About windows are: nothing in it grows, so there is
-        // nothing to resize it for, and nothing to minimise it to.
-        is_resizable: false,
-        is_minimizable: false,
-        ..Default::default()
+    let spec = WindowSpec {
+        title: tr("About Spool").to_string(),
+        context: "About",
+        size: (320., 440.),
+        min_size: None,
+        position: None,
+        maximized: false,
+        fixed: true,
     };
 
-    let opened = crate::frame::open(cx, options, {
+    let opened = open_window(cx, spec, {
         let workspace = workspace.clone();
-        move |_, cx| {
-            cx.new(|cx| AboutWindow {
-                _observation: cx.observe(&workspace, |_, _, cx| cx.notify()),
-                workspace,
-                focus_handle: cx.focus_handle(),
-            })
+        move |_, cx| AboutWindow {
+            _observation: cx.observe(&workspace, |_, _, cx| cx.notify()),
+            workspace,
+            focus_handle: cx.focus_handle(),
         }
     });
 
@@ -219,7 +216,7 @@ pub fn open(workspace: Entity<Workspace>, cx: &mut App) {
         handle
             .update(cx, |about, window, cx| {
                 window.focus(&about.focus_handle);
-                // The red button closes it without going through `close`.
+                // The close button closes it without going through `close`.
                 let workspace = about.workspace.clone();
                 window.on_window_should_close(cx, move |_, cx| {
                     workspace.update(cx, |workspace, _| workspace.about_window = None);

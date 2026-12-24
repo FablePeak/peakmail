@@ -14,7 +14,10 @@
 //! one.
 
 use anyhow::Result;
-use gpui::{AnyElement, App, FontWeight, Global, SharedString, div, prelude::*, px};
+use crate::ui::prelude::*;
+use crate::ui::{
+    AnyElement, App, Context, FontWeight, Global, SharedString, WeakEntity, Window, div, px,
+};
 use spool_core::assist::{
     Answering, Request, Write, clean, read_suggestions, read_written, restore_layout,
     suggestion_instructions, suggestion_prompt,
@@ -23,6 +26,7 @@ use spool_net::ai::{self, Offered, Provider};
 use spool_net::{chatgpt, claude};
 
 use crate::{
+    i18n::{tr, trf},
     settings::Settings,
     settings_ui::{caption, switch, toggle},
     text_input::TextInput,
@@ -99,8 +103,8 @@ impl Assistant {
     /// missing.
     pub fn what_to_connect(&self) -> &'static str {
         match self.provider {
-            Provider::ChatGpt => "Sign in with ChatGPT",
-            Provider::Claude => "Add a Claude API key",
+            Provider::ChatGpt => tr("Sign in with ChatGPT"),
+            Provider::Claude => tr("Add a Claude API key"),
         }
     }
 
@@ -359,7 +363,7 @@ pub async fn suggest(answering: &Answering) -> Result<Vec<String>> {
 impl Workspace {
     /// Builds what the AI section needs that has to be made rather than
     /// drawn: the field a Claude key is pasted into.
-    pub(crate) fn prepare_ai_settings(&mut self, cx: &mut gpui::Context<Self>) {
+    pub(crate) fn prepare_ai_settings(&mut self, cx: &mut Context<Self>) {
         let Some(state) = self.settings_ui.as_mut() else { return };
         if state.claude_key.is_none() {
             state.claude_key = Some(cx.new(|cx| TextInput::masked("sk-ant-\u{2026}", cx)));
@@ -369,7 +373,7 @@ impl Workspace {
 
     /// The AI section of Settings: which provider, whether it can run here
     /// and, if not, the one thing to do about it; then what uses it.
-    pub(crate) fn render_ai(&self, theme: &Theme, window: &gpui::Window, cx: &mut gpui::Context<Self>) -> AnyElement {
+    pub(crate) fn render_ai(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let provider = cx.global::<Assistant>().provider;
         let note = |text: SharedString| div().text_size(theme.small_text_size).text_color(theme.text_faint).child(text);
 
@@ -406,8 +410,8 @@ impl Workspace {
                     .gap_1()
                     .child(div().font_weight(FontWeight::MEDIUM).text_color(theme.text).child("AI"))
                     .child(note(
-                        "The writing tools in the composer, and sorting your mail by what needs you, \
-                         use the AI you connect here."
+                        tr("The writing tools in the composer, and sorting your mail by what needs you, \
+                         use the AI you connect here.")
                             .into(),
                     )),
             )
@@ -416,29 +420,29 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .gap_1p5()
-                    .child(caption(theme, "Provider"))
+                    .child(caption(theme, tr("Provider")))
                     .child(div().flex().gap_1().children(choices)),
             )
             .child(connection)
-            .child(div().h_px().bg(theme.border_subtle))
+            .child(div().h(px(1.)).bg(theme.border_subtle))
             .child(self.render_priority_settings(theme, cx))
             .into_any_element()
     }
 
-    fn render_chatgpt(&self, theme: &Theme, cx: &mut gpui::Context<Self>) -> AnyElement {
+    fn render_chatgpt(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let assistant = cx.global::<Assistant>();
         let connection = assistant.connection.clone();
         let error = assistant.error.clone();
 
         let status: SharedString = match &connection {
-            Connection::Checking => "Checking\u{2026}".into(),
-            Connection::SignedOut => "Not signed in.".into(),
-            Connection::SigningIn => "Finish signing in in your browser\u{2026}".into(),
+            Connection::Checking => tr("Checking\u{2026}").into(),
+            Connection::SignedOut => tr("Not signed in.").into(),
+            Connection::SigningIn => tr("Finish signing in in your browser\u{2026}").into(),
             Connection::SignedIn(account) => {
-                let who = account.email.as_deref().unwrap_or("your ChatGPT account");
+                let who = account.email.as_deref().unwrap_or(tr("your ChatGPT account"));
                 match account.plan.as_deref() {
-                    Some(plan) => format!("Signed in as {who} ({}).", capitalized(plan)).into(),
-                    None => format!("Signed in as {who}.").into(),
+                    Some(plan) => trf("Signed in as {who} ({plan}).", &[("who", &who), ("plan", &capitalized(plan))]).into(),
+                    None => trf("Signed in as {who}.", &[("who", &who)]).into(),
                 }
             }
         };
@@ -449,7 +453,7 @@ impl Workspace {
             Connection::SignedOut => Some(
                 toggle("writing-sign-in", theme, false)
                     .on_click(|_, _, cx| sign_in(cx))
-                    .child("Sign in with ChatGPT\u{2026}"),
+                    .child(tr("Sign in with ChatGPT\u{2026}")),
             ),
             // Again, for a browser tab that was closed: the listener is still
             // waiting, and a second press is ignored until it gives up.
@@ -457,7 +461,7 @@ impl Workspace {
             Connection::SignedIn(_) => Some(
                 toggle("writing-sign-out", theme, false)
                     .on_click(|_, _, cx| sign_out(cx))
-                    .child("Sign out"),
+                    .child(tr("Sign out")),
             ),
         };
 
@@ -471,25 +475,25 @@ impl Workspace {
             .children(ready.then(|| self.render_model_picker(Provider::ChatGpt, theme, cx)))
             .child(
                 div().text_size(theme.small_text_size).text_color(theme.text_faint).child(
-                    "Uses your ChatGPT plan, and counts toward its usage. Signing in uses the same \
+                    tr("Uses your ChatGPT plan, and counts toward its usage. Signing in uses the same \
                      sign-in as OpenAI\u{2019}s Codex app. OpenAI doesn\u{2019}t offer one for other \
-                     apps, so this is unofficial and may stop working.",
+                     apps, so this is unofficial and may stop working."),
                 ),
             )
             .into_any_element()
     }
 
-    fn render_claude(&self, theme: &Theme, window: &gpui::Window, cx: &mut gpui::Context<Self>) -> AnyElement {
+    fn render_claude(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let assistant = cx.global::<Assistant>();
         let key = assistant.key.clone();
         let error = assistant.key_error.clone();
         let field = self.settings_ui.as_ref().and_then(|s| s.claude_key.clone());
 
         let status: SharedString = match &key {
-            KeyState::Checking => "Checking\u{2026}".into(),
-            KeyState::Missing => "No API key yet.".into(),
-            KeyState::Connecting => "Checking the key with Anthropic\u{2026}".into(),
-            KeyState::Connected(key) => format!("Connected with the key ending {}.", key.hint).into(),
+            KeyState::Checking => tr("Checking\u{2026}").into(),
+            KeyState::Missing => tr("No API key yet.").into(),
+            KeyState::Connecting => tr("Checking the key with Anthropic\u{2026}").into(),
+            KeyState::Connected(key) => trf("Connected with the key ending {hint}.", &[("hint", &key.hint)]).into(),
         };
         let ready = matches!(key, KeyState::Connected(_));
 
@@ -524,7 +528,7 @@ impl Workspace {
                             field.update(cx, |field, cx| field.clear(cx));
                             connect_claude(key, cx);
                         }))
-                        .child("Connect"),
+                        .child(tr("Connect")),
                 )
         });
 
@@ -532,7 +536,7 @@ impl Workspace {
             div().flex().child(
                 toggle("claude-disconnect", theme, false)
                     .on_click(|_, _, cx| disconnect_claude(cx))
-                    .child("Remove key"),
+                    .child(tr("Remove key")),
             )
         });
 
@@ -546,11 +550,11 @@ impl Workspace {
             .children(error.map(|error| error_line(theme, error)))
             .children(ready.then(|| self.render_model_picker(Provider::Claude, theme, cx)))
             .child(
-                div().text_size(theme.small_text_size).text_color(theme.text_faint).child(format!(
+                div().text_size(theme.small_text_size).text_color(theme.text_faint).child(trf(
                     "Make a key in the Anthropic Console, at console.anthropic.com. Requests are \
                      billed to that account. Anthropic doesn\u{2019}t let other apps use a Claude.ai \
-                     plan, so a key is the way in. It is kept in {}.",
-                    spool_net::secrets::kept_in(),
+                     plan, so a key is the way in. It is kept in {place}.",
+                    &[("place", &spool_net::secrets::kept_in())],
                 )),
             )
             .into_any_element()
@@ -559,7 +563,7 @@ impl Workspace {
     /// The model a provider is asked with: its default, or one picked from
     /// the list it offers, read live so a new model shows up here without an
     /// update to Spool.
-    fn render_model_picker(&self, provider: Provider, theme: &Theme, cx: &mut gpui::Context<Self>) -> AnyElement {
+    fn render_model_picker(&self, provider: Provider, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let assistant = cx.global::<Assistant>();
         let models = match provider {
             Provider::ChatGpt => assistant.models.clone(),
@@ -574,20 +578,20 @@ impl Workspace {
         let body = match models {
             // Opened while the keychain was still being read, before there
             // was a sign-in to read them with.
-            Models::Unread => note("Refresh to list the models you can use.".into()),
-            Models::Reading => note("Reading the models you can use\u{2026}".into()),
+            Models::Unread => note(tr("Refresh to list the models you can use.").into()),
+            Models::Reading => note(tr("Reading the models you can use\u{2026}").into()),
             Models::Failed(error) => div()
                 .text_size(theme.small_text_size)
                 .text_color(theme.red)
-                .child(format!("Couldn\u{2019}t read the models: {error}")),
+                .child(trf("Couldn\u{2019}t read the models: {error}", &[("error", &error)])),
             Models::Read(offered) => {
                 let name_of = |slug: &str| offered.models.iter().find(|m| m.slug == slug).map(|m| m.name.clone());
                 // A pick no longer offered is not what is used, so it is not
                 // what is shown as chosen.
                 let current = picked.clone().filter(|slug| name_of(slug).is_some());
                 let automatic = match offered.default.as_deref().and_then(name_of) {
-                    Some(name) => format!("Automatic ({name})"),
-                    None => "Automatic".to_string(),
+                    Some(name) => trf("Automatic ({name})", &[("name", &name)]),
+                    None => tr("Automatic").to_string(),
                 };
 
                 let choices = std::iter::once((None, automatic))
@@ -600,7 +604,7 @@ impl Workspace {
                     });
 
                 let explanation = match (&picked, &current) {
-                    (Some(slug), None) => format!("{slug} is no longer offered, so the automatic choice is used."),
+                    (Some(slug), None) => trf("{model} is no longer offered, so the automatic choice is used.", &[("model", &slug)]),
                     (_, Some(slug)) => offered
                         .models
                         .iter()
@@ -608,9 +612,9 @@ impl Workspace {
                         .and_then(|m| m.description.clone())
                         .unwrap_or_default(),
                     (None, None) => match provider {
-                        Provider::ChatGpt => "Follows the model ChatGPT recommends, including when that changes.".into(),
+                        Provider::ChatGpt => tr("Follows the model ChatGPT recommends, including when that changes.").into(),
                         Provider::Claude => {
-                            "Claude Opus 5.5. A smaller model, such as Haiku, costs less to sort a busy inbox with."
+                            tr("Claude Opus 5.5. A smaller model, such as Haiku, costs less to sort a busy inbox with.")
                                 .into()
                         }
                     },
@@ -634,7 +638,7 @@ impl Workspace {
                     .flex()
                     .items_baseline()
                     .gap_2()
-                    .child(caption(theme, "Model"))
+                    .child(caption(theme, tr("Model")))
                     .child(
                         div()
                             .id("ai-models-refresh")
@@ -643,7 +647,7 @@ impl Workspace {
                             .cursor_pointer()
                             .hover(|s| s.text_color(theme.text))
                             .on_click(|_, _, cx| load_models(true, cx))
-                            .child("Refresh"),
+                            .child(tr("Refresh")),
                     ),
             )
             .child(body)
@@ -652,7 +656,7 @@ impl Workspace {
 
     /// The switches for what reads mail on its own: the Priority sort, and
     /// the quick replies it makes possible.
-    fn render_priority_settings(&self, theme: &Theme, cx: &mut gpui::Context<Self>) -> AnyElement {
+    fn render_priority_settings(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let provider = cx.global::<Assistant>().provider;
         let on = self.settings.priority;
         let replies = self.settings.quick_replies;
@@ -686,13 +690,13 @@ impl Workspace {
                 row(
                     "priority-switch",
                     on,
-                    "Sort new mail by priority",
-                    format!(
-                        "New mail in your inboxes is sent to {} to decide whether it needs you, and \
+                    tr("Sort new mail by priority"),
+                    trf(
+                        "New mail in your inboxes is sent to {company} to decide whether it needs you, and \
                          what for. The \u{2605} button above the list, or P, then narrows any \
                          mailbox to that mail; in All Mail, every inbox's. Mail from mailing lists \
                          is sorted without it.",
-                        provider.company()
+                        &[("company", &provider.company())],
                     ),
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.set_priority(!this.settings.priority, cx))),
@@ -701,10 +705,10 @@ impl Workspace {
                 row(
                     "quick-replies-switch",
                     on && replies,
-                    "Write quick replies",
-                    "For priority mail that wants an answer, three short replies are written ahead \
+                    tr("Write quick replies"),
+                    tr("For priority mail that wants an answer, three short replies are written ahead \
                      of time. Pick one to open it as a reply, ready to change and send. Nothing is \
-                     ever sent without you."
+                     ever sent without you.")
                         .into(),
                 )
                 .when(!on, |row| row.opacity(0.5))
@@ -719,30 +723,34 @@ impl Workspace {
             )
             // Sorting happens out of sight, so this is the one place a
             // failure can be seen. Cleared by the next run that works.
-            .children(problem.map(|problem| error_line(theme, format!("The last sort stopped: {problem}"))))
+            .children(problem.map(|problem| {
+                error_line(theme, trf("The last sort stopped: {problem}", &[("problem", &problem)]))
+            }))
             .child(
                 row(
                     "follow-ups-switch",
                     follow_ups,
-                    "Remind me when nobody replies",
-                    format!(
+                    tr("Remind me when nobody replies"),
+                    trf(
                         "Mail you send is watched for an answer. If none comes in 3 days, or the \
-                         wait you pick by Send, {} checks whether it expected one, and if so it \
+                         wait you pick by Send, {company} checks whether it expected one, and if so it \
                          shows above the list with a follow-up ready. Nothing is ever sent \
                          without you.",
-                        provider.company()
+                        &[("company", &provider.company())],
                     ),
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.set_follow_ups(!this.settings.follow_ups, cx))),
             )
             .children(
                 follow_up_problem
-                    .map(|problem| error_line(theme, format!("The last follow-up check stopped: {problem}"))),
+                    .map(|problem| {
+                        error_line(theme, trf("The last follow-up check stopped: {problem}", &[("problem", &problem)]))
+                    }),
             )
             .into_any_element()
     }
 
-    fn choose_provider(&mut self, provider: Provider, cx: &mut gpui::Context<Self>) {
+    fn choose_provider(&mut self, provider: Provider, cx: &mut Context<Self>) {
         if self.settings.ai_provider == provider {
             return;
         }
@@ -756,7 +764,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn choose_model(&mut self, provider: Provider, model: Option<String>, cx: &mut gpui::Context<Self>) {
+    fn choose_model(&mut self, provider: Provider, model: Option<String>, cx: &mut Context<Self>) {
         let slot = match provider {
             Provider::ChatGpt => &mut self.settings.writing_model,
             Provider::Claude => &mut self.settings.claude_model,
@@ -774,7 +782,7 @@ impl Workspace {
     }
 }
 
-fn status_line(theme: &Theme, ready: bool, status: SharedString) -> gpui::Div {
+fn status_line(theme: &Theme, ready: bool, status: SharedString) -> crate::ui::Div {
     div()
         .flex()
         .items_center()
@@ -783,7 +791,7 @@ fn status_line(theme: &Theme, ready: bool, status: SharedString) -> gpui::Div {
         .child(div().text_color(theme.text).child(status))
 }
 
-fn error_line(theme: &Theme, error: String) -> gpui::Div {
+fn error_line(theme: &Theme, error: String) -> crate::ui::Div {
     div().text_size(theme.small_text_size).text_color(theme.red).child(SharedString::from(error))
 }
 
@@ -797,7 +805,7 @@ fn capitalized(word: &str) -> String {
 
 /// Opens Settings on the AI section, from a composer or a message that wants
 /// to say why its tools are missing.
-pub fn open_settings(workspace: &gpui::WeakEntity<Workspace>, cx: &mut App) {
+pub fn open_settings(workspace: &WeakEntity<Workspace>, cx: &mut App) {
     if let Some(workspace) = workspace.upgrade() {
         crate::settings_window::open_at(workspace, crate::settings_ui::Section::Ai, cx);
     }

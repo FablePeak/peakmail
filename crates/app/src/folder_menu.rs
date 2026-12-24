@@ -12,17 +12,24 @@
 //! right-clicking a folder to rename it should not first move you into it and
 //! load a thousand messages you did not ask for.
 //!
-//! gpui has no menu primitive (Zed's lives in its own `ui` crate), so this is
-//! a small one: an anchored popover, a scrim that swallows the next click, and
-//! rows that dispatch straight into `folder_ui`.
+//! A small popover of the app's own: placed at the pointer, over a scrim that
+//! takes the next click, with rows that dispatch straight into `folder_ui`.
 
-use gpui::{
-    AnyElement, Context, MouseButton, Pixels, Point, SharedString, Window, anchored, div,
-    prelude::*, px,
+use crate::ui::prelude::*;
+use crate::ui::{
+    AnyElement, Context, MouseButton, Position, SharedString, Window, div, px,
 };
 use spool_core::{AccountId, MailboxId, MailboxRole};
 
-use crate::{folder_ui::FolderAction, theme::Theme, workspace::Workspace};
+use crate::{
+    folder_ui::FolderAction,
+    i18n::{tr, trf},
+    theme::{Theme, tokens},
+    workspace::Workspace,
+};
+
+/// What the menu is taken to measure when it is kept inside the window.
+const MENU_SIZE: (f32, f32) = (220., 150.);
 
 /// What was right-clicked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,7 +43,7 @@ pub enum MenuTarget {
 pub struct FolderMenu {
     pub target: MenuTarget,
     /// Where the pointer was, in window coordinates.
-    pub at: Point<Pixels>,
+    pub at: Position,
 }
 
 impl Workspace {
@@ -44,7 +51,7 @@ impl Workspace {
     pub fn open_folder_menu(
         &mut self,
         target: MenuTarget,
-        at: Point<Pixels>,
+        at: Position,
         cx: &mut Context<Self>,
     ) {
         self.folder_menu = Some(FolderMenu { target, at });
@@ -85,7 +92,7 @@ impl Workspace {
 
         if let Some(account) = account {
             items.push(
-                self.folder_menu_item(theme, "New Folder\u{2026}", true, cx, move |this, window, cx| {
+                self.folder_menu_item(theme, tr("New Folder\u{2026}"), true, cx, move |this, window, cx| {
                     this.open_folder_prompt(FolderAction::Create { account }, window, cx);
                 })
                 .into_any_element(),
@@ -96,13 +103,13 @@ impl Workspace {
             let id = folder.id;
             items.push(divider(theme).into_any_element());
             items.push(
-                self.folder_menu_item(theme, "Rename\u{2026}", !protected, cx, move |this, window, cx| {
+                self.folder_menu_item(theme, tr("Rename\u{2026}"), !protected, cx, move |this, window, cx| {
                     this.open_folder_prompt(FolderAction::Rename { mailbox: id }, window, cx);
                 })
                 .into_any_element(),
             );
             items.push(
-                self.folder_menu_item(theme, "Delete\u{2026}", !protected, cx, move |this, window, cx| {
+                self.folder_menu_item(theme, tr("Delete\u{2026}"), !protected, cx, move |this, window, cx| {
                     this.open_folder_prompt(FolderAction::Delete { mailbox: id }, window, cx);
                 })
                 .into_any_element(),
@@ -117,13 +124,22 @@ impl Workspace {
                         .max_w(px(200.))
                         .text_size(theme.small_text_size)
                         .text_color(theme.text_faint)
-                        .child(SharedString::from(format!(
-                            "{name} is a special folder and cannot be changed"
-                        )))
+                        .child(trf(
+                            "{name} is a special folder and cannot be changed",
+                            &[("name", &name)],
+                        ))
                         .into_any_element(),
                 );
             }
         }
+
+        // Kept inside the window, so a right-click near an edge opens the
+        // menu the other way instead of off it.
+        let (width, height) = crate::ui::Window::drawing()
+            .window_bounds()
+            .map_or((f32::MAX, f32::MAX), |(.., width, height, _)| (width, height));
+        let left = menu.at.x.0.min((width - MENU_SIZE.0).max(0.));
+        let top = menu.at.y.0.min((height - MENU_SIZE.1).max(0.));
 
         Some(
             // The same shape as the palette's scrim, and for the same reason:
@@ -137,43 +153,30 @@ impl Workspace {
                 .id("folder-menu-scrim")
                 .absolute()
                 .inset_0()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.close_folder_menu(cx);
-                        cx.stop_propagation();
-                    }),
-                )
+                .on_click(cx.listener(|this, _, _, cx| this.close_folder_menu(cx)))
                 .on_mouse_down(
                     MouseButton::Right,
-                    cx.listener(|this, _, _, cx| {
-                        this.close_folder_menu(cx);
-                        cx.stop_propagation();
-                    }),
+                    cx.listener(|this, _, _, cx| this.close_folder_menu(cx)),
                 )
                 .child(
-                    // `anchored` keeps it inside the window, so a right-click
-                    // near the bottom edge opens upwards instead of off the
-                    // screen.
-                    anchored().position(menu.at).child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .py_1()
-                            .min_w(px(160.))
-                            .rounded_md()
-                            .bg(theme.elevated)
-                            .border_1()
-                            .border_color(theme.border)
-                            .shadow_lg()
-                            .text_size(theme.text_size)
-                            // Swallowed here, or the scrim underneath would
-                            // dismiss the menu before the item's own click ran.
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation()
-                            })
-                            .children(items),
-                    ),
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .flex()
+                        .flex_col()
+                        .py_1()
+                        .min_w(px(180.))
+                        .rounded(px(tokens::CONTROL_RADIUS))
+                        .bg(theme.elevated)
+                        .border_1()
+                        .border_color(theme.border)
+                        .shadow_lg()
+                        .text_size(theme.text_size)
+                        // Takes the press, or the scrim underneath would
+                        // close the menu before the item's own click ran.
+                        .occlude()
+                        .children(items),
                 )
                 .into_any_element(),
         )
@@ -186,7 +189,7 @@ impl Workspace {
         enabled: bool,
         cx: &mut Context<Self>,
         run: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
-    ) -> gpui::Stateful<gpui::Div> {
+    ) -> crate::ui::Div {
         div()
             .id(label)
             .px_3()
@@ -208,7 +211,7 @@ impl Workspace {
     }
 }
 
-fn divider(theme: &Theme) -> gpui::Div {
+fn divider(theme: &Theme) -> crate::ui::Div {
     div().my_1().h(px(1.)).bg(theme.border_subtle)
 }
 

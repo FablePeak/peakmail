@@ -13,7 +13,9 @@
 
 use std::time::Duration;
 
-use gpui::{AnyElement, ClickEvent, Context, SharedString, Window, div, prelude::*};
+use crate::i18n::{tr, trf};
+use crate::ui::prelude::*;
+use crate::ui::{AnyElement, ClickEvent, Context, SharedString, Window, div};
 use spool_core::{AccountId, Body, Envelope, MailboxRole, MessageId, unsubscribe::Method};
 
 use crate::{actions::Unsubscribe, theme::Theme, workspace::Workspace};
@@ -46,7 +48,7 @@ impl Workspace {
     pub(crate) fn unsubscribe_action(&mut self, _: &Unsubscribe, _: &mut Window, cx: &mut Context<Self>) {
         match self.open.as_ref().map(|open| open.envelope.id) {
             Some(id) => self.unsubscribe_from(id, cx),
-            None => self.say("Open a message first", cx),
+            None => self.say(tr("Open a message first"), cx),
         }
     }
 
@@ -69,7 +71,7 @@ impl Workspace {
     /// Unsubscribes from the list one message came from.
     pub(crate) fn unsubscribe_from(&mut self, id: MessageId, cx: &mut Context<Self>) {
         if self.demo {
-            self.say("The demo's mailing lists are made up, so there is nothing to leave", cx);
+            self.say(tr("The demo's mailing lists are made up, so there is nothing to leave"), cx);
             return;
         }
         // A second press while the first is still going is the same request.
@@ -82,8 +84,8 @@ impl Workspace {
 
         let Some(method) = self.unsubscribe_method(&message.envelope, &message.body) else {
             let text = match message.body.list_unsubscribe.is_unknown() {
-                true => "Still checking whether this message is from a list",
-                false => "This message does not say how to unsubscribe",
+                true => tr("Still checking whether this message is from a list"),
+                false => tr("This message does not say how to unsubscribe"),
             };
             self.say(text, cx);
             return;
@@ -106,7 +108,7 @@ impl Workspace {
         // The account the list wrote to is the one a `mailto:` is sent from:
         // that is the address the list knows.
         let Some(config) = self.account_config(account) else {
-            let reason = "this message's account is not set up in Spool".to_string();
+            let reason = tr("this message's account is not set up in Spool").to_string();
             self.unsubscribe =
                 Some(Unsubscribing { message: id, method, list, stage: Stage::Failed(reason) });
             cx.notify();
@@ -134,12 +136,12 @@ impl Workspace {
                     Ok(()) => {
                         log::info!("unsubscribed from {list} (message {id})");
                         this.set_unsubscribe_stage(id, Stage::Done);
-                        this.say(format!("Unsubscribed from {list}"), cx);
+                        this.say(trf("Unsubscribed from {list}", &[("list", &list)]), cx);
                     }
                     Err(e) => {
                         log::warn!("unsubscribing from {list} failed: {e:#}");
                         this.set_unsubscribe_stage(id, Stage::Failed(format!("{e:#}")));
-                        this.say(format!("Could not unsubscribe from {list}"), cx);
+                        this.say(trf("Could not unsubscribe from {list}", &[("list", &list)]), cx);
                     }
                 }
                 cx.notify();
@@ -260,8 +262,8 @@ impl Workspace {
 
         let stage = self.unsubscribe.as_ref().filter(|u| u.message == id).map(|u| &u.stage);
         let settled = match stage {
-            Some(Stage::Working) => Some("Unsubscribing\u{2026}"),
-            Some(Stage::Done) => Some("Unsubscribed"),
+            Some(Stage::Working) => Some(tr("Unsubscribing\u{2026}")),
+            Some(Stage::Done) => Some(tr("Unsubscribed")),
             _ => None,
         };
         if let Some(label) = settled {
@@ -277,7 +279,7 @@ impl Workspace {
 
         Some(
             div()
-                .id(("unsubscribe", id.0 as u64))
+                .id(("unsubscribe", id.0))
                 .px_2()
                 .py_0p5()
                 .rounded_md()
@@ -288,7 +290,7 @@ impl Workspace {
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.unsubscribe_from(id, cx)
                 }))
-                .child("Unsubscribe")
+                .child(tr("Unsubscribe"))
                 .into_any_element(),
         )
     }
@@ -308,20 +310,30 @@ impl Workspace {
         let text = match &state.stage {
             Stage::Working => match state.method {
                 Method::Mail { .. } => {
-                    format!("Unsubscribing from {list} \u{2014} emailing {target}\u{2026}")
+                    trf(
+                        "Unsubscribing from {list} \u{2014} emailing {target}\u{2026}",
+                        &[("list", list), ("target", &target)],
+                    )
                 }
-                _ => format!("Unsubscribing from {list} \u{2014} asking {target}\u{2026}"),
+                _ => trf(
+                    "Unsubscribing from {list} \u{2014} asking {target}\u{2026}",
+                    &[("list", list), ("target", &target)],
+                ),
             },
             // Said plainly, because it is what makes a message from them
             // tomorrow not look like the button failed.
-            Stage::Done => format!(
-                "Unsubscribed from {list}. Mail already on its way may still arrive for a day \
-                 or two."
+            Stage::Done => trf(
+                "Unsubscribed from {list}. Mail already on its way may still arrive for a day or two.",
+                &[("list", list)],
             ),
-            Stage::Opened => {
-                format!("{list} can only be left from its own page \u{2014} opened {target} in your browser.")
-            }
-            Stage::Failed(reason) => format!("Could not unsubscribe from {list}: {reason}"),
+            Stage::Opened => trf(
+                "{list} can only be left from its own page \u{2014} opened {target} in your browser.",
+                &[("list", list), ("target", &target)],
+            ),
+            Stage::Failed(reason) => trf(
+                "Could not unsubscribe from {list}: {reason}",
+                &[("list", list), ("reason", reason)],
+            ),
         };
 
         let failed = matches!(state.stage, Stage::Failed(_));
@@ -332,12 +344,12 @@ impl Workspace {
                 .flex()
                 .items_center()
                 .gap_3()
-                .mx_6()
+                .mx_4()
                 .mt_3()
                 .px_3()
                 .py_2()
                 .rounded_md()
-                .bg(theme.panel)
+                .bg(theme.strip)
                 .border_1()
                 .border_color(if failed { theme.red } else { theme.border })
                 .text_size(theme.small_text_size)
@@ -362,7 +374,7 @@ impl Workspace {
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.dismiss_unsubscribe(cx)
                             }))
-                            .child("Dismiss"),
+                            .child(tr("Dismiss")),
                     )
                 })
                 .into_any_element(),

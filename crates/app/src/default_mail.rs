@@ -12,12 +12,16 @@
 //! therefore checked rather than trusted — the answer to "did it work" is
 //! whoever holds the scheme afterwards.
 
-use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px};
+use crate::i18n::{tr, trf};
+use crate::ui::prelude::*;
+use crate::ui::{AnyElement, Context, FontWeight, SharedString, div, px};
 use spool_core::mailto::Mailto;
 
 use crate::{theme::Theme, workspace::Workspace};
 
 /// Who opens `mailto:` links.
+// Windows gives no way to ask, so only some of these are ever answered there.
+#[cfg_attr(windows, allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Handler {
     /// Not asked yet. The question is put once the window is up, so a
@@ -122,7 +126,7 @@ pub fn claim() -> smol::channel::Receiver<Result<(), String>> {
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "freebsd")))]
 pub fn claim() -> smol::channel::Receiver<Result<(), String>> {
     let (done, answer) = smol::channel::bounded(1);
-    let _ = done.try_send(Err("Only available on macOS".to_string()));
+    let _ = done.try_send(Err(tr("Only available on macOS").to_string()));
     answer
 }
 
@@ -177,7 +181,7 @@ mod linux {
                 Ok(output) if output.status.success() => Ok(()),
                 Ok(output) => Err(String::from_utf8_lossy(&output.stderr).trim().to_string()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    Err("xdg-mime is not installed; it comes with xdg-utils.".to_string())
+                    Err(tr("xdg-mime is not installed; it comes with xdg-utils.").to_string())
                 }
                 Err(e) => Err(e.to_string()),
             };
@@ -246,19 +250,19 @@ impl Workspace {
         self.refresh_default_mail(cx);
         match &self.default_mail {
             Handler::Spool => {
-                self.say("Spool already opens email links", cx);
+                self.say(tr("Spool already opens email links"), cx);
                 return;
             }
             Handler::Unbundled if cfg!(target_os = "macos") => {
-                self.say("Only Spool.app can be the default email app, not a build run from cargo", cx);
+                self.say(tr("Only Spool.app can be the default email app, not a build run from cargo"), cx);
                 return;
             }
             Handler::Unbundled => {
-                self.say("Only an installed Spool can be the default email app; see scripts/install-linux.sh", cx);
+                self.say(tr("Only an installed Spool can be the default email app; see scripts/install-linux.sh"), cx);
                 return;
             }
             Handler::System => {
-                self.say("Choose Spool for email under Default Apps in your system settings", cx);
+                self.say(tr("Choose Spool for email under Default Apps in your system settings"), cx);
                 return;
             }
             Handler::Unknown | Handler::Other(_) => {}
@@ -271,22 +275,22 @@ impl Workspace {
 
         let answer = claim();
         cx.spawn(async move |this, cx| {
-            let result = answer.recv().await.unwrap_or_else(|_| Err("no answer from the system".into()));
+            let result = answer.recv().await.unwrap_or_else(|_| Err(tr("no answer from the system").into()));
             this.update(cx, |this, cx| {
                 this.claiming_default_mail = false;
                 this.default_mail = current();
                 match (&this.default_mail, result) {
-                    (Handler::Spool, _) => this.say("Email links now open in Spool", cx),
+                    (Handler::Spool, _) => this.say(tr("Email links now open in Spool"), cx),
                     // On Linux the reason is usually worth reading: a missing
                     // tool, rather than somebody saying no to a prompt.
                     (_, Err(why)) if !cfg!(target_os = "macos") => {
-                        this.say(format!("Could not make Spool the default email app: {why}"), cx);
+                        this.say(trf("Could not make Spool the default email app: {why}", &[("why", &why)]), cx);
                     }
                     (_, Err(why)) => {
                         log::info!("macOS did not make Spool the default email app: {why}");
-                        this.say("Email links still open in another app", cx);
+                        this.say(tr("Email links still open in another app"), cx);
                     }
-                    (_, Ok(())) => this.say("Email links still open in another app", cx),
+                    (_, Ok(())) => this.say(tr("Email links still open in another app"), cx),
                 }
                 cx.notify();
             })
@@ -299,7 +303,7 @@ impl Workspace {
     pub(crate) fn decline_default_mail(&mut self, cx: &mut Context<Self>) {
         self.settings.default_mail_declined = true;
         self.persist_settings(cx);
-        self.say("You can still do this in Settings \u{2192} Accounts", cx);
+        self.say(tr("You can still do this in Settings \u{2192} Accounts"), cx);
     }
 
     /// Whether the sidebar should be asking.
@@ -332,8 +336,10 @@ impl Workspace {
             return None;
         }
         let now = match &self.default_mail {
-            Handler::Other(Some(name)) => format!("Addresses you click elsewhere open in {name}."),
-            _ => "Addresses you click elsewhere open in another app.".to_string(),
+            Handler::Other(Some(name)) => {
+                trf("Addresses you click elsewhere open in {name}.", &[("name", &name)])
+            }
+            _ => tr("Addresses you click elsewhere open in another app.").to_string(),
         };
 
         let answer = |id: &'static str, label: &'static str, primary: bool| {
@@ -366,7 +372,7 @@ impl Workspace {
                     div()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.text)
-                        .child("Open email links in Spool?"),
+                        .child(tr("Open email links in Spool?")),
                 )
                 .child(div().text_color(theme.text_faint).child(SharedString::from(now)))
                 .child(
@@ -375,15 +381,15 @@ impl Workspace {
                         .gap_3()
                         .pt(px(2.))
                         .children(self.claiming_default_mail.then(|| {
-                            div().text_color(theme.text_faint).child("Waiting for macOS\u{2026}")
+                            div().text_color(theme.text_faint).child(tr("Waiting for macOS\u{2026}"))
                         }))
                         .when(!self.claiming_default_mail, |row| {
                             row.child(
-                                answer("default-mail-yes", "Make Default", true)
+                                answer("default-mail-yes", tr("Make Default"), true)
                                     .on_click(cx.listener(|this, _, _, cx| this.make_default_mail_app(cx))),
                             )
                             .child(
-                                answer("default-mail-no", "No Thanks", false)
+                                answer("default-mail-no", tr("No Thanks"), false)
                                     .on_click(cx.listener(|this, _, _, cx| this.decline_default_mail(cx))),
                             )
                         }),

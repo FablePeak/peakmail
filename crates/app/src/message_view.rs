@@ -2,177 +2,66 @@
 //!
 //! Mail is laid out with the same text system as everything else in the
 //! window: no embedded browser, no per-message stylesheet fighting the theme.
-//! A block's spans become one `StyledText` with highlight runs, which means a
+//! A block's spans become the spans of one native text, which means a
 //! paragraph is a single shaped line-wrapped text object rather than a row of
-//! inline divs — that is what makes wrapping work and what keeps a long
+//! inline boxes — that is what makes wrapping work and what keeps a long
 //! message cheap to scroll.
 
-use std::time::Duration;
+use std::ops::Range;
+use std::rc::Rc;
 
-use gpui::{
-    Animation, AnimationExt, AnyElement, ClickEvent, Context, FontStyle, FontWeight,
-    HighlightStyle, InteractiveText, SharedString, StyledText, UnderlineStyle, div, ease_in_out,
-    Window, list, prelude::*, px, relative, svg,
+use crate::ui::prelude::*;
+use crate::ui::{
+    Action, AnyElement, ClickEvent, Context, FontWeight, Hsla, SharedString, Window, div, px, relative,
+    svg, virtual_list,
 };
+use nsh_core::element::{self, ParentElement as _};
 use spool_core::{
-    Envelope, MessageId, format_date_long, format_size, html,
+    Envelope, MessageId, format_size, html,
     html::{Block, Span},
 };
 
-#[cfg(target_os = "macos")]
-use spool_core::sanitize;
-
 use crate::{
+    actions::{Forward, Reply, ReplyAll},
+    i18n::{tr, trf, trn},
+    icons,
     images::{Embedded, ImageStore, Remote},
-    text_area::{AreaStyle, ReadOnly, TextArea},
-    theme::{self, Theme},
-    workspace::{AttachmentLoad, AttachmentNote, AttachmentPress, NoteTone, OpenMessage, Workspace},
+    theme::{self, Theme, ThemeAccess as _, tokens},
+    workspace::{AttachmentLoad, AttachmentNote, NoteTone, OpenMessage, Workspace},
 };
 
+/// What a message in a conversation is taken to be tall, before it is laid
+/// out.
+const ESTIMATED_MESSAGE: f32 = 260.;
+
+/// Where a message's words start: under the sender's name, past the avatar.
+const BODY_INDENT: f32 = 16. + tokens::AVATAR + 12.;
+
 impl Workspace {
-    /// Whether this message is shown in the web view rather than as blocks.
-    ///
-    /// Only for a single HTML message with nothing over it: a conversation is
-    /// several messages and one native view, and a modal has to be able to
-    /// cover the reader — a subview sits above everything gpui draws, so
-    /// anything that opens over the message has to take it off screen first.
-    #[cfg(target_os = "macos")]
-    fn web_view_shows(&self, open: &OpenMessage) -> bool {
-        self.web_view.is_some() && self.web_view_wanted(open)
-    }
-
-    /// Whether this message would go to the web view, were there one.
-    #[cfg(target_os = "macos")]
-    fn web_view_wanted(&self, open: &OpenMessage) -> bool {
-        // The *effective* source, not the raw field: a message whose HTML
-        // part is a wrapper around one line is read as plain text, and
-        // belongs in the reader's own colours rather than on a rendered
-        // white page.
-        open.source == html::Source::Rich
-            && !(self.showing_thread() && self.thread.len() > 1)
-            && self.settings_ui.is_none()
-            && self.palette.is_none()
-            && self.folder_prompt.is_none()
-    }
-
-    /// The message, rendered by WebKit.
-    ///
-    /// The header, the image bar and the attachments stay gpui elements; only
-    /// the body is the web view, and it takes the space that is left.
-    #[cfg(target_os = "macos")]
-    fn render_web_message(
-        &self,
-        open: &OpenMessage,
-        theme: &Theme,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(web_view) = self.web_view.as_ref() else { return div().into_any_element() };
-
-        let envelope = &open.envelope;
-        let allowed = self.images.is_allowed(envelope.id, envelope.from.domain().as_deref());
-        let remote = match allowed {
-            true => sanitize::Remote::Allowed,
-            false => sanitize::Remote::Blocked,
-        };
-
-        // Keyed on the message and on consent, which are the only two things
-        // that change what document should be on screen.
-        let key = (envelope.id.0 as u64) << 1 | allowed as u64;
-        let body = &open.body;
-        let loading = web_view.borrow_mut().show(key, || web_document(body, remote));
-
-        // The view is hidden until WebKit has swapped documents, and nothing
-        // else is going to ask for the frame that reveals it: gpui draws on
-        // events, and a page finishing loading is not one it knows about.
-        if loading {
-            let web_view = web_view.clone();
-            cx.spawn(async move |this, cx| {
-                for _ in 0..128 {
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_millis(16))
-                        .await;
-                    let settled = web_view.borrow_mut().settled();
-                    if this.update(cx, |_, cx| cx.notify()).is_err() || settled {
-                        break;
-                    }
-                }
-            })
-            .detach();
-        }
-
-        let files: Vec<(usize, spool_core::Attachment)> =
-            open.body.files().map(|(index, a)| (index, a.clone())).collect();
-
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .child(self.render_header(envelope, &open.body, theme, window, cx))
-            // Directly under who sent it, where it is seen; at the foot of a
-            // long newsletter it was easy to never scroll to.
-            .children((!files.is_empty()).then(|| {
-                render_attachments(
-                    envelope.id,
-                    &files,
-                    &open.stored_attachments,
-                    self.attachment_note.as_ref(),
-                    &self.attachment_progress,
-                    theme,
-                    cx,
-                )
-            }))
-            .children(self.render_priority_bar(envelope.id, theme, cx))
-            .children(self.render_extension_banners(envelope.id, theme))
-            .children(self.render_unsubscribe_bar(envelope.id, theme, cx))
-            .children(self.render_source_chip(open, theme, cx))
-            .children(self.render_image_bar(open, theme, cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(crate::webview::WebViewElement::new(web_view.clone())),
-            )
-            .into_any_element()
-    }
-
     pub(crate) fn render_reader(
         &self,
         theme: &Theme,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-
+    ) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
         // A marked set of more than one is what the toolbar will act on, so
         // it is what the reader has to describe. Showing one of the messages
         // instead — whichever the cursor happens to sit on — reads as "this is
         // the message", and archive then takes all twenty.
         let marked = self.marked_envelopes();
         if marked.len() > 1 {
-            #[cfg(target_os = "macos")]
-            if let Some(web_view) = self.web_view.as_ref() {
-                web_view.borrow_mut().hide();
-            }
-
             return div()
                 .flex()
                 .flex_col()
                 .flex_1()
                 .min_w_0()
-                .h_full()
-                .bg(theme.background)
+                .min_h_0()
+                .bg(theme.surround)
                 .child(self.render_selection_summary(&marked, theme));
         }
 
         let content = match self.open.as_ref() {
             None => {
-                #[cfg(target_os = "macos")]
-                if let Some(web_view) = self.web_view.as_ref() {
-                    web_view.borrow_mut().hide();
-                }
-
                 // A new install has no message to select, and "Select a
                 // message" over an empty list is a dead end.
                 if self.is_first_run() {
@@ -180,76 +69,76 @@ impl Workspace {
                 } else {
                     div()
                         .flex()
+                        .flex_col()
                         .flex_1()
                         .items_center()
                         .justify_center()
-                        .child(div().text_color(theme.text_faint).child("Select a message"))
+                        .gap_3()
+                        .child(svg().path(crate::icons::MAIL).size(px(48.)).text_color(theme.text_faint))
+                        .child(div().text_color(theme.text_faint).child(tr("Select a message")))
                         .into_any_element()
                 }
             }
 
-            #[cfg(target_os = "macos")]
-            Some(open) if self.web_view_shows(open) => self.render_web_message(open, theme, window, cx),
-
-            // An HTML message opened in the moment before the web view exists
-            // — at launch, when the first message opens with the first list.
-            // Blank for a frame or two, rather than drawn as blocks and then
-            // replaced.
-            #[cfg(target_os = "macos")]
-            Some(open) if self.web_view_pending() && self.web_view_wanted(open) => {
-                div().flex_1().into_any_element()
-            }
-
             Some(open) => {
-                // Nothing is going through the web view this frame, so it must
-                // not be left sitting over the reader.
-                #[cfg(target_os = "macos")]
-                if let Some(web_view) = self.web_view.as_ref() {
-                    web_view.borrow_mut().hide();
-                }
-
                 // In conversation mode the thread replaces the single message,
                 // oldest first, so a reply reads in the order it was written.
-                let messages: Vec<&OpenMessage> = if self.showing_thread() && !self.thread.is_empty() {
-                    self.thread.iter().collect()
-                } else {
-                    vec![open]
-                };
-                let multiple = messages.len() > 1;
+                let thread = self.showing_thread() && self.thread.len() > 1;
                 let focused_id = open.envelope.id;
 
-                if multiple {
+                if thread {
                     // A conversation is laid out a message at a time, as it
                     // scrolls into view, rather than all at once: a long
                     // thread is twenty or thirty messages, nearly all of them
                     // below the fold, and laying every one of them out was
                     // most of what opening it cost.
-                    let key = (focused_id, messages.len());
+                    let key = (focused_id, self.thread.len());
                     if self.reader_list_key.get() != Some(key) {
                         // A different conversation, or this one grew: from the
                         // top, oldest first, as it always opened.
-                        self.reader_list.reset(messages.len());
+                        self.reader_list.scroll_to_item(0, crate::ui::ScrollStrategy::Top);
                         self.reader_list_key.set(Some(key));
                     }
-                    let theme = theme.clone();
-                    list(
-                        self.reader_list.clone(),
-                        cx.processor(move |this: &mut Workspace, ix: usize, window, cx| {
+                    let keys: Rc<Vec<u64>> =
+                        Rc::new(self.thread.iter().map(|m| m.envelope.id.0 as u64).collect());
+                    let workspace = cx.weak_entity();
+                    // A conversation opens on its oldest message, so what answers
+                    // the selected one is over it, on the subject's line.
+                    let subject = self.render_subject(&open.envelope, Some(cx), theme);
+                    let list = virtual_list(&self.reader_list, keys, ESTIMATED_MESSAGE, move |ix, app| {
+                        let Some(workspace) = workspace.upgrade() else {
+                            return div().into_any_element();
+                        };
+                        workspace.update(app, |this, cx| {
+                            let theme = cx.theme().clone();
                             let (Some(open), Some(message)) = (this.open.as_ref(), this.thread.get(ix))
                             else {
                                 return div().into_any_element();
                             };
                             let focused = message.envelope.id == open.envelope.id;
-                            this.render_message(message, true, focused, &theme, window, cx)
-                        }),
-                    )
+                            this.render_message(message, true, focused, &theme, cx)
+                        })
+                    })
                     .flex_1()
-                    .min_h_0()
-                    .into_any_element()
-                } else {
-                    let rendered = self.render_message(open, false, true, theme, window, cx);
+                    .min_h_0();
                     div()
-                        .id("reader-scroll")
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .child(subject)
+                        .child(list)
+                        .into_any_element()
+                } else {
+                    let message = match self.thread.first() {
+                        Some(only) if self.showing_thread() => only,
+                        _ => open,
+                    };
+                    let rendered = self.render_message(message, false, true, theme, cx);
+                    div()
+                        // Named for the message, so another one starts at the
+                        // top.
+                        .id(("reader-scroll", focused_id.0))
                         .flex()
                         .flex_col()
                         .flex_1()
@@ -266,8 +155,8 @@ impl Workspace {
             .flex_col()
             .flex_1()
             .min_w_0()
-            .h_full()
-            .bg(theme.background)
+            .min_h_0()
+            .bg(theme.surround)
             .child(content)
     }
 
@@ -295,14 +184,14 @@ impl Workspace {
         let newest = marked.iter().map(|e| e.date).max().unwrap_or(0);
 
         let when = |ts: i64| {
-            SharedString::from(format_date_long(ts, crate::clock::local_offset(ts)))
+            SharedString::from(crate::dates::long(ts, crate::clock::local_offset(ts)))
         };
 
         let span = match oldest == newest {
             // Everything selected landed in the same minute, so a range would
             // print the same thing twice.
-            true => vec![("Sent", when(oldest))],
-            false => vec![("Oldest", when(oldest)), ("Newest", when(newest))],
+            true => vec![(tr("Sent"), when(oldest))],
+            false => vec![(tr("Oldest"), when(oldest)), (tr("Newest"), when(newest))],
         };
 
         div()
@@ -318,16 +207,12 @@ impl Workspace {
                     .text_size(px(20.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.text)
-                    .child(SharedString::from(format!(
-                        "{} messages selected",
-                        crate::perf::format_count(messages),
-                    ))),
+                    .child(trn(messages, "{n} message selected", "{n} messages selected")),
             )
             .children((messages != rows).then(|| {
-                div().text_color(theme.text_muted).child(SharedString::from(format!(
-                    "in {} conversations",
-                    crate::perf::format_count(rows),
-                )))
+                div()
+                    .text_color(theme.text_muted)
+                    .child(trn(rows, "in {n} conversation", "in {n} conversations"))
             }))
             .child(
                 div()
@@ -341,7 +226,7 @@ impl Workspace {
                             .gap_3()
                             .child(
                                 div()
-                                    .w(px(52.))
+                                    .w(px(72.))
                                     .flex_shrink_0()
                                     .text_right()
                                     .text_color(theme.text_faint)
@@ -359,7 +244,6 @@ impl Workspace {
         in_thread: bool,
         focused: bool,
         theme: &Theme,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let envelope = &message.envelope;
@@ -381,9 +265,14 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap_2()
-            .px_6()
-            .py_4()
-            .max_w(px(760.))
+            // Under the sender's name, past the avatar.
+            .pl(px(BODY_INDENT))
+            .pr_4()
+            .py_3()
+            .max_w(px(760. + BODY_INDENT))
+            // One selection across the whole body, so it can be carried from
+            // one paragraph into the next and copied.
+            .selectable()
             // A plain-text message was written in a monospace face and laid
             // out by hand — the quote markers, the underlines made of dashes,
             // the tables made of spaces. Rendering it proportionally throws
@@ -392,40 +281,81 @@ impl Workspace {
                 this.font_family(theme.mono_font)
             })
             .map(|this| match message.source {
-                // One selectable text for the whole body, so it can be
-                // selected across paragraphs and copied. HTML mail goes
-                // through the web view, which selects on its own.
-                html::Source::Plain => {
-                    this.child(self.plain_body(message, theme, window, cx))
-                }
+                html::Source::Plain => this.child(plain_body_area(&message.blocks, theme)),
                 html::Source::Rich => this.children(
                     message
                         .blocks
                         .iter()
-                        .enumerate()
                         // `filter_map`, because a blocked image with nothing
                         // to say about itself renders as no element at all —
                         // an empty one would still take the column's row gap.
+                        .enumerate()
                         .filter_map(|(ix, block)| render_block(ix, block, theme, &images)),
                 ),
             });
 
-        div()
+        // What answers the message again, where the reader has got to the end
+        // of it. These act on the selected message, so only its card has them.
+        let answers = focused.then(|| {
+            let button = |id: &'static str, icon, label: &'static str, tint, action: Box<dyn Action>| {
+                div()
+                    .id(id)
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .h(px(tokens::CONTROL_HEIGHT))
+                    .px_3()
+                    .rounded(px(tokens::CONTROL_RADIUS))
+                    .border_1()
+                    .border_color(theme.border)
+                    .cursor_pointer()
+                    .text_color(theme.text)
+                    .hover(|s| s.bg(theme.hover))
+                    .child(svg().path(icon).size(px(14.)).text_color(tint))
+                    .child(label)
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        window.dispatch_action(action.boxed_clone(), cx);
+                    }))
+            };
+            div()
+                .flex()
+                .gap_2()
+                .pl(px(BODY_INDENT))
+                .pr_4()
+                .pt_1()
+                .pb_4()
+                .child(button(
+                    "answer-reply",
+                    icons::REPLY,
+                    tr("Reply"),
+                    theme.icon_reply,
+                    Box::new(Reply),
+                ))
+                .child(button(
+                    "answer-forward",
+                    icons::FORWARD,
+                    tr("Forward"),
+                    theme.icon_forward,
+                    Box::new(Forward),
+                ))
+        });
+
+        let card = div()
             .flex()
             .flex_col()
-            // Full width, said outright: in a conversation each message is
-            // laid out on its own as the reader scrolls, and on its own a box
-            // shrinks to fit its content — headers wrapped at whatever width
-            // the shortest line gave them.
-            .w_full()
-            .when(in_thread, |s| s.border_b_1().border_color(theme.border))
+            .mx_3()
+            .mb_3()
+            .rounded(px(tokens::PANE_RADIUS))
+            .overflow_hidden()
+            .bg(theme.background)
             // In a conversation, the message you actually selected keeps a
             // subtle accent rail so it stays findable while you scroll.
             .when(in_thread && focused, |s| {
-                s.border_l_2().border_color(theme.accent)
+                s.border_l(px(2.)).border_color(theme.accent)
             })
-            .child(self.render_header(envelope, &message.body, theme, window, cx))
-            // Under the header, as in the web view: see `render_web_message`.
+            .child(self.render_header(envelope, &message.body, focused, theme, cx))
+            // Directly under who sent it, where it is seen; at the foot of a
+            // long newsletter it was easy to never scroll to.
             .children((!files.is_empty()).then(|| {
                 render_attachments(
                     envelope.id,
@@ -443,67 +373,64 @@ impl Workspace {
             .children(self.render_source_chip(message, theme, cx))
             .children(self.render_image_bar(message, theme, cx))
             .child(body)
+            .children(answers);
+
+        div()
+            .flex()
+            .flex_col()
+            // Full width, said outright: in a conversation each message is
+            // laid out on its own as the reader scrolls, and on its own a box
+            // shrinks to fit its content — headers wrapped at whatever width
+            // the shortest line gave them.
+            .w_full()
+            .children((!in_thread).then(|| self.render_subject(envelope, None, theme)))
+            .child(card)
             .into_any_element()
     }
 
-    /// A plain-text body as one read-only text area.
-    ///
-    /// Kept as element state keyed on the message, so a selection survives
-    /// the re-renders a sync or a timer causes, and goes away with the
-    /// message.
-    fn plain_body(
+    /// The subject over the cards, with what extensions say in a word.
+    fn render_subject(
         &self,
-        message: &OpenMessage,
+        envelope: &Envelope,
+        answers: Option<&mut Context<Self>>,
         theme: &Theme,
-        window: &mut Window,
-        cx: &mut Context<Self>,
     ) -> AnyElement {
-        let key = ("plain-body", message.envelope.id.0 as usize);
-        plain_body_area(key, &message.blocks, theme, self.list_focus.clone(), window, cx)
-    }
-
-    /// A header line that can be selected and copied, the way the body under
-    /// it can.
-    ///
-    /// The face and leading are spelled out rather than inherited, for the
-    /// reason given on [`AreaStyle`]; they match what the line was drawn with
-    /// before it was selectable.
-    fn header_text(
-        &self,
-        key: (&'static str, usize),
-        text: String,
-        style: AreaStyle,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let return_focus = self.list_focus.clone();
-        let initial = (text.clone(), style.clone());
-        let area = window.use_keyed_state(key, cx, move |window, cx| {
-            let (text, style) = initial;
-            let read_only = ReadOnly { return_focus: Some(return_focus), ..ReadOnly::default() };
-            let mut area = TextArea::read_only(text, read_only, window, cx);
-            area.set_style(style, cx);
-            area
-        });
-        area.update(cx, |area, cx| {
-            area.set_style(style, cx);
-            if area.text() != text {
-                area.set_text(text, cx);
-            }
-        });
-
-        div().w_full().child(area).into_any_element()
+        let answers = answers.map(|cx| answer_marks(envelope.id, theme, cx));
+        // It can be selected and copied, the way the body can.
+        let subject = div()
+            .selectable()
+            .text_size(px(tokens::TITLE))
+            .line_height(px(tokens::TITLE + 7.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.text)
+            .child(if envelope.subject.trim().is_empty() {
+                tr("(no subject)").to_string()
+            } else {
+                envelope.subject.clone()
+            });
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .flex_shrink_0()
+            .px_4()
+            .pt_3()
+            .pb_3()
+            .child(div().flex_1().min_w_0().child(subject))
+            .children(self.render_extension_tags(envelope.id, theme))
+            .children(answers.into_iter().flatten())
+            .into_any_element()
     }
 
     fn render_header(
         &self,
         envelope: &Envelope,
         body: &spool_core::Body,
+        focused: bool,
         theme: &Theme,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let accent = theme.avatar(envelope.from.color_seed());
+        let (circle, letters) = theme.badge(envelope.from.short());
         let id = envelope.id;
         let flagged = envelope.flags.is_flagged();
 
@@ -511,137 +438,151 @@ impl Workspace {
             String::new()
         } else {
             let names: Vec<String> = body.to.iter().map(|a| a.full()).collect();
-            format!("to {}", names.join(", "))
+            trf("to {names}", &[("names", &names.join(", "))])
         };
 
-        // The window's own leading, which the lines below were drawn with
-        // before they were selectable.
-        let line_height = px(18.);
-        let subject = self.header_text(
-            ("header-subject", id.0 as usize),
-            if envelope.subject.trim().is_empty() {
-                "(no subject)".to_string()
-            } else {
-                envelope.subject.clone()
-            },
-            AreaStyle {
-                font_family: Some(theme.font.into()),
-                font_size: Some(px(17.)),
-                font_weight: Some(FontWeight::SEMIBOLD),
-                line_height: Some(px(23.)),
-                ink: Some(theme.text),
-                ..AreaStyle::default()
-            },
-            window,
-            cx,
-        );
-        let from = self.header_text(
-            ("header-from", id.0 as usize),
-            envelope.from.full(),
-            AreaStyle {
-                font_family: Some(theme.font.into()),
-                font_size: Some(theme.text_size),
-                font_weight: Some(FontWeight::MEDIUM),
-                line_height: Some(line_height),
-                ink: Some(theme.text),
-                ..AreaStyle::default()
-            },
-            window,
-            cx,
-        );
-        let to = self.header_text(
-            ("header-to", id.0 as usize),
-            recipients,
-            AreaStyle {
-                font_family: Some(theme.font.into()),
-                font_size: Some(theme.small_text_size),
-                line_height: Some(line_height),
-                ink: Some(theme.text_faint),
-                ..AreaStyle::default()
-            },
-            window,
-            cx,
-        );
+        // One line each, cut with an ellipsis: an address broken in the middle
+        // of a word reads as two.
+        let from = div()
+            .selectable()
+            .truncate()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.accent)
+            .child(envelope.from.full());
+        let to = div()
+            .selectable()
+            .truncate()
+            .text_size(theme.small_text_size)
+            .text_color(theme.text_muted)
+            .child(recipients);
+
+        // Reply and its kin act on the selected message, so only its header
+        // offers them.
+        let answers = focused.then(|| answer_marks(id, theme, cx));
 
         div()
             .flex()
-            .flex_col()
+            .items_start()
             .gap_3()
-            .px_6()
-            .pt_5()
-            .pb_3()
-            .border_b_1()
-            .border_color(theme.border_subtle)
+            .px_4()
+            .py_3()
             .child(
+                // Initials rather than a fetched avatar: no network request,
+                // no tracking pixel, and it is legible at this size.
                 div()
+                    .flex_shrink_0()
+                    .size(px(tokens::AVATAR))
+                    .rounded_full()
+                    .bg(circle)
                     .flex()
                     .items_center()
-                    .gap_3()
-                    .child(div().flex_1().min_w_0().child(subject))
-                    .children(self.render_extension_tags(id, theme)),
+                    .justify_center()
+                    .text_size(theme.small_text_size)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(letters)
+                    .child(SharedString::from(envelope.from.initials())),
             )
+            // Two lines beside the picture, each giving the address all the
+            // width that what stands at its right leaves.
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        // Initials rather than a fetched avatar: no network
-                        // request, no tracking pixel, and it is legible at
-                        // 28 pixels.
-                        div()
-                            .flex_shrink_0()
-                            .size(px(28.))
-                            .rounded_full()
-                            .bg(accent)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text_on_accent)
-                            .child(SharedString::from(envelope.from.initials())),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .child(from)
-                            .child(to),
-                    )
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .flex_shrink_0()
-                            .children(self.render_client_chip(envelope, body, theme, cx))
-                            .children(self.render_unsubscribe_button(envelope, body, theme, cx))
+                            .child(from.flex_1().min_w_0())
                             .child(
                                 div()
-                                    .id(("flag", id.0 as u64))
-                                    .cursor_pointer()
-                                    .px_1()
-                                    .rounded_sm()
-                                    .hover(|s| s.bg(theme.hover))
-                                    .text_color(if flagged { theme.yellow } else { theme.text_faint })
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.toggle_flag_on_selected(cx)
-                                    }))
-                                    .child("\u{2691}"),
-                            )
+                                    .flex()
+                                    .items_center()
+                                    .gap_0p5()
+                                    .flex_shrink_0()
+                                    .children(self.render_client_chip(envelope, body, theme, cx))
+                                    .children(
+                                        self.render_unsubscribe_button(envelope, body, theme, cx),
+                                    )
+                                    .children(answers.into_iter().flatten())
+                                    .child(
+                                        mark(
+                                            ("flag", id.0),
+                                            icons::FLAG,
+                                            tr("Flag"),
+                                            if flagged { theme.icon_flag } else { theme.text_faint },
+                                            theme,
+                                        )
+                                        .when(flagged, |s| s.bg(theme.selected))
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.toggle_flag_on_selected(cx)
+                                        })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(to.flex_1().min_w(px(120.)))
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .text_size(theme.small_text_size)
                                     .text_color(theme.text_faint)
-                                    .child(format_date_long(envelope.date, crate::clock::local_offset(envelope.date))),
+                                    .child(crate::dates::long(
+                                        envelope.date,
+                                        crate::clock::local_offset(envelope.date),
+                                    )),
                             ),
                     ),
             )
             .into_any_element()
     }
+}
+
+/// An icon that is pressed, in a header.
+fn mark(
+    id: (&'static str, i64),
+    icon: &'static str,
+    tip: &'static str,
+    tint: Hsla,
+    theme: &Theme,
+) -> crate::ui::Div {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(tokens::CONTROL_HEIGHT))
+        .flex_shrink_0()
+        .rounded(px(tokens::CONTROL_RADIUS))
+        .cursor_pointer()
+        .hover(|s| s.bg(theme.hover))
+        .tooltip(tip)
+        .child(svg().path(icon).size(px(15.)).text_color(tint))
+}
+
+/// Reply, reply all and forward, as marks.
+fn answer_marks(
+    message: MessageId,
+    theme: &Theme,
+    cx: &mut Context<Workspace>,
+) -> [crate::ui::Div; 3] {
+    let answer = |name, icon, tip, tint, action: Box<dyn Action>| {
+        mark((name, message.0), icon, tip, tint, theme).on_click(cx.listener(move |_, _, window, cx| {
+            window.dispatch_action(action.boxed_clone(), cx);
+        }))
+    };
+    [
+        answer("head-reply", icons::REPLY, tr("Reply"), theme.icon_reply, Box::new(Reply)),
+        answer("head-reply-all", icons::REPLY_ALL, tr("Reply all"), theme.icon_reply, Box::new(ReplyAll)),
+        answer("head-forward", icons::FORWARD, tr("Forward"), theme.icon_forward, Box::new(Forward)),
+    ]
 }
 
 /// The mark on the save control.
@@ -659,7 +600,7 @@ fn render_attachments(
     loading: &std::collections::HashMap<(MessageId, usize), AttachmentLoad>,
     theme: &Theme,
     cx: &mut Context<Workspace>,
-) -> impl IntoElement {
+) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
     let chips: Vec<_> = attachments
         .iter()
         .map(|(index, attachment)| {
@@ -692,27 +633,9 @@ fn render_attachments(
                     // a wide margin — "what is this" gets asked of every
                     // attachment, "keep this" of a few — so it is the one that
                     // costs no aim.
-                    // And it drags out: pressed and moved, it is a file
-                    // Finder can take. See `attachment_drag`.
-                    let drag_name = name.clone();
                     s.cursor_pointer()
                         .hover(|s| s.border_color(theme.accent))
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(move |this, event: &gpui::MouseDownEvent, _, _| {
-                                this.attachment_press = Some(AttachmentPress {
-                                    message,
-                                    index,
-                                    name: drag_name.clone(),
-                                    at: event.position,
-                                });
-                            }),
-                        )
-                        .on_mouse_move(cx.listener(|this, event, window, cx| {
-                            this.drag_attachment_out(event, window, cx)
-                        }))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.attachment_press = None;
                             this.preview_attachment(message, index, name.clone(), cx);
                         }))
                 })
@@ -748,10 +671,7 @@ fn render_attachments(
                         // Still worth saying: it is the difference between
                         // opening at once and waiting on a download.
                         None => (
-                            format!(
-                                "{} \u{00b7} on the server",
-                                format_size(attachment.size)
-                            ),
+                            trf("{size} \u{00b7} on the server", &[("size", &format_size(attachment.size))]),
                             theme.text_faint,
                         ),
                     };
@@ -775,12 +695,11 @@ fn render_attachments(
                         .cursor_pointer()
                         .hover(|s| s.text_color(theme.accent).bg(theme.hover))
                         .child(SharedString::from(SAVE_GLYPH))
-                        // The chip underneath previews on click, and this sits
-                        // inside it: without stopping here, saving would also
-                        // open a preview of what it just saved.
-                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .tooltip(tr("Save to Downloads"))
+                        // The chip underneath previews on click; a press goes
+                        // to the innermost of the two only, so saving does not
+                        // also open a preview.
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
                             this.save_attachment(message, index, save_name.clone(), cx);
                         }))
                 }))
@@ -791,7 +710,7 @@ fn render_attachments(
         .flex()
         .flex_wrap()
         .gap_2()
-        .px_6()
+        .px_4()
         .py_2p5()
         .border_b_1()
         .border_color(theme.border_subtle)
@@ -814,11 +733,7 @@ fn download_bar(theme: &Theme, fraction: f32) -> AnyElement {
             .child(div().h_full().w(relative(fraction.clamp(0., 1.))).bg(theme.accent))
             .into_any_element(),
         false => track
-            .child(div().h_full().w(relative(0.4)).bg(theme.accent).with_animation(
-                "attachment-download",
-                Animation::new(Duration::from_millis(1100)).repeat().with_easing(ease_in_out),
-                |bar, delta| bar.ml(relative(delta * 0.6)),
-            ))
+            .child(div().h_full().w(relative(0.4)).bg(theme.accent))
             .into_any_element(),
     }
 }
@@ -849,7 +764,7 @@ impl Workspace {
         &self,
         message: spool_core::MessageId,
         theme: &Theme,
-    ) -> Vec<gpui::AnyElement> {
+    ) -> Vec<AnyElement> {
         let Some(host) = &self.extensions else { return Vec::new() };
         let Some(decorations) = host.decoration(message) else { return Vec::new() };
 
@@ -872,7 +787,7 @@ impl Workspace {
         &self,
         message: spool_core::MessageId,
         theme: &Theme,
-    ) -> Vec<gpui::AnyElement> {
+    ) -> Vec<AnyElement> {
         let Some(host) = &self.extensions else { return Vec::new() };
         let Some(decorations) = host.decoration(message) else { return Vec::new() };
 
@@ -901,7 +816,7 @@ impl Workspace {
         Some(
             div()
                 .flex()
-                .mx_6()
+                .mx_4()
                 .mt_3()
                 .child(
                     div()
@@ -920,7 +835,7 @@ impl Workspace {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.dispatch_toggle_body_source(window, cx)
                         }))
-                        .child("Plain text \u{00b7} show formatted"),
+                        .child(tr("Plain text \u{00b7} show formatted")),
                 )
                 .into_any_element(),
         )
@@ -956,32 +871,27 @@ impl Workspace {
         Some(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
-                .gap_3()
-                .mx_6()
-                .mt_3()
+                .justify_end()
+                .gap_2()
+                .mx_4()
+                .mb_1()
                 .px_3()
                 .py_2()
                 .rounded_md()
-                .bg(theme.panel)
-                .border_1()
-                .border_color(theme.border)
+                .bg(theme.strip)
                 .text_size(theme.small_text_size)
-                .child(div().text_color(theme.text_faint).child("\u{25A7}"))
                 .child(
                     div()
                         .flex_1()
-                        .min_w_0()
+                        .min_w(px(280.))
                         .text_color(theme.text_muted)
-                        .child(SharedString::from(match count {
-                            1 => "1 image was not loaded. Loading it tells the sender you \
-                                  opened this message."
-                                .to_string(),
-                            n => format!(
-                                "{n} images were not loaded. Loading them tells the sender \
-                                 you opened this message."
-                            ),
-                        })),
+                        .child(trn(
+                            count,
+                            "{n} image was not loaded. Loading it tells the sender you opened this message.",
+                            "{n} images were not loaded. Loading them tells the sender you opened this message.",
+                        )),
                 )
                 // The standing answer first and the one-off second, in that
                 // order because the quiet option is the one being offered as
@@ -1001,7 +911,7 @@ impl Workspace {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.always_load_images_from_sender(cx)
                         }))
-                        .child(SharedString::from(format!("Always for {domain}")))
+                        .child(trf("Always for {domain}", &[("domain", &domain)]))
                 }))
                 .child(
                     div()
@@ -1011,11 +921,11 @@ impl Workspace {
                         .py_1()
                         .rounded_md()
                         .cursor_pointer()
-                        .bg(theme.accent)
-                        .text_color(theme.text_on_accent)
-                        .hover(|s| s.bg(theme.accent_muted))
+                        .bg(theme.primary)
+                        .text_color(theme.on_primary)
+                        .hover(|s| s.bg(theme.primary_hover))
                         .on_click(cx.listener(|this, _, _, cx| this.load_remote_images(cx)))
-                        .child("Just this once"),
+                        .child(tr("Just this once")),
                 )
                 .into_any_element(),
         )
@@ -1037,7 +947,7 @@ impl Workspace {
             .flex()
             .items_center()
             .gap_3()
-            .mx_6()
+            .mx_4()
             .mt_3()
             .px_3()
             .py_1p5()
@@ -1048,7 +958,7 @@ impl Workspace {
                     .flex_1()
                     .min_w_0()
                     .text_color(theme.text_faint)
-                    .child(SharedString::from(format!("Images load for {domain}."))),
+                    .child(trf("Images load for {domain}.", &[("domain", &domain)])),
             )
             .child(
                 div()
@@ -1063,65 +973,54 @@ impl Workspace {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.stop_loading_images_from_sender(cx)
                     }))
-                    .child("Stop"),
+                    .child(tr("Stop")),
             )
             .into_any_element()
     }
 }
 
-/// The message's own image parts as `data:` URLs, keyed by `Content-ID`.
-///
-/// This is what lets a web view show the images that arrived *with* the
-/// message while every remote URL in it is still blocked: they cost nothing
-/// and tell the sender nothing.
-#[cfg(target_os = "macos")]
-/// An HTML body as the web view is handed it: sanitized, remote content
-/// loaded or not as `remote` says, and on a white page.
-///
-/// The reader's, and anything else that shows a message the way the reader
-/// does — a client's history, in Clients.
-pub(crate) fn web_document(body: &spool_core::Body, remote: sanitize::Remote) -> String {
-    let inline = inline_data_urls(body);
-    let html = sanitize::for_web_view(&body.html, remote, &inline);
-    // Mail is written for a white page. A message that says otherwise — and a
-    // status email usually does — overrides this in its own stylesheet, and
-    // the ones that say nothing stay legible instead of inheriting a dark
-    // background their black text vanishes into.
-    sanitize::document(&html, "#ffffff", "#1f2328")
-}
-
-/// A plain-text body as one read-only text area, in the theme's colours.
-///
-/// Kept as element state under `key`, so a selection survives the re-renders
-/// a sync or a timer causes, and goes away with the message.
-pub(crate) fn plain_body_area(
-    key: (&'static str, usize),
-    blocks: &[Block],
-    theme: &Theme,
-    return_focus: gpui::FocusHandle,
-    window: &mut Window,
-    cx: &mut gpui::App,
-) -> AnyElement {
+/// A plain-text body as one text in the theme's colours, with its links.
+pub(crate) fn plain_body_area(blocks: &[Block], theme: &Theme) -> AnyElement {
     let (text, colors, links) = plain_document(blocks, theme);
-    let style = AreaStyle {
-        font_family: Some(theme.mono_font.into()),
-        font_size: Some(theme.text_size),
-        ink: Some(theme.text),
-        ..AreaStyle::default()
-    };
-    let initial = style.clone();
-    let area = window.use_keyed_state(key, cx, move |window, cx| {
-        let read_only = ReadOnly { colors, links, return_focus: Some(return_focus) };
-        let mut area = TextArea::read_only(text, read_only, window, cx);
-        area.set_style(initial, cx);
-        area
-    });
-    // The theme can change under an open message.
-    area.update(cx, |area, cx| area.set_style(style, cx));
 
-    div().w_full().child(area).into_any_element()
+    // Cut wherever a colour or a link starts or stops, so that each piece is
+    // one thing throughout.
+    let mut cuts: Vec<usize> = colors
+        .iter()
+        .map(|(range, _)| range)
+        .chain(links.iter().map(|(range, _)| range))
+        .flat_map(|range| [range.start, range.end])
+        .chain([0, text.len()])
+        .collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+
+    let pieces = cuts
+        .windows(2)
+        .map(|w| {
+            let range = w[0]..w[1];
+            let style = HighlightStyle {
+                color: colors
+                    .iter()
+                    .find(|(c, _)| c.start <= range.start && range.end <= c.end)
+                    .map(|(_, color)| *color),
+                ..HighlightStyle::default()
+            };
+            (range, style)
+        })
+        .collect::<Vec<_>>();
+
+    div()
+        .w_full()
+        .font_family(theme.mono_font)
+        .text_color(theme.text)
+        .selectable()
+        .child(rich_text(&text, &pieces, &links))
+        .into_any_element()
 }
 
+/// The message's own image parts as `data:` URLs, keyed by `Content-ID`, for
+/// the documents that quote or show a message with its own pictures.
 pub(crate) fn inline_data_urls(body: &spool_core::Body) -> std::collections::HashMap<String, String> {
     body.inline_images
         .iter()
@@ -1188,12 +1087,12 @@ fn plain_document(blocks: &[Block], theme: &Theme) -> PlainDocument {
     (text, colors, links)
 }
 
-type PlainDocument = (String, Vec<(std::ops::Range<usize>, gpui::Hsla)>, Vec<(std::ops::Range<usize>, String)>);
+type PlainDocument = (String, Vec<(Range<usize>, Hsla)>, Vec<(Range<usize>, String)>);
 
 /// Whether a whole block asked for a monospace face.
 ///
 /// Per block rather than per span because a text run carries weight, colour
-/// and slant but not a family — gpui shapes one family per element. Mail that
+/// and slant but not a family — one family per element. Mail that
 /// sets monospace usually sets it on everything (a status page, a log line, a
 /// service name), so the block is the useful granularity and a mixed block
 /// stays in the reading font rather than switching mid-sentence.
@@ -1215,7 +1114,7 @@ fn render_block(
     block: &Block,
     theme: &Theme,
     images: &BlockImages<'_>,
-) -> Option<gpui::AnyElement> {
+) -> Option<AnyElement> {
     Some(match block {
         Block::Image(image) => return render_image(index, image, theme, images),
         Block::Table(table) => render_table(index, table, theme),
@@ -1253,7 +1152,7 @@ fn render_block(
                 .line_height(px(size + 8.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .when(all_mono(spans), |s| s.font_family(theme.mono_font))
-                .child(styled_spans(index, spans, theme, theme.text))
+                .child(styled_spans(spans, theme, theme.text))
                 .into_any_element()
         }
 
@@ -1277,7 +1176,7 @@ fn render_block(
                         .flex_1()
                         .min_w_0()
                         .when(all_mono(spans), |s| s.font_family(theme.mono_font))
-                        .child(styled_spans(index, spans, theme, theme.text_muted)),
+                        .child(styled_spans(spans, theme, theme.text_muted)),
                 )
                 .into_any_element()
         }
@@ -1305,14 +1204,14 @@ fn render_block(
                         .flex_1()
                         .min_w_0()
                         .when(all_mono(spans), |s| s.font_family(theme.mono_font))
-                        .child(styled_spans(index, spans, theme, theme.text)),
+                        .child(styled_spans(spans, theme, theme.text)),
                 )
                 .into_any_element()
         }
 
         Block::Paragraph(spans) => div()
             .when(all_mono(spans), |s| s.font_family(theme.mono_font))
-            .child(styled_spans(index, spans, theme, theme.text))
+            .child(styled_spans(spans, theme, theme.text))
             .into_any_element(),
     })
 }
@@ -1348,10 +1247,9 @@ fn render_image(
             div()
                 .my_1()
                 .child(
-                    gpui::img(ready)
+                    crate::ui::img(ready.source())
                         .max_w_full()
-                        .when_some(width, |element, width| element.w(width))
-                        .object_fit(gpui::ObjectFit::Contain),
+                        .when_some(width, |element, width| element.w(width)),
                 )
                 .into_any_element(),
         );
@@ -1359,7 +1257,7 @@ fn render_image(
 
     let (glyph, note, color) = match &image.source {
         html::ImageSource::Remote(url) => match images.store.remote(url) {
-            Some(Remote::Loading) => ("\u{25CC}", "Loading\u{2026}".to_string(), theme.text_faint),
+            Some(Remote::Loading) => ("\u{25CC}", tr("Loading\u{2026}").to_string(), theme.text_faint),
             Some(Remote::Failed(why)) => ("\u{26A0}", why.clone(), theme.yellow),
             None if !images.allowed => {
                 // Blocked, and the bar above already says how many. A named
@@ -1372,12 +1270,12 @@ fn render_image(
                 ("\u{25A7}", String::new(), theme.text_faint)
             }
             Some(Remote::Ready(_)) | None => {
-                ("\u{25CC}", "Loading\u{2026}".to_string(), theme.text_faint)
+                ("\u{25CC}", tr("Loading\u{2026}").to_string(), theme.text_faint)
             }
         },
         // Referenced but absent: the part did not arrive, or was too large to
         // keep. Saying so beats a blank space.
-        _ => ("\u{26A0}", "Image not available".to_string(), theme.text_faint),
+        _ => ("\u{26A0}", tr("Image not available").to_string(), theme.text_faint),
     };
 
     let label = match image.alt.trim() {
@@ -1413,9 +1311,7 @@ fn render_image(
                 .child(
                     div()
                         .min_w_0()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .line_clamp(1)
+                        .truncate()
                         .child(SharedString::from(label)),
                 ),
         )
@@ -1431,7 +1327,7 @@ const MAX_IMAGE_WIDTH: f32 = 700.;
 /// Columns share the width evenly rather than being measured: measuring means
 /// laying the text out twice, and an even split reads correctly for the
 /// receipts and summaries that reach this path.
-fn render_table(index: usize, table: &html::Table, theme: &Theme) -> AnyElement {
+fn render_table(_index: usize, table: &html::Table, theme: &Theme) -> AnyElement {
     let columns = table.columns().max(1);
 
     let row = |key: usize, cells: &[html::Cell], header: bool| {
@@ -1450,7 +1346,6 @@ fn render_table(index: usize, table: &html::Table, theme: &Theme) -> AnyElement 
                     .when(column > 0, |s| s.text_right())
                     .when(all_mono(spans), |s| s.font_family(theme.mono_font))
                     .child(styled_spans(
-                        index * 64 + key * 8 + column,
                         spans,
                         theme,
                         if header { theme.text } else { theme.text_muted },
@@ -1491,24 +1386,29 @@ fn render_table(index: usize, table: &html::Table, theme: &Theme) -> AnyElement 
         .into_any_element()
 }
 
-/// Turns a block's spans into one wrapped, styled, link-clickable text run.
-///
-/// Concatenating into a single string first is the important part: gpui shapes
-/// and wraps it as one unit, so a bold word mid-sentence does not force a line
-/// break the way separate inline elements would.
+/// How one run of text within a block differs from the block around it.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct HighlightStyle {
+    color: Option<Hsla>,
+    font_weight: Option<FontWeight>,
+    italic: bool,
+    background_color: Option<Hsla>,
+    underline: bool,
+    strikethrough: bool,
+}
+
 /// The text of a run of spans, its highlight ranges, and its link ranges.
 ///
 /// Split out from the element it becomes so the ranges can be checked without
-/// a window: gpui slices the string by them at shape time, so two that overlap
-/// or one that lands mid-character is a panic in the text system rather than a
-/// visual glitch — which is exactly what a badge that stopped short of the
-/// space after it caused.
-type Runs = (String, Vec<(std::ops::Range<usize>, HighlightStyle)>, Vec<(std::ops::Range<usize>, String)>);
+/// a window: the string is sliced by them, so two that overlap or one that
+/// lands mid-character is a panic rather than a visual glitch — which is
+/// exactly what a badge that stopped short of the space after it caused.
+type Runs = (String, Vec<(Range<usize>, HighlightStyle)>, Vec<(Range<usize>, String)>);
 
-fn runs_for(spans: &[Span], theme: &Theme, default_color: gpui::Hsla) -> Runs {
+fn runs_for(spans: &[Span], theme: &Theme, default_color: Hsla) -> Runs {
     let mut text = String::new();
-    let mut highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
-    let mut links: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    let mut links: Vec<(Range<usize>, String)> = Vec::new();
 
     for span in spans {
         let start = text.len();
@@ -1534,7 +1434,7 @@ fn runs_for(spans: &[Span], theme: &Theme, default_color: gpui::Hsla) -> Runs {
         let color = match span.style.color {
             Some(color) if background.is_some() => theme::readable_on_fill(color, surface),
             Some(color) => theme::readable(color, surface),
-            None if is_link => theme.accent,
+            None if is_link => theme.link,
             // A fill of their own but no colour to go on it: the theme's text
             // may be invisible against it.
             None if background.is_some() => theme::on_fill(surface),
@@ -1544,18 +1444,12 @@ fn runs_for(spans: &[Span], theme: &Theme, default_color: gpui::Hsla) -> Runs {
         let style = HighlightStyle {
             color: Some(color),
             font_weight: span.style.bold.then_some(FontWeight::BOLD),
-            font_style: span.style.italic.then_some(FontStyle::Italic),
+            italic: span.style.italic,
             background_color: background,
             // A link with a fill behind it is a button, and buttons are not
             // underlined.
-            underline: (span.style.underline || (is_link && background.is_none())).then(|| {
-                UnderlineStyle { thickness: px(1.), color: Some(color), wavy: false }
-            }),
-            strikethrough: span.style.strike.then(|| gpui::StrikethroughStyle {
-                thickness: px(1.),
-                color: Some(color),
-            }),
-            fade_out: None,
+            underline: span.style.underline || (is_link && background.is_none()),
+            strikethrough: span.style.strike,
         };
 
         // A fill is painted behind the words and not behind the space that
@@ -1593,35 +1487,61 @@ fn runs_for(spans: &[Span], theme: &Theme, default_color: gpui::Hsla) -> Runs {
     (text, highlights, links)
 }
 
-fn styled_spans(
-    index: usize,
-    spans: &[Span],
-    theme: &Theme,
-    default_color: gpui::Hsla,
-) -> gpui::AnyElement {
+/// Turns a block's spans into one wrapped, styled, link-clickable text.
+///
+/// One text with its runs as spans of it, so that it is shaped and wrapped as
+/// one unit: a bold word mid-sentence does not force a line break the way
+/// separate elements would.
+fn styled_spans(spans: &[Span], theme: &Theme, default_color: Hsla) -> AnyElement {
     let (text, highlights, links) = runs_for(spans, theme, default_color);
 
     if text.is_empty() {
         return div().into_any_element();
     }
+    rich_text(&text, &highlights, &links)
+}
 
-    let styled = StyledText::new(SharedString::from(text)).with_highlights(highlights);
-
-    if links.is_empty() {
-        return styled.into_any_element();
-    }
-
-    let (ranges, urls): (Vec<_>, Vec<_>) = links.into_iter().unzip();
-
-    InteractiveText::new(("body", index), styled)
-        .on_click(ranges, move |clicked, _window, cx| {
-            // Handing the URL to the browser is the safe default: this
+/// `text` with each of `pieces` styled, and the pieces inside a link opening
+/// it.
+fn rich_text(
+    text: &str,
+    pieces: &[(Range<usize>, HighlightStyle)],
+    links: &[(Range<usize>, String)],
+) -> AnyElement {
+    let mut block = element::text(SharedString::default());
+    for (range, style) in pieces {
+        let mut run = element::text(SharedString::from(text[range.clone()].to_owned()));
+        if let Some(color) = style.color {
+            run = run.text_color(color);
+        }
+        if let Some(weight) = style.font_weight {
+            run = run.font_weight(weight);
+        }
+        if let Some(fill) = style.background_color {
+            run = run.bg(fill);
+        }
+        if style.italic {
+            run = run.italic();
+        }
+        if style.underline {
+            run = run.underline();
+        }
+        if style.strikethrough {
+            run = run.line_through();
+        }
+        if let Some((_, url)) =
+            links.iter().find(|(link, _)| link.start <= range.start && range.end <= link.end)
+        {
+            // Handing the address to the browser is the safe default: this
             // renderer deliberately has no way to execute what it is given.
-            if let Some(url) = urls.get(clicked) {
-                cx.open_url(url);
-            }
-        })
-        .into_any_element()
+            let url = url.clone();
+            run = run
+                .cursor_pointer()
+                .on_press(move |_: &element::PressEvent| crate::links::open(&url));
+        }
+        block = block.child(run);
+    }
+    block.into_element()
 }
 
 #[cfg(test)]
@@ -1644,9 +1564,9 @@ mod tests {
         }
     }
 
-    /// gpui slices the string by these ranges when it shapes the line, so a
-    /// pair that overlaps or a boundary inside a character is a panic in the
-    /// text system rather than a visual glitch. This is the check that a badge
+    /// The string is sliced by these ranges when it is drawn, so a pair that
+    /// overlaps or a boundary inside a character is a panic rather than a
+    /// visual glitch. This is the check that a badge
     /// stopping short of the space after it once failed.
     fn check(spans: &[Span]) -> String {
         let theme = Theme::new(ThemeId::Dark);

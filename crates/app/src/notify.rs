@@ -37,7 +37,7 @@ pub fn banners(arrived: &[Arrival], total: usize) -> Vec<Banner> {
     // More arrived than were described, or more than is worth describing.
     if total > INDIVIDUALLY {
         return vec![Banner {
-            title: format!("{total} new messages"),
+            title: crate::i18n::trf("{total} new messages", &[("total", &total)]),
             body: summarize_senders(arrived),
         }];
     }
@@ -47,7 +47,7 @@ pub fn banners(arrived: &[Arrival], total: usize) -> Vec<Banner> {
         .map(|arrival| Banner {
             title: arrival.from.clone(),
             body: match arrival.subject.trim().is_empty() {
-                true => "(no subject)".to_string(),
+                true => crate::i18n::tr("(no subject)").to_string(),
                 false => arrival.subject.clone(),
             },
         })
@@ -67,8 +67,11 @@ fn summarize_senders(arrived: &[Arrival]) -> String {
     match names.len() {
         0 => String::new(),
         1 => names[0].to_string(),
-        2 => format!("{} and {}", names[0], names[1]),
-        n => format!("{}, {} and {} others", names[0], names[1], n - 2),
+        2 => crate::i18n::trf("{one} and {two}", &[("one", &names[0]), ("two", &names[1])]),
+        n => crate::i18n::trf(
+            "{one}, {two} and {n} others",
+            &[("one", &names[0]), ("two", &names[1]), ("n", &(n - 2))],
+        ),
     }
 }
 

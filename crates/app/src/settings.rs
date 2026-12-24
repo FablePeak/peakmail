@@ -15,6 +15,8 @@ use crate::theme::ThemeId;
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub theme: ThemeId,
+    /// Whether the theme is whichever the system is in, light or dark.
+    pub theme_follows_system: bool,
     /// Where the window was when you last quit. `None` until the first quit.
     pub window: Option<WindowState>,
     pub messages: MessageList,
@@ -109,6 +111,10 @@ pub struct Settings {
     /// loads in a version from before it existed.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub demo: bool,
+    /// The language of the interface. Left to the system's own until chosen,
+    /// and written only once it is.
+    #[serde(skip_serializing_if = "crate::i18n::Language::is_system")]
+    pub language: crate::i18n::Language,
     /// A setting that no longer exists: the sidebar's sort order, replaced by
     /// arranging the top-level folders by hand.
     ///
@@ -129,6 +135,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: ThemeId::default(),
+            theme_follows_system: false,
             window: None,
             messages: MessageList::default(),
             panes: PaneWidths::default(),
@@ -148,6 +155,7 @@ impl Default for Settings {
             clients: false,
             default_mail_declined: false,
             demo: false,
+            language: crate::i18n::Language::System,
             retired_folder_sort: None,
         }
     }
@@ -228,7 +236,7 @@ pub struct PaneWidths {
 
 impl Default for PaneWidths {
     fn default() -> Self {
-        Self { sidebar: 214., list_detail: 380., list_slim: 560. }
+        Self { sidebar: 214., list_detail: 350., list_slim: 560. }
     }
 }
 
@@ -406,11 +414,10 @@ impl Default for MessageList {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Density {
-    /// A single line of columns. The default: it is what a mailbox of
-    /// thousands wants, and it is what most mail clients open as.
-    #[default]
+    /// A single line of columns: the compact view.
     Slim,
-    /// Sender, subject and a preview of the body.
+    /// Sender, subject and a preview of the body. The default.
+    #[default]
     Detail,
 }
 
@@ -420,14 +427,14 @@ impl MessageList {
     ///
     /// Derived rather than stored: it is a consequence of the density and the
     /// preview, and a stored copy would be one more thing to keep in step.
-    pub fn row_height(&self) -> gpui::Pixels {
+    pub fn row_height(&self) -> crate::ui::Pixels {
         match self.density {
-            // One line, tight padding, and the separator.
-            Density::Slim => gpui::px(LINE + 8. + 1.),
-            // Sender, subject, then however many preview lines, plus 8px of
-            // padding above and below and the separator.
+            // One line, and room to breathe above and below it.
+            Density::Slim => crate::ui::px(LINE + 14.),
+            // Sender, subject, then however many preview lines, plus room
+            // above, below and between rows.
             Density::Detail => {
-                gpui::px((2. + self.preview.lines() as f32) * LINE + 16. + 1.)
+                crate::ui::px((2. + self.preview.lines() as f32) * LINE + 22.)
             }
         }
     }
@@ -438,15 +445,15 @@ impl Density {
 
     pub fn label(self) -> &'static str {
         match self {
-            Density::Slim => "Slim",
-            Density::Detail => "Detail",
+            Density::Slim => crate::i18n::tr("Slim"),
+            Density::Detail => crate::i18n::tr("Detail"),
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
-            Density::Slim => "One line per message",
-            Density::Detail => "Sender, subject and a preview",
+            Density::Slim => crate::i18n::tr("One line per message"),
+            Density::Detail => crate::i18n::tr("Sender, subject and a preview"),
         }
     }
 }
@@ -467,9 +474,9 @@ impl Preview {
 
     pub fn label(self) -> &'static str {
         match self {
-            Preview::Hidden => "No preview",
-            Preview::OneLine => "One line",
-            Preview::TwoLines => "Two lines",
+            Preview::Hidden => crate::i18n::tr("No preview"),
+            Preview::OneLine => crate::i18n::tr("One line"),
+            Preview::TwoLines => crate::i18n::tr("Two lines"),
         }
     }
 
@@ -510,12 +517,12 @@ impl Column {
 
     pub fn label(self) -> &'static str {
         match self {
-            Column::Unread => "Unread",
-            Column::Flag => "Flag",
-            Column::From => "From",
-            Column::Subject => "Subject",
-            Column::Date => "Date",
-            Column::Attachments => "Attachments",
+            Column::Unread => crate::i18n::tr("Unread"),
+            Column::Flag => crate::i18n::tr("Flag"),
+            Column::From => crate::i18n::tr("From"),
+            Column::Subject => crate::i18n::tr("Subject"),
+            Column::Date => crate::i18n::tr("Date"),
+            Column::Attachments => crate::i18n::tr("Attachments"),
         }
     }
 }
@@ -588,7 +595,7 @@ impl Columns {
 
 /// Remembered window geometry.
 ///
-/// Stored in logical points, which is what gpui works in, so moving the window
+/// Stored in logical points, which is what the UI works in, so moving the window
 /// between displays of different scale factors restores the same apparent size
 /// rather than the same pixel count.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -607,6 +614,9 @@ impl WindowState {
     /// Smallest window worth restoring. Anything under this is treated as
     /// junk — a minimized or mid-animation frame captured at quit — and the
     /// default placement is used instead.
+    // Nothing asks on Windows: NSH moves a window that would open off the
+    // screens back onto one.
+    #[cfg_attr(windows, allow(dead_code))]
     const MIN_SIDE: f32 = 400.;
 
     /// Whether the remembered rectangle still makes sense on this display.
@@ -615,6 +625,7 @@ impl WindowState {
     /// coordinates that no longer exist leaves someone with an app they can
     /// hear but cannot see, so the geometry has to earn its restoration: it
     /// must be a sane size and still substantially on screen.
+    #[cfg_attr(windows, allow(dead_code))]
     pub fn is_usable_on(&self, display: Bounds) -> bool {
         if !(self.width.is_finite() && self.height.is_finite())
             || !(self.x.is_finite() && self.y.is_finite())
@@ -635,9 +646,10 @@ impl WindowState {
     }
 }
 
-/// A rectangle in logical points, free of any gpui types so that
+/// A rectangle in logical points, free of any UI types so that
 /// [`WindowState`] stays testable without an app running.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(windows, allow(dead_code))]
 pub struct Bounds {
     pub x: f32,
     pub y: f32,
@@ -772,9 +784,9 @@ mod tests {
     }
 
     #[test]
-    fn the_list_opens_slim_with_every_column() {
+    fn the_list_opens_in_three_lines_and_slim_keeps_every_column() {
         let messages = MessageList::default();
-        assert_eq!(messages.density, Density::Slim, "slim is the default view");
+        assert_eq!(messages.density, Density::Detail, "three lines is the default view");
         assert_eq!(messages.columns.count(), Column::ALL.len());
         assert_eq!(messages.preview, Preview::OneLine);
     }

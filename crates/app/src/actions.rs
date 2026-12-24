@@ -5,11 +5,12 @@
 //! palette entries and click handlers all dispatch the same action, so there is
 //! exactly one path from intent to behaviour.
 
-use gpui::{App, actions};
+use crate::ui::{Action, App, SharedString};
+use crate::i18n::tr;
 
 use crate::keys::KeyBinding;
 
-actions!(
+crate::actions!(
     mailbox,
     [
         Quit,
@@ -343,11 +344,11 @@ pub fn bind_keys(cx: &mut App) {
 pub struct Command {
     /// Owned rather than `&'static str`: the palette also lists folders, and
     /// a folder's name comes from the server.
-    pub name: gpui::SharedString,
+    pub name: SharedString,
     /// What to show on the right of the row. Owned for the same reason the
     /// name is: an extension's keystroke comes out of a file.
-    pub keystroke: gpui::SharedString,
-    pub action: Box<dyn gpui::Action>,
+    pub keystroke: SharedString,
+    pub action: Box<dyn Action>,
 }
 
 /// Runs a command an extension contributed.
@@ -361,10 +362,18 @@ pub struct Command {
 /// `no_json` because these are never written in a keymap file by hand. The
 /// keystroke an extension asks for is bound from its manifest, and everything
 /// else reaches this through the palette.
-#[derive(Clone, PartialEq, Debug, gpui::Action)]
-#[action(namespace = mailbox, no_json)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct RunExtensionCommand {
     pub id: String,
+}
+
+impl Action for RunExtensionCommand {
+    fn boxed_clone(&self) -> Box<dyn Action> {
+        Box::new(self.clone())
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
 }
 
 /// Keystrokes this app binds for itself.
@@ -404,9 +413,9 @@ const PREVIEW_FIRST_ATTACHMENT: &str = "Save the first attachment";
 
 /// The palette's contents. Ordered by how often you would reach for them.
 pub fn commands() -> Vec<Command> {
-    fn cmd(name: &'static str, keystroke: &'static str, action: impl gpui::Action) -> Command {
+    fn cmd(name: &'static str, keystroke: &'static str, action: impl Action) -> Command {
         Command {
-            name: name.into(),
+            name: tr(name).into(),
             keystroke: crate::keys::native(keystroke).into_owned().into(),
             action: Box::new(action),
         }
@@ -465,6 +474,10 @@ pub fn commands() -> Vec<Command> {
         cmd("Make Spool the default email app", "", MakeDefaultMailApp),
         cmd("Quit", "cmd-q", Quit),
     ];
+    // Windows gives Spool no way to claim email links, so it offers none.
+    if cfg!(windows) {
+        commands.retain(|command| command.name != "Make Spool the default email app");
+    }
     // The Mac has it in the app menu. Nowhere else has a menu bar, and this is
     // the only thing in one that has no key and no other way in.
     if !cfg!(target_os = "macos") {

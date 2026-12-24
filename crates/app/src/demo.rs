@@ -16,7 +16,9 @@
 //! the one way to be sure none of it still points at the other.
 
 use anyhow::{Context as _, Result, bail};
-use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*, px, relative};
+use crate::i18n::{tr, trf};
+use crate::ui::prelude::*;
+use crate::ui::{AnyElement, Context, FontWeight, SharedString, Window, div, px, relative};
 use std::{
     path::PathBuf,
     process::Command,
@@ -178,10 +180,10 @@ impl Workspace {
 
             let built = building.await;
             this.update(cx, |this, cx| match built {
-                Ok(()) => this.restart_into(true, Some(geometry), cx),
+                Ok(()) => this.restart_into(true, geometry, cx),
                 Err(e) => {
                     log::error!("could not build the demo mailbox: {e:#}");
-                    this.switching = Some(Switch::Failed(format!("Could not build the demo: {e:#}")));
+                    this.switching = Some(Switch::Failed(trf("Could not build the demo: {error}", &[("error", &format!("{e:#}"))])));
                     cx.notify();
                 }
             })
@@ -195,7 +197,7 @@ impl Workspace {
         if self.switching.as_ref().is_some_and(Switch::busy) {
             return;
         }
-        let geometry = window.map(crate::window_state);
+        let geometry = window.and_then(crate::window_state);
         self.restart_into(false, geometry, cx);
     }
 
@@ -211,7 +213,7 @@ impl Workspace {
         // thing, and the answer has to be in it by then.
         if let Err(e) = self.settings.save() {
             self.settings = before;
-            self.switching = Some(Switch::Failed(format!("Could not save settings: {e:#}")));
+            self.switching = Some(Switch::Failed(trf("Could not save settings: {e}", &[("e", &format!("{e:#}"))])));
             cx.notify();
             return;
         }
@@ -246,7 +248,7 @@ impl Workspace {
     /// The reader's pane on a new install: add an account, or try the demo.
     pub(crate) fn render_welcome(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let paragraph = |text: String| {
-            div().text_color(theme.text_muted).line_height(relative(1.45)).child(SharedString::from(text))
+            div().text_color(theme.text_muted).line_height(px(19.)).child(SharedString::from(text))
         };
 
         let failure = match &self.switching {
@@ -259,7 +261,7 @@ impl Workspace {
             Some(Switch::Restarting) => div()
                 .text_size(theme.small_text_size)
                 .text_color(theme.text_faint)
-                .child("Opening the demo\u{2026}")
+                .child(tr("Opening the demo\u{2026}"))
                 .into_any_element(),
             None | Some(Switch::Failed(_)) => div()
                 .flex()
@@ -272,12 +274,12 @@ impl Workspace {
                             // and this is the middle of an update to it.
                             window.dispatch_action(Box::new(crate::actions::OpenSettings), cx);
                         }))
-                        .child("Add an Account"),
+                        .child(tr("Add an Account")),
                 )
                 .child(
                     button("welcome-try-demo", theme, ButtonKind::Secondary)
                         .on_click(cx.listener(|this, _, window, cx| this.try_demo(window, cx)))
-                        .child("Try the Demo Mailbox"),
+                        .child(tr("Try the Demo Mailbox")),
                 )
                 .into_any_element(),
         };
@@ -299,14 +301,12 @@ impl Workspace {
                             .text_size(px(20.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.text)
-                            .child("Welcome to Spool"),
+                            .child(tr("Welcome to Spool")),
                     )
-                    .child(paragraph("Add an email account to start reading your mail here.".into()))
-                    .child(paragraph(format!(
-                        "Or look around first in a demo mailbox: {} made-up messages, kept \
-                         apart from your own. Nothing in it syncs or sends, and you can \
-                         leave it whenever you like.",
-                        format_count(MESSAGES)
+                    .child(paragraph(tr("Add an email account to start reading your mail here.").into()))
+                    .child(paragraph(trf(
+                        "Or look around first in a demo mailbox: {count} made-up messages, kept apart from your own. Nothing in it syncs or sends, and you can leave it whenever you like.",
+                        &[("count", &format_count(MESSAGES))],
                     )))
                     .children(failure.map(|why| {
                         div()
@@ -323,11 +323,10 @@ impl Workspace {
         // The messages are most of the work; the client book after them is a
         // moment, and a bar sitting full says the rest is nearly done.
         let label = match done >= MESSAGES {
-            true => "Finishing up\u{2026}".to_string(),
-            false => format!(
-                "Writing {} of {} messages\u{2026}",
-                format_count(done),
-                format_count(MESSAGES)
+            true => tr("Finishing up\u{2026}").to_string(),
+            false => trf(
+                "Writing {done} of {total} messages\u{2026}",
+                &[("done", &format_count(done)), ("total", &format_count(MESSAGES))],
             ),
         };
         let fraction = (done as f32 / MESSAGES as f32).clamp(0., 1.);
@@ -385,11 +384,11 @@ impl Workspace {
                 .border_color(theme.border)
                 .bg(theme.elevated)
                 .text_size(theme.small_text_size)
-                .child(div().font_weight(FontWeight::MEDIUM).text_color(theme.text).child("Demo mailbox"))
+                .child(div().font_weight(FontWeight::MEDIUM).text_color(theme.text).child(tr("Demo mailbox")))
                 .child(
                     div()
                         .text_color(theme.text_faint)
-                        .child("Made-up mail. Nothing here syncs or sends."),
+                        .child(tr("Made-up mail. Nothing here syncs or sends.")),
                 )
                 .children(failure.map(|why| {
                     div().text_color(theme.red).child(SharedString::from(why))
@@ -397,7 +396,7 @@ impl Workspace {
                 .child(div().pt(px(2.)).child(match restarting {
                     true => div()
                         .text_color(theme.text_faint)
-                        .child("Opening your mailbox\u{2026}")
+                        .child(tr("Opening your mailbox\u{2026}"))
                         .into_any_element(),
                     false => div()
                         .id("demo-leave")
@@ -406,7 +405,7 @@ impl Workspace {
                         .text_color(theme.accent)
                         .hover(|s| s.underline())
                         .on_click(cx.listener(|this, _, window, cx| this.leave_demo(Some(window), cx)))
-                        .child("Use My Own Mail")
+                        .child(tr("Use My Own Mail"))
                         .into_any_element(),
                 }))
                 .into_any_element(),

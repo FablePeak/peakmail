@@ -222,12 +222,11 @@ ingest. Worth deciding deliberately, since it grows every message on disk.
 
 ## Performance
 
-`cargo run --release -p spool-bench` measures these and records them. Numbers
-below are from a 100,000-message corpus on an M1 Max, taken while the machine
-was busy — re-measure on a quiet one before trusting the absolute values.
+The numbers below were taken on a 100,000-message mailbox before the benchmark
+harness was removed; treat them as rough.
 
 ### 30. The unified list has no index to sort by
-`EXPLAIN QUERY PLAN` (`--example plan`) on `Scope::Everything`:
+`EXPLAIN QUERY PLAN` on `Scope::Everything`:
 
 ```
 SELECT m.id FROM messages m ORDER BY m.date_ts DESC LIMIT 200
@@ -237,33 +236,18 @@ SELECT m.id FROM messages m ORDER BY m.date_ts DESC LIMIT 200
 
 A full scan and a sort of the whole table, to return two hundred rows — and the
 plan is identical whether the limit is 200 or 500,000, which is why
-`store.list.page` costs 13.9ms against `store.list.all`'s 97ms rather than a
+the first page costs 13.9ms against the whole list's 97ms rather than a
 five-hundredth of it. The scoped queries are fine: mailbox and account both
 seek into `idx_messages_mailbox_date` / `idx_messages_account_date` and stop.
 
 The missing piece is an index on `date_ts` alone, which is what the unified view
 needs and what nothing else provides. Worth measuring the write cost of a fourth
-index on `messages` against the read win — `store.ingest` is the benchmark that
-would notice.
+index on `messages` against the read win.
 
 ### 31. The unread filter scans without a covering index
 Same probe, `WHERE (m.flags & 1) = 0`: a bare `SCAN m` plus a temp B-tree. An
 expression over `flags` cannot use an index, so this is either a partial index
-on the expression or a stored column. `store.list.unread` is 19.9ms at 100k.
-
-### 32. Frame building is not in the regression harness
-The headline number — 85µs to build a frame — is measured only by `perf.rs`
-while the app is running, so it is the one claim in the README that nothing
-checks. Wants a mode that opens a window against a corpus, scripts scrolling and
-selection, and writes `perf.rs`'s ring out as JSON for the harness to merge. It
-cannot run headless, so it is its own opt-in tier rather than part of the
-regular sweep.
-
-### 33. End-to-end sync is not in the regression harness either
-`bench/dovecot` already brings up a server and `generate_corpus.py` already
-fills it. A first-full-sync timing against it would catch IMAP pipeline
-regressions that nothing else can see. Minutes rather than seconds, and needs
-Docker, so it is a separate tier that runs deliberately.
+on the expression or a stored column. Listing unread mail takes 19.9ms at 100k.
 
 ---
 
@@ -274,9 +258,6 @@ Docker, so it is a separate tier that runs deliberately.
 - Sending is engine-complete and UI-absent: 50 tests cover draft construction,
   MIME rendering and the SMTP conversation, and none of it is reachable from
   the app.
-- Performance work has a harness now: `crates/bench` measures about thirty
-  things against a deterministic corpus and keeps every run in
-  `bench/history/`. The frame-building and sync tiers (#32, #33) are not built.
 - Extensions are in the same state, for the same reason: 64 tests cover the
   manifest, the capability model, the boundary and a real component being
   loaded and driven, and the window contributes none of it yet. See P1.5.

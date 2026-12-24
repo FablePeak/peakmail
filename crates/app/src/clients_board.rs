@@ -14,19 +14,19 @@
 //! book's; on all books, each set of stages is a board of its own, one under
 //! the other, so nobody on any of them is out of sight.
 
+use crate::i18n::{tr, trf};
 use std::collections::HashMap;
 
-use gpui::{AnyElement, Context, Div, Entity, FontWeight, SharedString, Stateful, Window, div, prelude::*, px};
+use crate::ui::prelude::*;
+use crate::ui::{AnyElement, Context, Div, Entity, FontWeight, Hsla, SharedString, Stateful, Window, div, px};
 use spool_store::book::{Client, Stage, StageKind};
 
 use crate::{
     actions::Confirm,
-    chrome::Tip,
     clients::{self, Entry, Key, Signal},
     clients_window::{ClientsWindow, Sheet, avatar, chip, stage_color},
     text_input::TextInput,
     clock::now_seconds,
-    message_list::DragGhost,
     theme::Theme,
 };
 
@@ -164,18 +164,13 @@ impl ClientsWindow {
         div()
             .key_context("ClientBoard")
             .track_focus(&self.board_focus)
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    window.focus(&this.board_focus);
-                    // Anywhere on the board but a card is outside the card
-                    // beside it, and puts it away. A card heard the press
-                    // first, and said so.
-                    if !std::mem::take(&mut this.card_pressed) {
-                        this.close_card(cx);
-                    }
-                }),
-            )
+            // Anywhere on the board but a card is outside the card beside it,
+            // and puts it away: a press goes to the innermost view that
+            // listens, so a card's own press never reaches here.
+            .on_click(cx.listener(|this, _, window, cx| {
+                window.focus(&this.board_focus);
+                this.close_card(cx);
+            }))
             .flex()
             .flex_col()
             .flex_1()
@@ -191,14 +186,14 @@ impl ClientsWindow {
                     .flex_shrink_0()
                     .border_b_1()
                     .border_color(theme.border_subtle)
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Board"))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(tr("Board")))
                     .children(self.book_filter.as_ref().map(|filter| {
                         let own = !clients::pipeline_key(&self.snapshot, &filter.email).is_empty();
                         div()
                             .flex_shrink_0()
                             .text_size(theme.small_text_size)
                             .text_color(theme.text_muted)
-                            .child(if own { "its own stages" } else { "the shared stages" })
+                            .child(if own { tr("its own stages") } else { tr("the shared stages") })
                     }))
                     .child(
                         div()
@@ -207,21 +202,21 @@ impl ClientsWindow {
                             .text_size(theme.small_text_size)
                             .text_color(theme.text_faint)
                             .child(match focused {
-                                true => "Drag a card to move it, or [ and ] to move the chosen one",
-                                false => "Drag a card to move it between stages",
+                                true => tr("Drag a card to move it, or [ and ] to move the chosen one"),
+                                false => tr("Drag a card to move it between stages"),
                             }),
                     )
                     .child(div().flex_1())
                     .child(
-                        crate::clients_window::chip("show-closed", if self.show_closed { "Fold closed" } else { "Show closed" }, self.show_closed, theme)
+                        crate::clients_window::chip("show-closed", if self.show_closed { tr("Fold closed") } else { tr("Show closed") }, self.show_closed, theme)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_closed = !this.show_closed;
                                 cx.notify();
                             })),
                     )
                     .child(
-                        chip("edit-stages", "Edit stages\u{2026}", false, theme)
-                            .tooltip(|_, cx| cx.new(|_| Tip { text: "Add, rename, reorder or delete this board's columns".into() }).into())
+                        chip("edit-stages", tr("Edit stages\u{2026}"), false, theme)
+                            .tooltip(tr("Add, rename, reorder or delete this board's columns"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let book = this.board_book();
                                 this.open_stages(book, window, cx);
@@ -236,7 +231,7 @@ impl ClientsWindow {
                         .pb_3()
                         .text_size(theme.small_text_size)
                         .text_color(theme.text_faint)
-                        .child("Nobody is on the board yet. Give anyone a stage from their profile \u{2014} or select them in the directory and press ] \u{2014} and they land here."),
+                        .child(tr("Nobody is on the board yet. Give anyone a stage from their profile \u{2014} or select them in the directory and press ] \u{2014} and they land here.")),
                 )
             })
             .into_any_element()
@@ -246,7 +241,7 @@ impl ClientsWindow {
     fn render_section_heading(&mut self, book: &str, cards: usize, theme: &Theme, cx: &mut Context<Self>) -> Div {
         let account = self.accounts.iter().find(|a| spool_core::address::normalize(&a.email) == book).cloned();
         let label: SharedString = match book {
-            "" => "Shared stages".into(),
+            "" => tr("Shared stages").into(),
             book => book.to_string().into(),
         };
         div()
@@ -261,7 +256,7 @@ impl ClientsWindow {
             .child(div().text_size(theme.small_text_size).text_color(theme.text_faint).child(cards.to_string()))
             .child({
                 let book = book.to_string();
-                chip(SharedString::from(format!("edit-stages-{book}")), "Edit stages", false, theme)
+                chip(SharedString::from(format!("edit-stages-{book}")), tr("Edit stages"), false, theme)
                     .on_click(cx.listener(move |this, _, window, cx| this.open_stages(book.clone(), window, cx)))
             })
     }
@@ -297,8 +292,13 @@ impl ClientsWindow {
             .bg(theme.panel)
             .border_1()
             .border_color(theme.border_subtle)
-            .drag_over::<DraggedClient>(move |style, _, _, _| style.border_color(color).bg(color.opacity(0.06)))
+            .when(self.drop_stage == Some(stage_id), |s| s.border_color(color).bg(color.opacity(0.06)))
+            .on_drag_hover::<DraggedClient>(cx.listener(move |this, over: &bool, _, cx| {
+                this.drop_stage = over.then_some(stage_id);
+                cx.notify();
+            }))
             .on_drop(cx.listener(move |this, dragged: &DraggedClient, _, cx| {
+                this.drop_stage = None;
                 // Dropped on the column rather than on a card: the bottom of it.
                 let pos = last_pos.map(|p| p + 1.).unwrap_or(0.);
                 this.set_stage(Key::Client(dragged.client), Some(stage_id), Some(pos), cx);
@@ -321,11 +321,11 @@ impl ClientsWindow {
                     div()
                         .text_size(theme.small_text_size)
                         .text_color(theme.text_faint)
-                        // Letters stacked, since gpui does not rotate text.
+                        // Letters stacked, to read down a narrow column.
                         .flex()
                         .flex_col()
                         .items_center()
-                        .children(stage.name.chars().take(10).map(|c| div().line_height(px(13.)).child(c.to_string()))),
+                        .children(clients::stage_label(&stage.name).chars().take(16).map(|c| div().line_height(px(13.)).child(c.to_string()))),
                 )
                 .into_any_element();
         }
@@ -357,7 +357,7 @@ impl ClientsWindow {
                     .pb_2()
                     .flex_shrink_0()
                     .child(div().size(px(8.)).rounded_full().bg(color))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(stage.name.clone()))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(SharedString::from(clients::stage_label(&stage.name).to_string())))
                     .child(div().text_size(theme.small_text_size).text_color(theme.text_faint).child(cards.len().to_string()))
                     .child(div().flex_1())
                     .when(total > 0, |s| {
@@ -366,7 +366,7 @@ impl ClientsWindow {
                     // A stage is a group with a reason to hear from you: the
                     // proposals out, the deals in negotiation.
                     .when(!cards.is_empty(), |s| {
-                        let group = stage.name.clone();
+                        let group = clients::stage_label(&stage.name).to_string();
                         let entries: Vec<Entry> = cards.iter().map(|e| (*e).clone()).collect();
                         s.child(
                             div()
@@ -377,7 +377,7 @@ impl ClientsWindow {
                                 .cursor_pointer()
                                 .text_color(theme.text_faint)
                                 .hover(|s| s.bg(theme.hover).text_color(theme.text))
-                                .tooltip(|_, cx| cx.new(|_| crate::chrome::Tip { text: "Write to everyone in this stage".into() }).into())
+                                .tooltip(tr("Write to everyone in this stage"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.open_mail(group.clone(), entries.clone(), cx)
                                 }))
@@ -409,9 +409,9 @@ impl ClientsWindow {
         let dragged = DraggedClient { client: id, label: entry.name.clone() };
         let key = entry.key.clone();
 
-        let line: Option<(gpui::Hsla, String)> = match signal {
-            Signal::NeedsReply(at) => Some((theme.yellow, format!("\u{2190} needs reply \u{00b7} {}", clients::ago(now - at)))),
-            Signal::GoneQuiet(at) => Some((theme.red, format!("quiet {}", clients::ago(now - at)))),
+        let line: Option<(Hsla, String)> = match signal {
+            Signal::NeedsReply(at) => Some((theme.yellow, trf("\u{2190} needs reply \u{00b7} {ago}", &[("ago", &clients::ago(now - at))]))),
+            Signal::GoneQuiet(at) => Some((theme.red, trf("quiet {ago}", &[("ago", &clients::ago(now - at))]))),
             Signal::Nothing => entry.stats.last.map(|last| {
                 let arrow = match (entry.stats.last_in, entry.stats.last_out) {
                     (Some(i), Some(o)) if o >= i => "\u{2192}",
@@ -422,7 +422,7 @@ impl ClientsWindow {
             }),
         };
         let in_stage = client.stage_since.filter(|_| open).map(|since| clients::ago(now - since));
-        let tags: Vec<gpui::Hsla> = client
+        let tags: Vec<Hsla> = client
             .tags
             .iter()
             .filter_map(|t| self.snapshot.tags.iter().find(|tag| tag.id == *t))
@@ -443,13 +443,15 @@ impl ClientsWindow {
             .cursor_pointer()
             .when(selected, |s| s.border_color(theme.focus_ring).bg(theme.selected_inactive))
             .when(!selected, |s| s.border_color(theme.border).hover(|s| s.border_color(theme.text_faint)))
-            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, _| this.card_pressed = true))
-            .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| DragGhost { label: dragged.label.clone() }))
-            .drag_over::<DraggedClient>({
-                let line = theme.accent;
-                move |style, _, _, _| style.border_t_2().border_color(line)
-            })
+            .drag_preview(crate::message_list::drag_pill(&dragged.label, theme))
+            .on_drag(dragged)
+            .when(self.drop_card == Some(id), |s| s.border_color(theme.accent))
+            .on_drag_hover::<DraggedClient>(cx.listener(move |this, over: &bool, _, cx| {
+                this.drop_card = over.then_some(id);
+                cx.notify();
+            }))
             .on_drop(cx.listener(move |this, dragged: &DraggedClient, _, cx| {
+                this.drop_card = None;
                 if dragged.client != id {
                     this.set_stage(Key::Client(dragged.client), Some(stage_id), Some(above), cx);
                 }
@@ -524,7 +526,7 @@ impl ClientsWindow {
     /// Opens a board's stages to change: `book`'s, or the shared ones for
     /// `""`.
     pub(crate) fn open_stages(&mut self, book: String, window: &mut Window, cx: &mut Context<Self>) {
-        let new_name = cx.new(|cx| TextInput::new("A new stage", cx));
+        let new_name = cx.new(|cx| TextInput::new(tr("A new stage"), cx));
         let focus = new_name.read(cx).focus_handle.clone();
         window.focus(&focus);
         self.sheet = Some(Sheet::Stages(StagesSheet { book, new_name, renaming: None, deleting: None, sharing: false }));
@@ -542,7 +544,7 @@ impl ClientsWindow {
             let focus = sheet.new_name.read(cx).focus_handle.clone();
             window.focus(&focus);
             if !name.is_empty() {
-                self.run(format!("Renamed to {name}"), cx, move |book, _| {
+                self.run(trf("Renamed to {name}", &[("name", &name)]), cx, move |book, _| {
                     book.rename_stage(id, &name)?;
                     Ok(None)
                 });
@@ -556,7 +558,7 @@ impl ClientsWindow {
         }
         sheet.new_name.update(cx, |input, cx| input.clear(cx));
         let into = sheet.book.clone();
-        self.run(format!("Added {name}"), cx, move |book, _| {
+        self.run(trf("Added {name}", &[("name", &name)]), cx, move |book, _| {
             book.add_stage(&into, &name)?;
             Ok(None)
         });
@@ -599,18 +601,18 @@ impl ClientsWindow {
 
         let (heading, about): (String, String) = match (book.is_empty(), own) {
             (true, _) => (
-                "Shared stages".into(),
-                format!(
-                    "The board for every book without stages of its own \u{2014} {} of them.",
-                    sharing_books.len()
+                tr("Shared stages").into(),
+                trf(
+                    "The board for every book without stages of its own \u{2014} {n} of them.",
+                    &[("n", &sharing_books.len())],
                 ),
             ),
-            (false, true) => (format!("Stages for {book}"), "Its own: changing these changes no other book.".into()),
+            (false, true) => (trf("Stages for {book}", &[("book", &book)]), tr("Its own: changing these changes no other book.").into()),
             (false, false) => (
-                format!("Stages for {book}"),
-                format!(
-                    "It uses the shared stages, so a change here is a change for all {} books that do.",
-                    sharing_books.len()
+                trf("Stages for {book}", &[("book", &book)]),
+                trf(
+                    "It uses the shared stages, so a change here is a change for all {n} books that do.",
+                    &[("n", &sharing_books.len())],
                 ),
             ),
         };
@@ -656,10 +658,10 @@ impl ClientsWindow {
                         .gap_2()
                         .flex_1()
                         .min_w_0()
-                        .child(div().truncate().child(SharedString::from(name.clone())))
+                        .child(div().truncate().child(SharedString::from(clients::stage_label(&name).to_string())))
                         .children(match stage.kind {
-                            StageKind::Won => Some("won"),
-                            StageKind::Lost => Some("lost"),
+                            StageKind::Won => Some(tr("won")),
+                            StageKind::Lost => Some(tr("lost")),
                             StageKind::Open => None,
                         }
                         .map(|kind| div().text_size(theme.small_text_size).text_color(theme.text_faint).child(kind)))
@@ -669,8 +671,8 @@ impl ClientsWindow {
                                 .text_color(theme.text_faint)
                                 .child(SharedString::from(match count {
                                     0 => String::new(),
-                                    1 => "1 on it".to_string(),
-                                    n => format!("{n} on it"),
+                                    1 => tr("1 on it").to_string(),
+                                    n => trf("{n} on it", &[("n", &n)]),
                                 })),
                         )
                         .into_any_element(),
@@ -680,7 +682,7 @@ impl ClientsWindow {
                         .when(index == 0, |s| s.opacity(0.35))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if index > 0 {
-                                this.run("Moved", cx, move |book, _| {
+                                this.run(tr("Moved"), cx, move |book, _| {
                                     book.move_stage(id, false)?;
                                     Ok(None)
                                 });
@@ -692,17 +694,17 @@ impl ClientsWindow {
                         .when(index == last, |s| s.opacity(0.35))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if index < last {
-                                this.run("Moved", cx, move |book, _| {
+                                this.run(tr("Moved"), cx, move |book, _| {
                                     book.move_stage(id, true)?;
                                     Ok(None)
                                 });
                             }
                         })),
                 )
-                .child(chip(("stage-rename", id as usize), "Rename", false, theme).on_click(cx.listener(
+                .child(chip(("stage-rename", id as usize), tr("Rename"), false, theme).on_click(cx.listener(
                     move |this, _, window, cx| {
                         let input = cx.new(|cx| {
-                            let mut input = TextInput::new("Stage name", cx);
+                            let mut input = TextInput::new(tr("Stage name"), cx);
                             input.set_content(name.clone(), cx);
                             input
                         });
@@ -719,9 +721,9 @@ impl ClientsWindow {
                     chip(
                         ("stage-delete", id as usize),
                         match (confirm_delete, count) {
-                            (false, _) => "Delete".to_string(),
-                            (true, 0) => "Delete it?".to_string(),
-                            (true, n) => format!("Delete? {n} come off the board"),
+                            (false, _) => tr("Delete").to_string(),
+                            (true, 0) => tr("Delete it?").to_string(),
+                            (true, n) => trf("Delete? {n} come off the board", &[("n", &n)]),
                         },
                         confirm_delete,
                         theme,
@@ -735,7 +737,7 @@ impl ClientsWindow {
                             return;
                         }
                         sheet.deleting = None;
-                        this.run("Stage deleted", cx, move |book, _| {
+                        this.run(tr("Stage deleted"), cx, move |book, _| {
                             book.delete_stage(id)?;
                             Ok(None)
                         });
@@ -760,9 +762,9 @@ impl ClientsWindow {
                             .flex_1()
                             .text_size(theme.small_text_size)
                             .text_color(theme.text_muted)
-                            .child("Give this book stages of its own to change them without changing anyone else's. They start as a copy of the shared ones, and its clients keep their places."),
+                            .child(tr("Give this book stages of its own to change them without changing anyone else's. They start as a copy of the shared ones, and its clients keep their places.")),
                     )
-                    .child(chip("own-stages", "Give it its own", true, theme).on_click(cx.listener(move |this, _, _, cx| {
+                    .child(chip("own-stages", tr("Give it its own"), true, theme).on_click(cx.listener(move |this, _, _, cx| {
                         let filter = this
                             .accounts
                             .iter()
@@ -775,7 +777,7 @@ impl ClientsWindow {
                             .filter_map(|e| e.client.as_ref().map(|c| c.id))
                             .collect();
                         let book = book.clone();
-                        this.run(format!("{book} has stages of its own"), cx, move |b, _| {
+                        this.run(trf("{book} has stages of its own", &[("book", &book)]), cx, move |b, _| {
                             b.own_stages(&book, &on_board)?;
                             Ok(None)
                         });
@@ -787,16 +789,11 @@ impl ClientsWindow {
                     .child(
                         chip(
                             "share-stages",
-                            if sharing { "Delete these and use the shared ones?" } else { "Back to the shared stages" },
+                            if sharing { tr("Delete these and use the shared ones?") } else { tr("Back to the shared stages") },
                             sharing,
                             theme,
                         )
-                        .tooltip(|_, cx| {
-                            cx.new(|_| Tip {
-                                text: "Its clients go to the shared stage of the same name; anyone in a stage the shared ones have no name for comes off the board.".into(),
-                            })
-                            .into()
-                        })
+                        .tooltip(tr("Its clients go to the shared stage of the same name; anyone in a stage the shared ones have no name for comes off the board."))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let Some(sheet) = this.stages_sheet() else { return };
                             if !sheet.sharing {
@@ -806,7 +803,7 @@ impl ClientsWindow {
                             }
                             sheet.sharing = false;
                             let book = book.clone();
-                            this.run(format!("{book} is on the shared stages"), cx, move |b, now| {
+                            this.run(trf("{book} is on the shared stages", &[("book", &book)]), cx, move |b, now| {
                                 b.share_stages(&book, now)?;
                                 Ok(None)
                             });
@@ -838,7 +835,7 @@ impl ClientsWindow {
                     .items_center()
                     .gap_2()
                     .child(field(&new_name, new_focused))
-                    .child(chip("stage-add", "Add", false, theme).on_click(cx.listener(|this, _, window, cx| {
+                    .child(chip("stage-add", tr("Add"), false, theme).on_click(cx.listener(|this, _, window, cx| {
                         if let Some(sheet) = this.stages_sheet() {
                             sheet.renaming = None;
                             let focus = sheet.new_name.read(cx).focus_handle.clone();
@@ -851,9 +848,9 @@ impl ClientsWindow {
                 div()
                     .text_size(theme.small_text_size)
                     .text_color(theme.text_faint)
-                    .child("A new stage goes before Won and Lost. Return adds it, or saves a name being changed."),
+                    .child(tr("A new stage goes before Won and Lost. Return adds it, or saves a name being changed.")),
             )
-            .child(div().flex().justify_end().child(chip("stages-done", "Done", true, theme).on_click(cx.listener(
+            .child(div().flex().justify_end().child(chip("stages-done", tr("Done"), true, theme).on_click(cx.listener(
                 |this, _, _, cx| {
                     this.sheet = None;
                     cx.notify();

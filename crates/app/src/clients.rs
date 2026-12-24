@@ -1,6 +1,6 @@
 //! The client book, as the app holds it: one copy, shared by every window.
 //!
-//! A gpui [`Global`] rather than a field on the workspace, for the reason the
+//! A [`Global`] rather than a field on the workspace, for the reason the
 //! writing tools are one (see `assist`): the Clients window, the mailbox and
 //! the composers all read it while drawing, and a global can be read from any
 //! window's render and observed from any entity. The workspace is already the
@@ -21,7 +21,7 @@ use std::{
     time::Duration,
 };
 
-use gpui::{App, BorrowAppContext, Global, SharedString, Task};
+use crate::ui::{App, AsyncApp, Global, SharedString, Task, WindowHandle};
 use spool_core::{AccountId, address};
 use spool_store::{
     Store,
@@ -30,6 +30,7 @@ use spool_store::{
 };
 
 use crate::clock::now_seconds;
+use crate::i18n::tr;
 
 /// How many messages one step of the backfill indexes.
 ///
@@ -251,7 +252,7 @@ pub fn everyone(people: &[Correspondent], snapshot: &Snapshot, me: &HashSet<Stri
                 .map(str::to_string)
                 .or_else(|| domain.clone())
                 .or_else(|| primary.clone())
-                .unwrap_or_else(|| "Unnamed".into())
+                .unwrap_or_else(|| crate::i18n::tr("Unnamed").into())
                 .into(),
             name => name.to_string().into(),
         };
@@ -383,9 +384,9 @@ impl Sort {
 
     pub fn label(self) -> &'static str {
         match self {
-            Sort::Recent => "Recent",
-            Sort::Volume => "Most mail",
-            Sort::Name => "Name",
+            Sort::Recent => crate::i18n::tr("Recent"),
+            Sort::Volume => crate::i18n::tr("Most mail"),
+            Sort::Name => crate::i18n::tr("Name"),
         }
     }
 }
@@ -443,6 +444,23 @@ pub fn own_pipelines(snapshot: &Snapshot) -> Vec<String> {
         }
     }
     books
+}
+
+/// A stage's name as the window shows it.
+///
+/// The six a new book starts with are worded in the interface's language while
+/// they keep those names. The book keeps them as they are, and a renamed or
+/// added stage is the reader's own.
+pub fn stage_label(name: &str) -> &str {
+    match name {
+        "Lead" => tr("Lead"),
+        "Qualified" => tr("Qualified"),
+        "Proposal" => tr("Proposal"),
+        "Negotiation" => tr("Negotiation"),
+        "Won" => tr("Won"),
+        "Lost" => tr("Lost"),
+        _ => name,
+    }
 }
 
 /// A stage, and where it sits among its own book's — which is what its
@@ -630,7 +648,7 @@ pub struct ClientBook {
     /// `None` once the index is complete.
     pub backfill: Option<Backfilling>,
     /// The Clients window, so asking for it again brings it forward.
-    pub window: Option<gpui::WindowHandle<crate::clients_window::ClientsWindow>>,
+    pub window: Option<WindowHandle<crate::clients_window::ClientsWindow>>,
     /// Sources being pulled right now, by id.
     pub pulling: HashSet<i64>,
     /// A message to a group, being sent or just sent.
@@ -699,7 +717,7 @@ pub fn shut_down(cx: &mut App) {
     if let Some(mailing) = &clients.mailing {
         mailing.stop();
     }
-    if let Some(window) = clients.window {
+    if let Some(window) = clients.window.clone() {
         window.update(cx, |_, window, _| window.remove_window()).ok();
     }
     // Dropping it drops the backfill and the source schedule with it.
@@ -707,7 +725,7 @@ pub fn shut_down(cx: &mut App) {
 }
 
 /// Indexes the mail stored before the index existed, a batch at a time.
-async fn run_backfill(cx: &mut gpui::AsyncApp) {
+async fn run_backfill(cx: &mut AsyncApp) {
     cx.background_executor().timer(BACKFILL_DELAY).await;
     let Ok(store) = cx.read_global::<ClientBook, _>(|c, _| c.store.clone()) else { return };
 
@@ -752,7 +770,7 @@ async fn run_backfill(cx: &mut gpui::AsyncApp) {
 }
 
 /// Pulls each source when it is due, for as long as the app runs.
-async fn run_sources(cx: &mut gpui::AsyncApp) {
+async fn run_sources(cx: &mut AsyncApp) {
     loop {
         cx.background_executor().timer(Duration::from_secs(10)).await;
         let due: Vec<Source> = match cx.read_global::<ClientBook, _>(|c, _| c.book.clone()) {
@@ -797,7 +815,7 @@ pub fn pull(source: Source, cx: &mut App) {
                     Ok(contacts) => {
                         match book_for_import.import(&contacts, Some(&source.book), Some(source.id), &source.tags, started) {
                             Ok(report) => (true, report.summary()),
-                            Err(e) => (false, format!("Could not save: {e:#}")),
+                            Err(e) => (false, crate::i18n::trf("Could not save: {error}", &[("error", &format!("{e:#}"))])),
                         }
                     }
                     Err(e) => (false, format!("{e:#}")),
@@ -862,6 +880,16 @@ pub fn open_stages(snapshot: &Snapshot) -> HashSet<i64> {
 /// A span of time, as a card says it: `3d`, `5w`, `2mo`.
 pub fn ago(seconds: i64) -> String {
     let seconds = seconds.max(0);
+    if crate::i18n::is_vietnamese() {
+        return match seconds {
+            s if s < 3_600 => format!("{} ph\u{fa}t", (s / 60).max(1)),
+            s if s < 86_400 => format!("{} gi\u{1edd}", s / 3_600),
+            s if s < 14 * 86_400 => format!("{} ng\u{e0}y", s / 86_400),
+            s if s < 60 * 86_400 => format!("{} tu\u{1ea7}n", s / (7 * 86_400)),
+            s if s < 365 * 86_400 => format!("{} th\u{e1}ng", s / (30 * 86_400)),
+            s => format!("{} n\u{103}m", s / (365 * 86_400)),
+        };
+    }
     match seconds {
         s if s < 3_600 => format!("{}m", (s / 60).max(1)),
         s if s < 86_400 => format!("{}h", s / 3_600),

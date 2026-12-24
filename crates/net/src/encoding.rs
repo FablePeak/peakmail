@@ -166,6 +166,7 @@ pub fn sha256(input: &[u8]) -> [u8; 32] {
 /// Reads the kernel's pool directly rather than seeding a userspace generator:
 /// a predictable verifier is the one thing PKCE exists to prevent, so a clock
 /// or a process id would not do, and failing loudly beats a weak fallback.
+#[cfg(not(windows))]
 pub fn random_bytes(count: usize) -> anyhow::Result<Vec<u8>> {
     use anyhow::Context;
     use std::io::Read;
@@ -175,6 +176,29 @@ pub fn random_bytes(count: usize) -> anyhow::Result<Vec<u8>> {
         .context("opening /dev/urandom")?
         .read_exact(&mut buffer)
         .context("reading /dev/urandom")?;
+    Ok(buffer)
+}
+
+/// The same from Windows, which has no file to read them out of.
+#[cfg(windows)]
+pub fn random_bytes(count: usize) -> anyhow::Result<Vec<u8>> {
+    use windows_sys::Win32::Security::Cryptography::{
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+    };
+
+    let mut buffer = vec![0u8; count];
+    let length = u32::try_from(count)?;
+    // SAFETY: the buffer is `length` bytes long and outlives the call. The
+    // algorithm handle has to be null with this flag.
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            buffer.as_mut_ptr(),
+            length,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    anyhow::ensure!(status == 0, "Windows gave no random bytes (status {status:#x})");
     Ok(buffer)
 }
 

@@ -13,7 +13,7 @@
 
 use std::borrow::Cow;
 
-use gpui::Action;
+use crate::ui::Action;
 
 /// A keystroke from one of the keymaps, as this platform has it.
 pub fn native(mac: &str) -> Cow<'_, str> {
@@ -86,7 +86,7 @@ fn parts(keystroke: &str) -> impl Iterator<Item = &str> {
     modifiers.split('-').filter(|part| !part.is_empty()).chain(std::iter::once(key))
 }
 
-/// gpui's `KeyBinding`, by way of [`native`].
+/// [`crate::ui::KeyBinding`], by way of [`native`].
 ///
 /// The same name and the same arguments, so a keymap imports this one and
 /// reads exactly as it did.
@@ -94,8 +94,12 @@ pub struct KeyBinding;
 
 impl KeyBinding {
     #[allow(clippy::new_ret_no_self)]
-    pub fn new<A: Action>(keystroke: &str, action: A, context: Option<&str>) -> gpui::KeyBinding {
-        gpui::KeyBinding::new(&native(keystroke), action, context)
+    pub fn new<A: Action>(
+        keystroke: &str,
+        action: A,
+        context: Option<&'static str>,
+    ) -> crate::ui::KeyBinding {
+        crate::ui::KeyBinding::new(&native(keystroke), action, context)
     }
 }
 

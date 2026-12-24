@@ -1,14 +1,13 @@
 //! Colors and metrics.
 //!
-//! The active theme is a gpui [`Global`], which is how Zed does it: one value
-//! the whole window reads through `cx.theme()`, so switching themes is a
-//! single assignment followed by a repaint rather than a message threaded down
-//! a tree. No call site constructs a palette of its own, and no call site
+//! The active theme is one global value the whole app reads through
+//! `cx.theme()`, so switching themes is a single assignment followed by a
+//! redraw rather than a message threaded down a tree. No call site constructs a palette of its own, and no call site
 //! writes a color literal — that is what makes a theme picker a small feature
 //! instead of a rewrite.
 
 use spool_core::html;
-use gpui::{App, Global, Hsla, Pixels, px, rgb, rgba};
+use crate::ui::{App, Hsla, Pixels, Rgba, px, rgb, rgba};
 use serde::{Deserialize, Serialize};
 
 /// The themes the picker offers.
@@ -30,8 +29,8 @@ impl ThemeId {
 
     pub fn name(self) -> &'static str {
         match self {
-            ThemeId::Light => "Light",
-            ThemeId::Dark => "Dark",
+            ThemeId::Light => crate::i18n::tr("Light"),
+            ThemeId::Dark => crate::i18n::tr("Dark"),
         }
     }
 
@@ -106,83 +105,123 @@ pub struct Theme {
     /// the failure `text_selection_keeps_its_text_readable` now guards.
     pub text_selection: Hsla,
 
-    /// The overlay scrollbar thumb, and the same thumb under the pointer.
-    ///
-    /// Translucent rather than a flat grey: it floats over the list, and a
-    /// solid bar would draw a hard edge down rows it is only passing over.
-    /// macOS darkens the thumb while the pointer is on the bar, which is also
-    /// how a drag says it has hold of it.
-    pub scrollbar: Hsla,
-    pub scrollbar_hover: Hsla,
+    
 
     pub green: Hsla,
     pub yellow: Hsla,
     pub red: Hsla,
 
-    /// Cycled through for sender avatars and account dots.
+    /// Cycled through for account, tag and stage dots.
     pub avatars: [Hsla; 8],
 
     pub font: &'static str,
     pub mono_font: &'static str,
     pub text_size: Pixels,
     pub small_text_size: Pixels,
+
+    /// Behind the rounded panes: the soft neutral the app sits on.
+    pub canvas: Hsla,
+    /// The navigation rail on the far left.
+    pub rail: Hsla,
+    /// The bar that marks an unread message.
+    pub unread: Hsla,
+
+    /// The fill of the one button a screen is for, and the text on it.
+    pub primary: Hsla,
+    pub primary_hover: Hsla,
+    pub on_primary: Hsla,
+    /// Links in mail.
+    pub link: Hsla,
+    /// What the reading card sits on.
+    pub surround: Hsla,
+    /// The band a date heading is written on.
+    pub band: Hsla,
+    /// The notice strip under a message's header.
+    pub strip: Hsla,
+    /// The open folder in the folder pane.
+    pub folder_selected: Hsla,
+    /// The preview line of a row, and the same on the selected row, where the
+    /// fill behind it needs a stronger grey.
+    pub preview: Hsla,
+    pub preview_selected: Hsla,
+    /// [`Theme::accent`] on the selected row, for the same reason.
+    pub accent_selected: Hsla,
+
+    /// The command bar's marks. Labels beside them stay neutral.
+    pub icon_archive: Hsla,
+    pub icon_junk: Hsla,
+    pub icon_flag: Hsla,
+    pub icon_reply: Hsla,
+    pub icon_forward: Hsla,
+
+    /// A sender's avatar: the circle and the letters on it.
+    pub senders: [(Hsla, Hsla); 10],
 }
 
-/// Monospace faces that come with a desktop, best first: GNOME's, Ubuntu's,
-/// KDE's, then the two that nearly every distribution installs.
-#[cfg(not(target_os = "macos"))]
-const MONO_FONTS: &[&str] = &[
-    "Adwaita Mono",
-    "Ubuntu Sans Mono",
-    "Ubuntu Mono",
-    "Noto Sans Mono",
-    "DejaVu Sans Mono",
-    "Liberation Mono",
-    "Consolas",
-];
+/// `(circle, letters)` pairs as the themes write them.
+fn pairs(values: [(u32, u32); 10]) -> [(Hsla, Hsla); 10] {
+    values.map(|(fill, ink)| (rgb(fill).into(), rgb(ink).into()))
+}
 
-#[cfg(not(target_os = "macos"))]
-static MONO: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
-
-/// Settles which monospace face to use, before the first theme is made.
-///
-/// Asked of the text system rather than assumed, because naming a face that is
-/// not installed gets a proportional one without a word said about it.
-#[cfg(not(target_os = "macos"))]
-pub fn find_mono_font(cx: &gpui::App) {
-    let installed = cx.text_system().all_font_names();
-    match MONO_FONTS.iter().find(|name| installed.iter().any(|have| have == *name)) {
-        Some(name) => drop(MONO.set(name)),
-        None => log::warn!("no monospace font found; plain text will not line up"),
-    }
+/// Spacing, radii and type sizes the views share, so a corner or a gap is
+/// decided in one place. In points.
+pub mod tokens {
+    /// Between panes, and between the panes and the window's edges.
+    pub const PANE_GAP: f32 = 8.;
+    pub const PANE_RADIUS: f32 = 8.;
+    pub const CONTROL_RADIUS: f32 = 6.;
+    pub const RAIL_WIDTH: f32 = 48.;
+    pub const RAIL_BUTTON: f32 = 36.;
+    pub const TOP_BAR_HEIGHT: f32 = 48.;
+    pub const COMMAND_BAR_HEIGHT: f32 = 44.;
+    pub const CONTROL_HEIGHT: f32 = 30.;
+    pub const SEARCH_WIDTH: f32 = 520.;
+    pub const AVATAR: f32 = 32.;
+    pub const UNREAD_BAR: f32 = 3.;
+    pub const TITLE: f32 = 18.;
+    pub const HEADING: f32 = 15.;
 }
 
 /// Metrics are theme-independent for now; only the palette changes.
 struct Metrics;
 
 impl Metrics {
-    // A stack rather than one name: gpui falls through to the next family it
-    // can load, and these differ per platform.
-    const FONT: &'static str = "SF Pro Text";
-    // Monaco, because it is *there*. SF Mono ships with Xcode and Terminal
-    // rather than with macOS, and JetBrains Mono is a download — naming either
-    // one gets you whatever the text system falls back to, which is a
-    // proportional face, silently. This machine had exactly that: a `mono_font`
-    // of "SF Mono" that nothing was ever rendering.
-    #[cfg(target_os = "macos")]
-    fn mono() -> &'static str {
-        "Monaco"
+    /// Segoe UI on Windows, the variable cut where it is installed (Windows 11
+    /// and later); the system's face elsewhere.
+    fn font() -> &'static str {
+        if cfg!(windows) {
+            if windows_font_installed("SegUIVar.ttf") {
+                "Segoe UI Variable Text"
+            } else {
+                "Segoe UI"
+            }
+        } else if cfg!(target_os = "macos") {
+            "SF Pro Text"
+        } else {
+            "sans-serif"
+        }
     }
 
-    // Everywhere else there is no one answer, so it is whichever of these the
-    // machine turned out to have. See [`find_mono_font`].
-    #[cfg(not(target_os = "macos"))]
+    // Monaco on a Mac, because it is *there*. SF Mono ships with Xcode and
+    // Terminal rather than with macOS, and naming a face that is not installed
+    // gets a proportional one without a word said about it.
     fn mono() -> &'static str {
-        MONO.get().copied().unwrap_or(MONO_FONTS[0])
+        if cfg!(target_os = "macos") {
+            "Monaco"
+        } else if cfg!(windows) {
+            if windows_font_installed("CascadiaMono.ttf") { "Cascadia Mono" } else { "Consolas" }
+        } else {
+            "monospace"
+        }
     }
 
     const TEXT: Pixels = px(13.);
-    const SMALL: Pixels = px(11.);
+    const SMALL: Pixels = px(11.5);
+}
+
+fn windows_font_installed(file: &str) -> bool {
+    let windows = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
+    std::path::Path::new(&windows).join("Fonts").join(file).exists()
 }
 
 impl Theme {
@@ -200,40 +239,38 @@ impl Theme {
             is_light: true,
 
             background: rgb(0xffffff).into(),
-            panel: rgb(0xf6f7f9).into(),
+            panel: rgb(0xf5f5f5).into(),
             elevated: rgb(0xffffff).into(),
-            border: rgb(0xdfe3e8).into(),
-            border_subtle: rgb(0xedf0f3).into(),
-            scrim: rgba(0x1f232833).into(),
+            border: rgb(0xd1d1d1).into(),
+            border_subtle: rgb(0xe4e4e4).into(),
+            scrim: rgba(0x00000033).into(),
 
-            text: rgb(0x1f2328).into(),
-            text_muted: rgb(0x5c636b).into(),
-            text_faint: rgb(0x8b939c).into(),
+            text: rgb(0x242424).into(),
+            text_muted: rgb(0x5a5a5a).into(),
+            text_faint: rgb(0x707070).into(),
             text_on_accent: rgb(0xffffff).into(),
 
-            accent: rgb(0x2f6feb).into(),
-            accent_muted: rgba(0x2f6feb40).into(),
+            accent: rgb(0x0f6cbd).into(),
+            accent_muted: rgba(0x0f6cbd40).into(),
             // The light theme keeps the blue: near-white on white is nothing.
-            count: rgb(0x2f6feb).into(),
-            focus_ring: rgb(0x2f6feb).into(),
-            divider_active: rgb(0x2f6feb).into(),
-            divider_hover: rgba(0x2f6feb40).into(),
-            selected: rgba(0x2f6feb1f).into(),
-            selected_inactive: rgba(0x1f23280d).into(),
-            hover: rgba(0x1f23280a).into(),
+            count: rgb(0x0f6cbd).into(),
+            focus_ring: rgb(0x0f6cbd).into(),
+            divider_active: rgb(0x0f6cbd).into(),
+            divider_hover: rgba(0x0f6cbd40).into(),
+            selected: rgb(0xe0e0e0).into(),
+            selected_inactive: rgb(0xe8e8e8).into(),
+            hover: rgba(0x0000000a).into(),
             // The theme's own blue, opaque rather than a tint: a selection is
             // painted over a field whose background is not always the window's,
             // and a tint would come out a different colour in each of them.
             text_selection: rgb(0xaec7f7).into(),
 
-            scrollbar: rgba(0x1f232859).into(),
-            scrollbar_hover: rgba(0x1f232890).into(),
+            
 
             green: rgb(0x1a7f37).into(),
             yellow: rgb(0x9a6700).into(),
             red: rgb(0xcf222e).into(),
 
-            // Dark enough to carry white text in the 28px avatar chip.
             avatars: [
                 rgb(0x2f6feb).into(),
                 rgb(0x1a7f37).into(),
@@ -245,10 +282,44 @@ impl Theme {
                 rgb(0x6e7781).into(),
             ],
 
-            font: Metrics::FONT,
+            font: Metrics::font(),
             mono_font: Metrics::mono(),
             text_size: Metrics::TEXT,
             small_text_size: Metrics::SMALL,
+            canvas: rgb(0xf5f5f5).into(),
+            rail: rgb(0xf0f0f0).into(),
+            unread: rgb(0x0f6cbd).into(),
+
+            primary: rgb(0x0f6cbd).into(),
+            primary_hover: rgb(0x115ea3).into(),
+            on_primary: rgb(0xffffff).into(),
+            link: rgb(0x231de1).into(),
+            surround: rgb(0xfafafa).into(),
+            band: rgb(0xf5f5f5).into(),
+            strip: rgb(0xf5f5f5).into(),
+            folder_selected: rgb(0xe6e6e6).into(),
+            preview: rgb(0x707070).into(),
+            preview_selected: rgb(0x595959).into(),
+            accent_selected: rgb(0x0b5a9e).into(),
+
+            icon_archive: rgb(0x237b4b).into(),
+            icon_junk: rgb(0x8a5d00).into(),
+            icon_flag: rgb(0xb4424c).into(),
+            icon_reply: rgb(0x8b3d99).into(),
+            icon_forward: rgb(0x0f6cbd).into(),
+
+            senders: pairs([
+                (0xdecca4, 0x655523),
+                (0xd6d6d6, 0x404040),
+                (0xa6e0e2, 0x1b626a),
+                (0xf8e3ae, 0x6b4e00),
+                (0xebe4b0, 0x5e5200),
+                (0xc6cffa, 0x474c83),
+                (0xe3ccf2, 0x5b2f7a),
+                (0xc3e8c9, 0x1f5c2e),
+                (0xf6cace, 0x8a2630),
+                (0xf7cbe3, 0x8a2461),
+            ]),
         }
     }
 
@@ -259,27 +330,27 @@ impl Theme {
             id: ThemeId::Dark,
             is_light: false,
 
-            background: rgb(0x1c1d1f).into(),
-            panel: rgb(0x161719).into(),
-            elevated: rgb(0x232427).into(),
-            border: rgb(0x303235).into(),
-            border_subtle: rgb(0x252629).into(),
+            background: rgb(0x292929).into(),
+            panel: rgb(0x141414).into(),
+            elevated: rgb(0x2e2e2e).into(),
+            border: rgb(0x4a4a4a).into(),
+            border_subtle: rgb(0x3d3d3d).into(),
             scrim: rgba(0x00000073).into(),
 
-            text: rgb(0xe3e4e6).into(),
-            text_muted: rgb(0xa0a3a8).into(),
-            text_faint: rgb(0x6f7378).into(),
-            text_on_accent: rgb(0x14161a).into(),
+            text: rgb(0xffffff).into(),
+            text_muted: rgb(0xd6d6d6).into(),
+            text_faint: rgb(0xa0a0a0).into(),
+            text_on_accent: rgb(0x000000).into(),
 
-            accent: rgb(0xffffff).into(),
-            accent_muted: rgba(0xffffff60).into(),
-            count: rgb(0xe3e4e6).into(),
+            accent: rgb(0x479ef5).into(),
+            accent_muted: rgba(0x479ef560).into(),
+            count: rgb(0x479ef5).into(),
             focus_ring: rgb(0xffffff).into(),
-            divider_active: rgb(0x333333).into(),
-            divider_hover: rgba(0x33333359).into(),
-            selected: rgb(0x333333).into(),
-            selected_inactive: rgba(0xffffff0f).into(),
-            hover: rgba(0xffffff0d).into(),
+            divider_active: rgb(0x4a4a4c).into(),
+            divider_hover: rgba(0x4a4a4c80).into(),
+            selected: rgb(0x3d3d3d).into(),
+            selected_inactive: rgb(0x383838).into(),
+            hover: rgba(0xffffff10).into(),
             // The one place this theme spends chroma on something that is not
             // a status: a neutral fill dark enough to read near-white text on
             // would be a hole punched in the surface, and one light enough to
@@ -287,8 +358,7 @@ impl Theme {
             // carrying meaning — it is the thing the next keystroke replaces.
             text_selection: rgb(0x36507a).into(),
 
-            scrollbar: rgba(0xffffff59).into(),
-            scrollbar_hover: rgba(0xffffff96).into(),
+            
 
             green: rgb(0x7ec699).into(),
             yellow: rgb(0xe0c084).into(),
@@ -305,14 +375,67 @@ impl Theme {
                 rgb(0x9a9ea6).into(),
             ],
 
-            font: Metrics::FONT,
+            font: Metrics::font(),
             mono_font: Metrics::mono(),
             text_size: Metrics::TEXT,
             small_text_size: Metrics::SMALL,
+            canvas: rgb(0x141414).into(),
+            rail: rgb(0x0a0a0a).into(),
+            unread: rgb(0x479ef5).into(),
+
+            primary: rgb(0x0f5ea1).into(),
+            primary_hover: rgb(0x1a6fb5).into(),
+            on_primary: rgb(0xffffff).into(),
+            link: rgb(0xc58cdb).into(),
+            surround: rgb(0x1f1f1f).into(),
+            band: rgb(0x181818).into(),
+            strip: rgb(0x141414).into(),
+            folder_selected: rgb(0x333333).into(),
+            preview: rgb(0xa0a0a0).into(),
+            preview_selected: rgb(0xb8b8b8).into(),
+            accent_selected: rgb(0x74b6f7).into(),
+
+            icon_archive: rgb(0x5fbe7d).into(),
+            icon_junk: rgb(0xb88103).into(),
+            icon_flag: rgb(0xc4616a).into(),
+            icon_reply: rgb(0xb06fbd).into(),
+            icon_forward: rgb(0x2190df).into(),
+
+            senders: pairs([
+                (0x553e08, 0xd5c490),
+                (0x434240, 0xd2d2d2),
+                (0x036c70, 0xb5eef1),
+                (0x835907, 0xf9e9bc),
+                (0x6a5800, 0xebe19a),
+                (0x2d3a80, 0xc7d5ef),
+                (0x4e2a66, 0xe0c6f0),
+                (0x1f5c2e, 0xbde8c5),
+                (0x7a2730, 0xf4c4c9),
+                (0x7a2757, 0xf5c6e0),
+            ]),
         }
     }
 
-    /// Picks a stable avatar color for a sender.
+    /// A sender's avatar colours, the same ones every time for one sender.
+    pub fn sender(&self, seed: u32) -> (Hsla, Hsla) {
+        self.senders[(seed % self.senders.len() as u32) as usize]
+    }
+
+    /// The fill and letters of the round badge for a sender shown as `name`.
+    ///
+    /// By the first word of the name, which is all a conversation's row has of
+    /// each participant, so a person is one colour in every row and over their
+    /// message.
+    pub fn badge(&self, name: &str) -> (Hsla, Hsla) {
+        let first = name.split(|c: char| !c.is_alphanumeric()).find(|word| !word.is_empty()).unwrap_or(name);
+        let seed = spool_core::Address::new("", first).color_seed();
+        // Folded, because short names' hashes bunch in the low digits the
+        // choice of pair goes by.
+        self.sender(seed ^ (seed >> 16))
+    }
+
+    /// A stable colour for something small that carries no text: a tag's or
+    /// a stage's dot.
     pub fn avatar(&self, seed: u32) -> Hsla {
         self.avatars[(seed % self.avatars.len() as u32) as usize]
     }
@@ -324,10 +447,20 @@ impl Theme {
     }
 }
 
-/// The active theme, held as a gpui global.
+/// The active theme, held as a global.
 pub struct ActiveTheme(pub Theme);
 
-impl Global for ActiveTheme {}
+impl ActiveTheme {
+    /// What the native text fields draw with under this theme.
+    pub fn field_colors(&self) -> crate::ui::FieldColors {
+        crate::ui::FieldColors {
+            placeholder: self.0.text_faint,
+            caret: self.0.text,
+            selection: self.0.text_selection,
+            dark: self.0.background.l < 0.5,
+        }
+    }
+}
 
 /// A colour the sender asked for, adapted to the surface it landed on.
 ///
@@ -356,7 +489,7 @@ pub fn readable_on_fill(color: html::Rgba, fill: Hsla) -> Hsla {
 }
 
 fn adjusted(color: html::Rgba, on: Hsla, target: f32) -> Hsla {
-    let mut adapted: Hsla = gpui::Rgba {
+    let mut adapted: Hsla = Rgba {
         r: color.r as f32 / 255.,
         g: color.g as f32 / 255.,
         b: color.b as f32 / 255.,
@@ -393,7 +526,7 @@ fn adjusted(color: html::Rgba, on: Hsla, target: f32) -> Hsla {
 /// punch a hole in it.
 pub fn fill(color: html::Rgba, over: Hsla) -> Hsla {
     let alpha = color.a as f32 / 255.;
-    let sender: Hsla = gpui::Rgba {
+    let sender: Hsla = Rgba {
         r: color.r as f32 / 255.,
         g: color.g as f32 / 255.,
         b: color.b as f32 / 255.,
@@ -405,8 +538,8 @@ pub fn fill(color: html::Rgba, over: Hsla) -> Hsla {
         return sender;
     }
 
-    let (front, back) = (gpui::Rgba::from(sender), gpui::Rgba::from(over));
-    gpui::Rgba {
+    let (front, back) = (Rgba::from(sender), Rgba::from(over));
+    Rgba {
         r: front.r * alpha + back.r * (1. - alpha),
         g: front.g * alpha + back.g * (1. - alpha),
         b: front.b * alpha + back.b * (1. - alpha),
@@ -428,7 +561,7 @@ pub fn on_fill(fill: Hsla) -> Hsla {
 /// Relative luminance, per WCAG: the amount of light a colour puts out, which
 /// is what contrast is actually a ratio of.
 fn luminance(color: Hsla) -> f32 {
-    let rgba = gpui::Rgba::from(color);
+    let rgba = Rgba::from(color);
     let channel = |c: f32| {
         if c <= 0.03928 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
     };
@@ -469,7 +602,7 @@ mod tests {
         let adapted = readable(green, dark.background);
         assert!(contrast(adapted, dark.background) >= 4.5);
         // The hue survives — a green badge stays green.
-        let raw: Hsla = gpui::Rgba { r: 0.29, g: 0.66, b: 0.4, a: 1. }.into();
+        let raw: Hsla = Rgba { r: 0.29, g: 0.66, b: 0.4, a: 1. }.into();
         assert!((adapted.h - raw.h).abs() < 0.05, "{adapted:?} drifted from {raw:?}");
     }
 
@@ -653,20 +786,19 @@ mod tests {
     }
 
     #[test]
-    fn dark_themes_count_in_white_and_the_light_theme_does_not() {
-        // The point of splitting these off from the accent. Inverting it —
-        // near-white on the light theme — would make counts invisible, which
-        // is the failure this guards.
+    fn counts_are_unread_blue_and_the_dark_ring_is_neutral() {
+        // A count in the folder pane is unread state, so it takes the unread
+        // colour; near-white on the light theme would make it invisible,
+        // which is the failure this guards.
         for id in ThemeId::ALL {
             let theme = Theme::new(id);
+            assert_eq!(theme.count, theme.unread, "{}", id.name());
             if theme.is_light {
                 assert_eq!(theme.count, theme.accent, "{}", id.name());
                 assert_eq!(theme.focus_ring, theme.accent, "{}", id.name());
                 assert_eq!(theme.divider_active, theme.accent, "{}", id.name());
             } else {
-                assert_eq!(theme.count, theme.text, "{} counts in its own white", id.name());
-                // Neutral, not equal to the text: the ring is a brighter white
-                // than the text, and the divider a quiet grey.
+                // Neutral: the ring is white and the divider a quiet grey.
                 for (name, color) in
                     [("focus ring", theme.focus_ring), ("divider", theme.divider_active)]
                 {
@@ -703,6 +835,55 @@ mod tests {
             assert_eq!(theme.avatar(11), theme.avatar(11 + 8));
             assert_eq!(theme.avatar(3), theme.avatars[3]);
             assert_eq!(theme.account_color(9), theme.avatars[1]);
+        }
+    }
+
+    #[test]
+    fn a_senders_avatar_is_stable_and_its_letters_readable() {
+        for id in ThemeId::ALL {
+            let theme = Theme::new(id);
+            let distinct: std::collections::HashSet<String> =
+                theme.senders.iter().map(|pair| format!("{pair:?}")).collect();
+            assert_eq!(distinct.len(), theme.senders.len(), "{}: two pairs alike", id.name());
+            assert_eq!(theme.sender(13), theme.sender(3));
+            for (fill, ink) in theme.senders {
+                let ratio = contrast(ink, fill);
+                assert!(ratio >= 4.5, "{}: {ink:?} on {fill:?} is {ratio:.1}:1", id.name());
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_read_on_each_surface_has_the_contrast_to_be_read() {
+        for id in ThemeId::ALL {
+            let t = Theme::new(id);
+            for (name, ink, surface) in [
+                ("text on a row", t.text, t.background),
+                ("text on the folder pane", t.text, t.panel),
+                ("preview on a row", t.preview, t.background),
+                ("preview on the selected row", t.preview_selected, t.selected),
+                ("unread on a row", t.accent, t.background),
+                ("unread on the selected row", t.accent_selected, t.selected),
+                ("count on the folder pane", t.count, t.panel),
+                ("the primary button", t.on_primary, t.primary),
+                ("a link", t.link, t.background),
+            ] {
+                let ratio = contrast(ink, surface);
+                assert!(ratio >= 4.5, "{}: {name} is only {ratio:.2}:1", id.name());
+            }
+        }
+    }
+
+    #[test]
+    fn surfaces_are_neutral_greys() {
+        for id in ThemeId::ALL {
+            let t = Theme::new(id);
+            for surface in [
+                t.background, t.panel, t.elevated, t.canvas, t.rail, t.surround, t.band,
+                t.strip, t.selected, t.selected_inactive, t.folder_selected,
+            ] {
+                assert!(surface.s < 0.01, "{}: {surface:?} is tinted", id.name());
+            }
         }
     }
 

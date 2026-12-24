@@ -486,9 +486,7 @@ impl AccountConfig {
     /// over whatever the app happened to store.
     pub fn resolve_password(&self) -> Result<String> {
         if let Some(command) = &self.password_command {
-            let output = std::process::Command::new("sh")
-                .arg("-c")
-                .arg(command)
+            let output = shell(command)
                 .output()
                 .with_context(|| format!("running password_command for {}", self.email))?;
 
@@ -757,6 +755,31 @@ impl Provider {
     }
 }
 
+/// A command line, for the system's own shell to run.
+#[cfg(not(windows))]
+fn shell(command: &str) -> std::process::Command {
+    let mut shell = std::process::Command::new("sh");
+    shell.arg("-c").arg(command);
+    shell
+}
+
+/// `cmd` on Windows, which has no `sh`.
+///
+/// The line goes over as it was written: `cmd` does not undo the quoting Rust
+/// would add. No window, or a console would flash up at every sync.
+#[cfg(windows)]
+fn shell(command: &str) -> std::process::Command {
+    use std::os::windows::process::CommandExt as _;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    let mut shell = std::process::Command::new("cmd");
+    // One piece, because Rust puts a space between two, and a space before the
+    // closing quote would end up on the end of the password.
+    shell.raw_arg(format!("/D /S /C \"{command}\""));
+    shell.creation_flags(CREATE_NO_WINDOW);
+    shell
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -968,7 +991,11 @@ mod tests {
         assert_eq!(from_env.resolve_password().unwrap(), "from-env", "env beats literal");
 
         let command = AccountConfig {
-            password_command: Some("printf 'from-command\\n'".into()),
+            password_command: Some(if cfg!(windows) {
+                "echo from-command".into()
+            } else {
+                "printf 'from-command\\n'".into()
+            }),
             ..from_env.clone()
         };
         assert_eq!(
@@ -981,7 +1008,11 @@ mod tests {
     #[test]
     fn a_failing_password_command_reports_why() {
         let account = AccountConfig {
-            password_command: Some("echo 'no such item' >&2; exit 44".into()),
+            password_command: Some(if cfg!(windows) {
+                "echo no such item>&2& exit 44".into()
+            } else {
+                "echo 'no such item' >&2; exit 44".into()
+            }),
             ..base()
         };
 

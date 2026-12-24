@@ -278,7 +278,7 @@ pub fn populate_with_progress(
         // Some of the new conversations arrive from a list, so the reader's
         // unsubscribe button has something to show up on. Chosen from the
         // sequence number rather than the generator: another draw would shift
-        // every message after it, and the benchmarks compare corpora.
+        // every message after it, and the same seed should give the same mailbox.
         let list_unsubscribe = match !outgoing && reply_to.is_none() && seq % 5 == 0 {
             true => ListUnsubscribe::Offered {
                 header: format!(

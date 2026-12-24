@@ -1,4 +1,4 @@
-spool — an email client built on gpui, the framework Zed is written in
+spool — an email client drawn with Longbridge's Native Shell
 
 USAGE
     spool [options] [mailto:...]
@@ -8,7 +8,6 @@ USAGE
 OPTIONS
     --db <path>       open a specific store (default: ~/.local/share/spool/mail.db)
     --demo <count>    generate a synthetic mailbox of <count> messages and open it
-    --bench <count>   measure ingest and query speed, print the numbers, exit
     --write-config    create an example ~/.config/spool/accounts.toml
                       (or just press cmd-, and use Settings > Accounts)
     --clients         open Clients beside the mailbox

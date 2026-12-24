@@ -14,9 +14,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use gpui::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable, SharedString, Subscription, Task,
-    UniformListScrollHandle, Window, WindowBounds, div, prelude::*, px,
+use nsh_core::element::Signal;
+
+use crate::ui::prelude::*;
+use crate::ui::{
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, ListHandle, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollStrategy, SharedString,
+    Hsla, Subscription, Task, Window, app_signal, div, pane, panes, px,
 };
 use spool_core::{Account, Envelope, Flags, Mailbox, MailboxId, MailboxRole, MessageId, html};
 use anyhow::Context as _;
@@ -27,7 +31,7 @@ use crate::{
     activity::{Activities, ActivityKind},
     actions::*,
     folder_ui::{FolderAction, FolderPrompt},
-    frame,
+    i18n::{tr, trf, trn},
     images::{Embedded, ImageStore, Remote},
     menus::CloseWindow,
     palette::{Destination, PaletteMode, PaletteState},
@@ -36,7 +40,7 @@ use crate::{
     settings::{Settings, WindowState},
     settings_ui::SettingsState,
     text_input::{InputChanged, TextInput},
-    theme::{ActiveTheme, Theme, ThemeAccess, ThemeId},
+    theme::{ActiveTheme, Theme, ThemeAccess, ThemeId, tokens},
     update::{Stage, UpdateState},
 };
 
@@ -51,10 +55,10 @@ pub(crate) const LIST_LIMIT: usize = 200_000;
 const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// What the search box says it will search.
-const MAIL_SEARCH_PROMPT: &str = "Search all mail \u{2014} try from: or is:unread";
+fn mail_search_prompt() -> &'static str {
+    tr("Search all mail \u{2014} try from: or is:unread")
+}
 
-/// What the search box says when the window is too narrow for the sentence.
-const SHORT_SEARCH_PROMPT: &str = "Search";
 
 /// How long a message has to stay in the reader before it counts as read.
 ///
@@ -87,7 +91,7 @@ const UNDO_DEPTH: usize = 32;
 /// mailbox rather than with the screen.
 #[derive(Debug, Clone)]
 pub struct DraggedMessages {
-    pub ids: std::rc::Rc<Vec<MessageId>>,
+    pub ids: Arc<Vec<MessageId>>,
     /// What the thing under the cursor says.
     pub label: SharedString,
 }
@@ -130,10 +134,10 @@ pub enum Filter {
 impl Filter {
     pub fn label(self) -> &'static str {
         match self {
-            Filter::All => "All",
-            Filter::Unread => "Unread",
-            Filter::Flagged => "Flagged",
-            Filter::Priority => "Priority",
+            Filter::All => tr("All"),
+            Filter::Unread => tr("Unread"),
+            Filter::Flagged => tr("Flagged"),
+            Filter::Priority => tr("Priority"),
         }
     }
 
@@ -162,8 +166,8 @@ impl SortOrder {
     /// The header chip's label: the column, and the way it currently runs.
     pub fn label(self) -> &'static str {
         match self {
-            SortOrder::Newest => "Date \u{2193}",
-            SortOrder::Oldest => "Date \u{2191}",
+            SortOrder::Newest => tr("Date \u{2193}"),
+            SortOrder::Oldest => tr("Date \u{2191}"),
         }
     }
 
@@ -189,7 +193,7 @@ pub enum Divider {
 pub struct Drag {
     pub divider: Divider,
     /// Pointer x when the drag began.
-    start_x: gpui::Pixels,
+    start_x: Pixels,
     /// The pane's width when the drag began, so the pane follows the pointer
     /// exactly rather than drifting by the offset within the divider.
     start_width: f32,
@@ -312,9 +316,6 @@ pub struct Workspace {
     /// chip that still answers during it invites the second press that starts
     /// a second download of the same file.
     pub(crate) attachment_progress: HashMap<(MessageId, usize), AttachmentLoad>,
-    /// An attachment chip the mouse went down on, and where: the start of
-    /// what may become a drag out to Finder.
-    pub(crate) attachment_press: Option<AttachmentPress>,
     /// Numbers the claims, so a finishing one cannot clear a newer one.
     next_attachment_claim: u64,
     /// What the last-touched attachment chip is saying, if anything.
@@ -369,12 +370,14 @@ pub struct Workspace {
     /// Empty is the common case and means "just the cursor's message", so
     /// nothing has to be marked for the single-message actions to work.
     pub marked: std::collections::HashSet<MessageId>,
+    /// What a drag of a marked row carries; see [`Workspace::drag_payload`].
+    pub(crate) drag_selection: Arc<Vec<MessageId>>,
     /// Where a shift-range started.
     anchor: Option<usize>,
-    pub list_scroll: UniformListScrollHandle,
-    /// The reader's conversation view, laid out as it scrolls. See
+    pub list_scroll: ListHandle,
+    /// The reader's conversation view, to move it from outside. See
     /// `render_reader`.
-    pub(crate) reader_list: gpui::ListState,
+    pub(crate) reader_list: ListHandle,
     /// Which conversation `reader_list` was last reset for: the message
     /// opened, and how many there were.
     pub(crate) reader_list_key: std::cell::Cell<Option<(MessageId, usize)>>,
@@ -396,26 +399,22 @@ pub struct Workspace {
     ///
     /// Held so a second reply to the same message can bring the first forward,
     /// and so every draft can be written out when the app quits.
-    pub composers: Vec<gpui::WindowHandle<crate::compose::Composer>>,
+    pub composers: Vec<crate::ui::WindowHandle<crate::compose::Composer>>,
     /// What was left unsent when the app last closed, waiting for the next
     /// composer to pick it up.
     ///
     /// Not opened at launch: a half-written message is something you left, and
     /// a window for it appearing over everything on start-up is not a greeting.
     pub restored_draft: Option<(i64, spool_core::draft::Draft)>,
+    /// The account another is being dragged over, and the folder mail is.
+    pub drop_account: Option<String>,
+    pub drop_folder: Option<spool_core::MailboxId>,
     /// The divider being dragged, with where the drag started.
     ///
     /// Held on the workspace rather than the divider element because the
     /// pointer leaves the divider almost immediately — the move events that
     /// matter arrive on the root.
     pub dragging: Option<Drag>,
-    /// How far below the top of the scrollbar thumb it was grabbed, while the
-    /// message list's scrollbar is being dragged.
-    ///
-    /// On the workspace for the reason [`Workspace::dragging`] is: a
-    /// seven-pixel thumb is not somewhere the pointer stays, so the move
-    /// events that matter arrive on the root.
-    pub scroll_drag: Option<f32>,
     pub palette: Option<PaletteState>,
     /// The folder being created, renamed or deleted, and the question on
     /// screen about it.
@@ -441,21 +440,11 @@ pub struct Workspace {
     pub settings_ui: Option<SettingsState>,
     /// The settings window, so a second ⌘, brings it forward rather than
     /// opening a rival copy of the same state.
-    pub settings_window: Option<gpui::WindowHandle<crate::settings_window::SettingsWindow>>,
+    pub settings_window: Option<crate::ui::WindowHandle<crate::settings_window::SettingsWindow>>,
     /// The About window, so asking for it again brings it forward.
-    pub about_window: Option<gpui::WindowHandle<crate::about_window::AboutWindow>>,
+    pub about_window: Option<crate::ui::WindowHandle<crate::about_window::AboutWindow>>,
     pub sidebar_visible: bool,
 
-    /// The web view HTML mail is shown in, on the platform that has one.
-    ///
-    /// Built once with the window, because a native subview belongs to a
-    /// window rather than to a frame. `None` where the platform has no web
-    /// view, and the block renderer carries the message instead.
-    #[cfg(target_os = "macos")]
-    pub web_view: Option<crate::webview::SharedWebView>,
-    /// Where making the web view has got to. See `ensure_web_view`.
-    #[cfg(target_os = "macos")]
-    web_view_state: WebViewState,
     /// Whether a message list has landed since launch.
     list_landed: bool,
 
@@ -573,7 +562,30 @@ pub struct Workspace {
     /// verdict and replies.
     pub(crate) priority: crate::priority::Priority,
     pub(crate) follow_ups: crate::follow_up::FollowUps,
+    /// What the window's own surface is painted with. The one part of the
+    /// view that is bound rather than drawn: it is outside every pane.
+    look: Signal<Look>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// The colors and type everything in the main window starts from.
+#[derive(Clone, Copy, PartialEq)]
+struct Look {
+    canvas: Hsla,
+    text: Hsla,
+    font: &'static str,
+    size: Pixels,
+}
+
+impl Look {
+    fn of(theme: &Theme) -> Self {
+        Self {
+            canvas: theme.canvas,
+            text: theme.text,
+            font: theme.font,
+            size: theme.text_size,
+        }
+    }
 }
 
 impl Workspace {
@@ -586,9 +598,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Self {
         let search = cx.new(|cx| {
-            let mut input = TextInput::new(MAIL_SEARCH_PROMPT, cx);
-            input.set_short_placeholder(SHORT_SEARCH_PROMPT);
-            input
+            TextInput::new(mail_search_prompt(), cx)
         });
 
         // Re-query as the user types. Search is fast enough that debouncing it
@@ -598,7 +608,11 @@ impl Workspace {
             this.selected = 0;
             this.chosen = None;
             this.reload(cx);
+            // The field's own clear button.
+            cx.notify_panes(panes::TOP);
         });
+        search.update(cx, |_, cx| cx.shown_in_pane(panes::TOP));
+        window.draw_in_panes();
 
         let list_focus = cx.focus_handle();
         window.focus(&list_focus);
@@ -627,7 +641,6 @@ impl Workspace {
             sync_flow: crate::sync_flow::SyncFlow::default(),
             selection_moved_at: Instant::now(),
             attachment_progress: HashMap::new(),
-            attachment_press: None,
             next_attachment_claim: 0,
             toast: None,
             toast_task: None,
@@ -650,9 +663,10 @@ impl Workspace {
             selected: 0,
             chosen: None,
             marked: std::collections::HashSet::new(),
+            drag_selection: Arc::default(),
             anchor: None,
-            list_scroll: UniformListScrollHandle::new(),
-            reader_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(600.)),
+            list_scroll: ListHandle::new(),
+            reader_list: ListHandle::new(),
             reader_list_key: std::cell::Cell::new(None),
             open: None,
             thread_view: false,
@@ -668,8 +682,9 @@ impl Workspace {
             },
             composers: Vec::new(),
             restored_draft: None,
+            drop_account: None,
+            drop_folder: None,
             dragging: None,
-            scroll_drag: None,
             palette: None,
             folder_prompt: None,
             folder_menu: None,
@@ -679,11 +694,6 @@ impl Workspace {
             settings_window: None,
             about_window: None,
             sidebar_visible: true,
-            // Made once the first list is on screen: see `ensure_web_view`.
-            #[cfg(target_os = "macos")]
-            web_view: None,
-            #[cfg(target_os = "macos")]
-            web_view_state: WebViewState::NotYet,
             list_landed: false,
             status: String::new(),
             activities: Activities::default(),
@@ -718,6 +728,7 @@ impl Workspace {
             switching: None,
             priority: Default::default(),
             follow_ups: Default::default(),
+            look: app_signal(Look::of(cx.theme())),
             extensions: crate::extensions::Host::open(extensions_root, store_for_extensions),
             extensions_task: None,
             extension_switches: HashMap::new(),
@@ -821,7 +832,7 @@ impl Workspace {
                 // sixty times a second to the same value.
                 crate::badge::set(&self.mailboxes);
             }
-            (Err(e), _) | (_, Err(e)) => self.status = format!("Could not read folders: {e}"),
+            (Err(e), _) | (_, Err(e)) => self.status = trf("Could not read folders: {e}", &[("e", &e)]),
         }
     }
 
@@ -892,12 +903,19 @@ impl Workspace {
             this.update(cx, |this, cx| {
                 this.folder_counts_pending = false;
                 if let (Ok(accounts), Ok(mailboxes)) = loaded {
+                    // Counts only, or folders that came or went: the list and
+                    // the reader care about the second.
+                    let same = accounts.len() == this.accounts.len()
+                        && mailboxes.len() == this.mailboxes.len();
                     this.accounts = accounts;
                     this.mailboxes = mailboxes;
                     crate::badge::set(&this.mailboxes);
                     this.leave_hidden_scope(cx);
                     this.load_follow_ups(cx);
-                    cx.notify();
+                    match same {
+                        true => cx.notify_panes(FOLDER_COUNTS),
+                        false => cx.notify(),
+                    }
                 }
             })
             .ok();
@@ -948,6 +966,7 @@ impl Workspace {
         // has done the narrowing — and two passes over it cost more than one:
         // measured at 250,000 messages, a search went from 131ms to 153ms.
         let asked = (scope, query.clone(), grouped);
+        let asked_is_search = query.is_search();
         let page_first = (self.envelopes.is_empty() || self.landed_query.as_ref() != Some(&asked))
             && !matches!(&query, Query::Text(text) if !text.trim().is_empty())
             && self.sort != SortOrder::Oldest
@@ -1062,7 +1081,7 @@ impl Workspace {
                     }
                     Err(e) => {
                         this.envelopes.clear();
-                        this.status = format!("Query failed: {e}");
+                        this.status = trf("Query failed: {e}", &[("e", &e)]);
                     }
                 }
                 // `Landed`, and this is the line the whole distinction
@@ -1074,7 +1093,10 @@ impl Workspace {
                 // against a cache. Costs nothing at all when nothing is
                 // installed, and nothing after the first pass over a page.
                 this.decorate_messages(cx);
-                cx.notify();
+                match asked_is_search {
+                    true => cx.notify_panes(OPEN_MESSAGE | panes::LIST),
+                    false => cx.notify(),
+                }
             })
             .ok();
 
@@ -1165,7 +1187,7 @@ impl Workspace {
         self.anchor = Some(anchor);
         self.selected = index;
         self.chosen = self.envelopes.get(index).map(|e| e.id);
-        self.list_scroll.scroll_to_item(index, gpui::ScrollStrategy::Top);
+        self.list_scroll.scroll_to_item(index, ScrollStrategy::Top);
 
         self.sync_open_message(Showing::Chosen, cx);
         cx.notify();
@@ -1185,37 +1207,6 @@ impl Workspace {
 
     /// Makes the web view, once, on the frame after the first message list.
     ///
-    /// The first `WKWebView` in a process brings WebKit's helper services up
-    /// with it: about 45ms on an M1, all of it on the main thread. Made with
-    /// the window, that was 45ms in front of the window appearing; made on the
-    /// frame after it, it still held up the list, whose query cannot start
-    /// until the main thread is free to hand it off. After the list, nobody is
-    /// waiting on it — and a body takes a trip to the store before it needs
-    /// one. Until then an HTML message waits on a blank reader rather than
-    /// drawing as blocks and jumping a frame later.
-    #[cfg(target_os = "macos")]
-    fn ensure_web_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.web_view_state != WebViewState::NotYet || !self.list_landed {
-            return;
-        }
-        self.web_view_state = WebViewState::Coming;
-        cx.on_next_frame(window, |this, window, cx| {
-            let started = Instant::now();
-            this.web_view = crate::webview::WebView::new(window);
-            // Made or failed, either way final: a failure falls back to the
-            // block renderer, which is what a machine without one gets.
-            this.web_view_state = WebViewState::Made;
-            log::debug!("web view ready in {:?}", started.elapsed());
-            cx.notify();
-        });
-    }
-
-    /// Whether an HTML message is waiting for the web view to exist.
-    #[cfg(target_os = "macos")]
-    pub(crate) fn web_view_pending(&self) -> bool {
-        self.web_view_state != WebViewState::Made
-    }
-
     /// Loads the body for whatever is selected, unless it is already open.
     /// Whether the reader should show the whole conversation.
     ///
@@ -1348,7 +1339,7 @@ impl Workspace {
                     this.fetch_remote_images(false, cx);
                 }
 
-                cx.notify();
+                cx.notify_panes(OPEN_MESSAGE);
             })
             .ok();
         }));
@@ -1358,20 +1349,27 @@ impl Workspace {
         if self.envelopes.is_empty() {
             return;
         }
+        let previous = self.selected_envelope().map(|e| e.id);
         self.selected = index.min(self.envelopes.len() - 1);
         self.chosen = self.selected_envelope().map(|e| e.id);
         // Moving without a modifier collapses the selection: the alternative
         // is a set that silently outlives the intent that built it.
         let was_multi_select = self.is_multi_select();
         self.clear_marks();
-        self.list_scroll.scroll_to_item(self.selected, gpui::ScrollStrategy::Top);
+        self.list_scroll.scroll_to_item(self.selected, ScrollStrategy::Top);
         self.sync_open_message(Showing::Chosen, cx);
         // Collapsing onto the message that was already open: it was never
         // put on the fuse while other rows were marked, so start it now.
         if was_multi_select && self.mark_read_task.is_none() {
             self.schedule_mark_read(cx);
         }
-        cx.notify();
+        if was_multi_select {
+            cx.notify();
+        } else {
+            // The row left and the row arrived at, and what shows the message.
+            cx.touch_rows([previous, self.chosen].into_iter().flatten().map(|id| id.0 as u64));
+            cx.notify_panes(OPEN_MESSAGE);
+        }
     }
 
     pub fn select_mailbox(&mut self, id: MailboxId, cx: &mut Context<Self>) {
@@ -1441,7 +1439,7 @@ impl Workspace {
         self.chosen = None;
         self.clear_marks();
         self.open = None;
-        self.list_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+        self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.reload(cx);
         self.load_follow_ups(cx);
     }
@@ -1493,16 +1491,13 @@ impl Workspace {
                 })
                 .await;
 
-            this.update(cx, |this, cx| {
-                this.refresh_folders_async(cx);
-                cx.notify();
-            })
-            .ok();
+            this.update(cx, |this, cx| this.refresh_folders_async(cx)).ok();
         })
         .detach();
 
         self.schedule_push(cx);
-        cx.notify();
+        cx.touch_rows([id.0 as u64]);
+        cx.notify_panes(OPEN_MESSAGE);
     }
 
     /// Removes rows from the list without a full reload, keeping the cursor
@@ -1534,7 +1529,7 @@ impl Workspace {
         // walks the cursor backwards a row at a time, and without this it
         // walks straight off the top of the viewport and keeps going: you are
         // then deleting mail you cannot see, from a list that looks still.
-        self.list_scroll.scroll_to_item(self.selected, gpui::ScrollStrategy::Top);
+        self.list_scroll.scroll_to_item(self.selected, ScrollStrategy::Top);
         self.open = None;
         // `Landed`. Archiving a message moves the cursor onto the next one,
         // which is a message the filing chose rather than the reader did.
@@ -1644,10 +1639,12 @@ impl Workspace {
 
             this.update(cx, |this, cx| {
                 if let (Ok(bytes), Ok(count)) = measured {
-                    this.status = format!(
-                        "{} messages in {}",
-                        crate::perf::format_count(count as usize),
-                        spool_core::format_size(bytes.min(u32::MAX as u64) as u32),
+                    this.status = trf(
+                        "{count} messages in {size}",
+                        &[
+                            ("count", &crate::i18n::grouped(count as usize)),
+                            ("size", &spool_core::format_size(bytes.min(u32::MAX as u64) as u32)),
+                        ],
                     );
                 }
                 cx.notify();
@@ -1788,12 +1785,12 @@ impl Workspace {
 
         self.status = match (read, count) {
             (_, 0) => return,
-            (true, 1) => "Marked read".into(),
-            (false, 1) => "Marked unread".into(),
-            (true, n) => format!("Marked {n} read"),
-            (false, n) => format!("Marked {n} unread"),
+            (true, 1) => tr("Marked read").into(),
+            (false, 1) => tr("Marked unread").into(),
+            (true, n) => trf("Marked {n} read", &[("n", &n)]),
+            (false, n) => trf("Marked {n} unread", &[("n", &n)]),
         };
-        cx.notify();
+        cx.notify_panes(panes::COMMAND | panes::STATUS | panes::OVERLAY);
     }
 
     /// Flips one flag over everything selected.
@@ -1825,23 +1822,23 @@ impl Workspace {
     }
 
     fn archive(&mut self, _: &Archive, _: &mut Window, cx: &mut Context<Self>) {
-        self.file_selection(MailboxRole::Archive, "Archived", Landing::Replacement, cx);
+        self.file_selection(MailboxRole::Archive, tr("Archived"), Landing::Replacement, cx);
     }
 
     fn mark_as_spam(&mut self, _: &MarkAsSpam, _: &mut Window, cx: &mut Context<Self>) {
-        self.file_selection(MailboxRole::Junk, "Marked as spam \u{2014}", Landing::Replacement, cx);
+        self.file_selection(MailboxRole::Junk, tr("Marked as spam \u{2014}"), Landing::Replacement, cx);
     }
 
     /// The inverse, which is the one that has to exist: a client that can only
     /// mark spam is a client whose mistakes are permanent.
     fn not_spam(&mut self, _: &NotSpam, _: &mut Window, cx: &mut Context<Self>) {
-        self.file_selection(MailboxRole::Inbox, "Moved to Inbox \u{2014}", Landing::Replacement, cx);
+        self.file_selection(MailboxRole::Inbox, tr("Moved to Inbox \u{2014}"), Landing::Replacement, cx);
     }
 
     /// Opens the palette as a folder picker for the selection.
     fn move_to_folder(&mut self, _: &MoveToFolder, window: &mut Window, cx: &mut Context<Self>) {
         if self.selection().is_empty() {
-            self.status = "Select a message first".into();
+            self.status = tr("Select a message first").into();
             cx.notify();
             return;
         }
@@ -1849,7 +1846,7 @@ impl Workspace {
             // Said here rather than as an empty picker: the reason is almost
             // always a selection spanning two accounts, and mail cannot cross
             // accounts.
-            self.status = "Nowhere to move these \u{2014} a selection cannot span accounts".into();
+            self.status = tr("Nowhere to move these \u{2014} a selection cannot span accounts").into();
             cx.notify();
             return;
         }
@@ -1882,7 +1879,7 @@ impl Workspace {
 
         self.apply_moves(
             moves,
-            &format!("Moved to {} \u{2014}", destination.name),
+            &trf("Moved to {name} \u{2014}", &[("name", &destination.name)]),
             Landing::Replacement,
             cx,
         );
@@ -1923,7 +1920,7 @@ impl Workspace {
         }
 
         if moves.is_empty() && missing > 0 {
-            self.status = format!("No {} folder for that account", role.as_str());
+            self.status = trf("No {role} folder for that account", &[("role", &role.as_str())]);
             cx.notify();
             return;
         }
@@ -2063,7 +2060,7 @@ impl Workspace {
 
         if moves.is_empty() {
             self.status = if foreign > 0 {
-                "Mail cannot move between accounts".into()
+                tr("Mail cannot move between accounts").into()
             } else {
                 String::new()
             };
@@ -2071,9 +2068,13 @@ impl Workspace {
             return;
         }
 
-        self.apply_moves(moves, &format!("Moved to {name} \u{2014}"), Landing::Replacement, cx);
+        self.apply_moves(moves, &trf("Moved to {name} \u{2014}", &[("name", &name)]), Landing::Replacement, cx);
         if foreign > 0 {
-            self.status.push_str(&format!(" ({foreign} from another account stayed put)"));
+            self.status.push(' ');
+            self.status.push_str(&trf(
+                "({foreign} from another account stayed put)",
+                &[("foreign", &foreign)],
+            ));
         }
     }
 
@@ -2085,17 +2086,17 @@ impl Workspace {
     pub fn drag_payload(
         &self,
         index: usize,
-        selected: &std::rc::Rc<Vec<MessageId>>,
+        selected: &Arc<Vec<MessageId>>,
     ) -> Option<DraggedMessages> {
         let envelope = self.envelopes.get(index)?;
         if selected.len() > 1 && selected.contains(&envelope.id) {
             return Some(DraggedMessages {
                 ids: selected.clone(),
-                label: format!("{} messages", selected.len()).into(),
+                label: trn(selected.len(), "{n} message", "{n} messages").into(),
             });
         }
         Some(DraggedMessages {
-            ids: std::rc::Rc::new(vec![envelope.id]),
+            ids: Arc::new(vec![envelope.id]),
             label: truncate(&envelope.subject, 32).into(),
         })
     }
@@ -2125,12 +2126,12 @@ impl Workspace {
     /// Puts the most recent archive, trash or move back where it came from.
     pub fn undo_last_move(&mut self, cx: &mut Context<Self>) {
         let Some(entry) = self.undo_stack.pop() else {
-            self.status = "Nothing to undo".into();
+            self.status = tr("Nothing to undo").into();
             cx.notify();
             return;
         };
 
-        self.set_sticky_status(format!("Put {} back", entry.summary));
+        self.set_sticky_status(trf("Put {what} back", &[("what", &entry.summary)]));
         cx.notify();
 
         let store = self.store.clone();
@@ -2177,7 +2178,7 @@ impl Workspace {
             // move, so the cursor rule has to travel with it or pressing
             // backspace in the inbox would behave differently from pressing
             // it in the Trash.
-            self.file_selection(MailboxRole::Trash, "Moved to Trash \u{2014}", Landing::Previous, cx);
+            self.file_selection(MailboxRole::Trash, tr("Moved to Trash \u{2014}"), Landing::Previous, cx);
             return;
         }
 
@@ -2227,7 +2228,7 @@ impl Workspace {
         .detach();
 
         self.schedule_push(cx);
-        self.status = format!("Deleted {}", summarize(&last_subject, count));
+        self.status = trf("Deleted {what}", &[("what", &summarize(&last_subject, count))]);
     }
 
     fn mark_all_read(&mut self, _: &MarkAllRead, _: &mut Window, cx: &mut Context<Self>) {
@@ -2246,8 +2247,8 @@ impl Workspace {
 
             this.update(cx, |this, cx| {
                 this.status = match changed {
-                    Ok(n) => format!("Marked {n} messages read"),
-                    Err(e) => format!("Could not mark read: {e}"),
+                    Ok(n) => trn(n, "Marked {n} message read", "Marked {n} messages read"),
+                    Err(e) => trf("Could not mark read: {e}", &[("e", &e)]),
                 };
                 this.refresh_folders_async(cx);
                 this.schedule_push(cx);
@@ -2298,13 +2299,12 @@ impl Workspace {
         self.reload(cx);
     }
 
-    /// Narrows the list to flagged mail, or widens it back — the flag button
-    /// above the list.
-    pub fn toggle_flagged_filter(&mut self, cx: &mut Context<Self>) {
-        self.filter = match self.filter {
-            Filter::Flagged => Filter::All,
-            _ => Filter::Flagged,
-        };
+    /// Shows the list one of its filter tabs names.
+    pub fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
+        if self.filter == filter {
+            return;
+        }
+        self.filter = filter;
         self.selected = 0;
         self.chosen = None;
         self.reload(cx);
@@ -2340,8 +2340,8 @@ impl Workspace {
     ) {
         self.body_source = self.body_source.other();
         self.status = match self.body_source {
-            html::Source::Rich => "Showing the formatted message".into(),
-            html::Source::Plain => "Showing the plain-text version".into(),
+            html::Source::Rich => tr("Showing the formatted message").into(),
+            html::Source::Plain => tr("Showing the plain-text version").into(),
         };
         self.reparse_open_messages(cx);
     }
@@ -2394,7 +2394,7 @@ impl Workspace {
         self.save_settings(cx);
 
         self.fetch_remote_images(false, cx);
-        self.status = format!("Images will load for {domain}");
+        self.status = trf("Images will load for {domain}", &[("domain", &domain)]);
         cx.notify();
     }
 
@@ -2423,7 +2423,7 @@ impl Workspace {
             self.images.disallow(message);
         }
 
-        self.status = format!("Images will not load for {domain}");
+        self.status = trf("Images will not load for {domain}", &[("domain", &domain)]);
         cx.notify();
     }
 
@@ -2432,7 +2432,7 @@ impl Workspace {
         self.images.forget_domain(&domain);
         self.settings.image_domains = self.images.domains();
         self.save_settings(cx);
-        self.status = format!("Images will not load for {domain}");
+        self.status = trf("Images will not load for {domain}", &[("domain", &domain)]);
         cx.notify();
     }
 
@@ -2464,9 +2464,8 @@ impl Workspace {
 
         if announce {
             self.status = match wanted.len() {
-                0 => "Images loaded".into(),
-                1 => "Loading 1 image\u{2026}".into(),
-                n => format!("Loading {n} images\u{2026}"),
+                0 => tr("Images loaded").into(),
+                n => trn(n, "Loading {n} image\u{2026}", "Loading {n} images\u{2026}"),
             };
         }
         cx.notify();
@@ -2566,8 +2565,38 @@ impl Workspace {
 
     /// Commits a theme choice and writes it to disk.
     pub fn choose_theme(&mut self, id: ThemeId, cx: &mut Context<Self>) {
+        self.settings.theme_follows_system = false;
+        crate::ui::set_follow_system(false);
         self.settings.theme = id;
         self.apply_theme(id, cx);
+        self.save_theme(cx);
+    }
+
+    /// Takes light or dark from the system, now and whenever it changes.
+    pub fn follow_system_theme(&mut self, cx: &mut Context<Self>) {
+        self.settings.theme_follows_system = true;
+        crate::ui::set_follow_system(true);
+        // Which one that is, the next drawing of the windows brings back:
+        // see `surroundings_changed`.
+        self.save_theme(cx);
+        cx.refresh_windows();
+        cx.notify();
+    }
+
+    /// A window's width or its light or dark changed: the command bar's labels
+    /// follow the one, and the theme, while following the system, the other.
+    pub(crate) fn surroundings_changed(&mut self, now: crate::ui::Surroundings, cx: &mut Context<Self>) {
+        if self.settings.theme_follows_system {
+            let want = if now.dark { ThemeId::Dark } else { ThemeId::Light };
+            if cx.theme().id != want {
+                self.settings.theme = want;
+                self.apply_theme(want, cx);
+            }
+        }
+        cx.notify_panes(panes::COMMAND);
+    }
+
+    fn save_theme(&mut self, cx: &mut Context<Self>) {
 
         // Saving touches the filesystem, so it goes to a background thread —
         // the UI has already switched and does not depend on the outcome.
@@ -2580,7 +2609,7 @@ impl Workspace {
 
             if let Err(e) = saved {
                 this.update(cx, |this, cx| {
-                    this.status = format!("Could not save settings: {e}");
+                    this.status = trf("Could not save settings: {e}", &[("e", &e)]);
                     cx.notify();
                 })
                 .ok();
@@ -2617,7 +2646,7 @@ impl Workspace {
             Density::Slim => Density::Detail,
             Density::Detail => Density::Slim,
         };
-        self.status = format!("{} message list", next.label());
+        self.status = trf("{density} message list", &[("density", &next.label())]);
         self.choose_density(next, cx);
     }
 
@@ -2630,8 +2659,8 @@ impl Workspace {
         let on = !self.settings.messages.conversations;
         self.settings.messages.conversations = on;
         self.status = match on {
-            true => "Grouping into conversations".into(),
-            false => "Showing every message".into(),
+            true => tr("Grouping into conversations").into(),
+            false => tr("Showing every message").into(),
         };
 
         // The cursor was on a row that is about to mean something else — a
@@ -2656,7 +2685,7 @@ impl Workspace {
         // A width or a density change moves every row, so the selection is
         // brought back into view; that is not wanted for a preference that
         // changes nothing about the list.
-        self.list_scroll.scroll_to_item(self.selected, gpui::ScrollStrategy::Center);
+        self.list_scroll.scroll_to_item(self.selected, ScrollStrategy::Center);
         cx.notify();
         self.persist_settings(cx);
     }
@@ -2668,7 +2697,7 @@ impl Workspace {
             let saved = cx.background_executor().spawn(async move { settings.save() }).await;
             if let Err(e) = saved {
                 this.update(cx, |this, cx| {
-                    this.status = format!("Could not save settings: {e}");
+                    this.status = trf("Could not save settings: {e}", &[("e", &e)]);
                     cx.notify();
                 })
                 .ok();
@@ -2682,7 +2711,7 @@ impl Workspace {
     /// Both ways out lead here — the red button through
     /// `on_window_should_close`, ⌘W through [`Self::close_action`] — because
     /// the two are the same event as far as the drafts and the geometry are
-    /// concerned, and only one of them is a gpui action.
+    /// concerned, and only one of them is an action.
     pub fn window_closing(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.save_open_drafts(cx);
         self.remember_window(window);
@@ -2694,21 +2723,10 @@ impl Workspace {
     /// to the background executor at that point is a write that may not
     /// happen.
     fn remember_window(&mut self, window: &Window) {
-        let (bounds, maximized) = match window.window_bounds() {
-            WindowBounds::Windowed(bounds) => (bounds, false),
-            // Both remember the rectangle to un-maximize back to; only the
-            // maximized case reopens filling the screen.
-            WindowBounds::Maximized(bounds) => (bounds, true),
-            WindowBounds::Fullscreen(bounds) => (bounds, false),
+        let Some((x, y, width, height, maximized)) = window.window_bounds() else {
+            return;
         };
-
-        let state = WindowState {
-            x: f32::from(bounds.origin.x),
-            y: f32::from(bounds.origin.y),
-            width: f32::from(bounds.size.width),
-            height: f32::from(bounds.size.height),
-            maximized,
-        };
+        let state = WindowState { x, y, width, height, maximized };
 
         if self.settings.window == Some(state) {
             return;
@@ -2735,12 +2753,21 @@ impl Workspace {
 
     /// Installs a palette as the global and repaints every window.
     pub(crate) fn apply_theme(&mut self, id: ThemeId, cx: &mut Context<Self>) {
+        self.look.set(Look::of(&Theme::new(id)));
         // Swapping the global is skipped when it already holds this palette,
         // but the notify is not: clicking a card you were already previewing
         // changes which one is checked even though the colors do not move.
         if cx.theme().id != id {
-            cx.set_global(ActiveTheme(Theme::new(id)));
+            let theme = ActiveTheme(Theme::new(id));
+            crate::ui::set_field_colors(theme.field_colors());
+            cx.set_global(theme);
             cx.refresh_windows();
+            // After the windows have been drawn in the new theme.
+            cx.spawn(async move |_, cx| {
+                cx.background_executor().timer(Duration::from_millis(120)).await;
+                crate::ui::repaint_title_bars();
+            })
+            .detach();
         }
         cx.notify();
     }
@@ -2788,10 +2815,10 @@ impl Workspace {
         // after this and would otherwise clear it before it was read.
         let key = crate::keys::native("cmd-shift-d");
         self.set_sticky_status(match draft.subject.trim() {
-            "" => format!("Unsent draft waiting \u{2014} {key} to keep writing"),
-            subject => format!(
-                "Unsent draft waiting: \u{201c}{}\u{201d} \u{2014} {key} to keep writing",
-                truncate(subject, 40)
+            "" => trf("Unsent draft waiting \u{2014} {key} to keep writing", &[("key", &key)]),
+            subject => trf(
+                "Unsent draft waiting: \u{201c}{subject}\u{201d} \u{2014} {key} to keep writing",
+                &[("subject", &truncate(subject, 40)), ("key", &key)],
             ),
         });
         self.restored_draft = Some((id, draft));
@@ -2823,9 +2850,9 @@ impl Workspace {
     ) {
         if self.demo {
             self.say(
-                format!(
-                    "The demo mailbox does not send mail. The draft is kept: {} to reopen it.",
-                    crate::keys::native("cmd-shift-d"),
+                trf(
+                    "The demo mailbox does not send mail. The draft is kept: {key} to reopen it.",
+                    &[("key", &crate::keys::native("cmd-shift-d"))],
                 ),
                 cx,
             );
@@ -2840,7 +2867,7 @@ impl Workspace {
         let forwarded = draft.forwarding;
         let subject = draft.subject.trim().to_string();
 
-        self.activities.begin(ActivityKind::Send, "Sending\u{2026}");
+        self.activities.begin(ActivityKind::Send, tr("Sending\u{2026}"));
         cx.notify();
 
         // Detached, not held: this must run to the end whatever happens to the
@@ -2864,8 +2891,8 @@ impl Workspace {
                             log::error!("sent, but the draft would not delete: {e}");
                         }
                         this.status = match subject.as_str() {
-                            "" => "Message sent".into(),
-                            subject => format!("Sent \u{201c}{subject}\u{201d}"),
+                            "" => tr("Message sent").into(),
+                            subject => trf("Sent \u{201c}{subject}\u{201d}", &[("subject", &subject)]),
                         };
                         // The copy filed in Sent is on screen only once the
                         // folder counts and the list have caught up with it.
@@ -2883,9 +2910,12 @@ impl Workspace {
                         // here: the window that would have shown this error
                         // has already gone, so this line is the only thing
                         // standing between the sender and believing it went.
-                        this.status = format!(
-                            "Not sent \u{2014} {e:#}. The draft is kept: {} to try again.",
-                            crate::keys::native("cmd-shift-d"),
+                        this.status = trf(
+                            "Not sent \u{2014} {error}. The draft is kept: {key} to try again.",
+                            &[
+                                ("error", &format!("{e:#}")),
+                                ("key", &crate::keys::native("cmd-shift-d")),
+                            ],
                         );
                         if let Some(id) = draft_id {
                             this.restored_draft = Some((id, draft));
@@ -2981,8 +3011,9 @@ impl Workspace {
                     // not worth a word: the machine was asleep, or the wifi
                     // is a captive portal, and either way it will run again.
                     Err(_) if !asked_for => None,
-                    Err(e) => Some(UpdateState::new(Stage::Failed(format!(
-                        "Could not check for updates: {e:#}"
+                    Err(e) => Some(UpdateState::new(Stage::Failed(trf(
+                        "Could not check for updates: {error}",
+                        &[("error", &format!("{e:#}"))],
                     )))),
                 };
                 cx.notify();
@@ -3113,12 +3144,26 @@ impl Workspace {
         self.settings.panes.sidebar
     }
 
+    /// Switches the language of everything on screen.
+    pub(crate) fn apply_language(&mut self, language: crate::i18n::Language, cx: &mut Context<Self>) {
+        if self.settings.language == language {
+            return;
+        }
+        self.settings.language = language;
+        crate::i18n::set_language(language);
+        self.search.update(cx, |search, cx| search.set_placeholder(mail_search_prompt(), cx));
+        crate::menus::refresh(self.settings.clients, cx);
+        self.save_settings(cx);
+        cx.refresh_windows();
+        cx.notify();
+    }
+
     /// Current width of the message list, which depends on the density.
     pub fn list_width(&self) -> f32 {
         self.settings.panes.list(self.settings.messages.density)
     }
 
-    pub fn begin_drag(&mut self, divider: Divider, at: gpui::Pixels, cx: &mut Context<Self>) {
+    pub fn begin_drag(&mut self, divider: Divider, at: Pixels, cx: &mut Context<Self>) {
         let start_width = match divider {
             Divider::Sidebar => self.sidebar_width(),
             Divider::List => self.list_width(),
@@ -3129,9 +3174,9 @@ impl Workspace {
 
     /// Applies a drag. Called from the root, which is where the pointer is
     /// once it has left the four-pixel divider it grabbed.
-    pub fn drag_to(&mut self, at: gpui::Pixels, cx: &mut Context<Self>) {
+    pub fn drag_to(&mut self, at: Pixels, cx: &mut Context<Self>) {
         let Some(drag) = self.dragging else { return };
-        let delta = f32::from(at - drag.start_x);
+        let delta = at.0 - drag.start_x.0;
         let width = drag.start_width + delta;
 
         let density = self.settings.messages.density;
@@ -3174,7 +3219,7 @@ impl Workspace {
         divider: Divider,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
         let active = self.dragging.map(|d| d.divider) == Some(divider);
         let id = match divider {
             Divider::Sidebar => "divider-sidebar",
@@ -3183,15 +3228,16 @@ impl Workspace {
 
         div()
             .id(id)
-            .w(px(5.))
+            .w(px(tokens::PANE_GAP))
             .flex_shrink_0()
             .h_full()
-            .cursor(gpui::CursorStyle::ResizeLeftRight)
+            .rounded_full()
+            .cursor(nsh_core::Cursor::ColResize)
             .when(active, |s| s.bg(theme.divider_active))
             .when(!active, |s| s.hover(|s| s.bg(theme.divider_hover)))
             .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     if event.click_count >= 2 {
                         this.reset_divider(divider, cx);
                     } else {
@@ -3326,7 +3372,9 @@ impl Workspace {
         let config = accounts
             .into_iter()
             .find(|account| account.email.eq_ignore_ascii_case(&origin.email))
-            .with_context(|| format!("{} is no longer configured", origin.email))?;
+            .with_context(|| {
+                trf("{email} is no longer configured", &[("email", &origin.email)])
+            })?;
 
         log::debug!(
             "fetching attachment {index} of message {} from {} uid {}",
@@ -3371,7 +3419,7 @@ impl Workspace {
     }
 
     /// The toast, when there is one and nothing else is showing it.
-    fn render_toast(&self, theme: &Theme) -> Option<gpui::AnyElement> {
+    fn render_toast(&self, theme: &Theme) -> Option<crate::ui::AnyElement> {
         // With the bar on, this would be the same sentence twice, a few
         // pixels apart.
         if self.settings.status_bar {
@@ -3394,7 +3442,8 @@ impl Workspace {
                         .truncate()
                         .px_3()
                         .py_1p5()
-                        .rounded_md()
+                        .rounded(px(tokens::CONTROL_RADIUS))
+                        .shadow_lg()
                         .bg(theme.elevated)
                         .border_1()
                         .border_color(theme.border)
@@ -3437,11 +3486,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let Some((message, files)) = self.open_attachments() else {
-            self.say("Open a message first", cx);
+            self.say(tr("Open a message first"), cx);
             return;
         };
         if files.is_empty() {
-            self.say("Nothing to save: this message has no stored attachments", cx);
+            self.say(tr("Nothing to save: this message has no stored attachments"), cx);
             return;
         }
 
@@ -3455,7 +3504,7 @@ impl Workspace {
         // percentage: one meter across several files would be measuring a
         // total nothing on screen represents.
         if files.iter().any(|(index, _)| self.attachment_busy(message, *index)) {
-            self.say("Already saving", cx);
+            self.say(tr("Already saving"), cx);
             return;
         }
         self.next_attachment_claim += 1;
@@ -3467,7 +3516,7 @@ impl Workspace {
         let claimed: Vec<usize> = files.iter().map(|(index, _)| *index).collect();
         let meter = Arc::new(AtomicU64::new(0));
         if let Some((index, _)) = files.first() {
-            self.note_attachment(message, *index, "Saving\u{2026}", NoteTone::Working, cx);
+            self.note_attachment(message, *index, tr("Saving\u{2026}"), NoteTone::Working, cx);
         }
 
         cx.spawn(async move |this, cx| {
@@ -3504,13 +3553,16 @@ impl Workspace {
                     log::warn!("could not save attachment — {failure}");
                 }
                 if paths.is_empty() {
-                    this.say(format!("Could not save: {}", failures.join("; ")), cx);
+                    this.say(trf("Could not save: {reasons}", &[("reasons", &failures.join("; "))]), cx);
                     return;
                 }
 
                 let said = match failures.is_empty() {
-                    true => format!("Saved {count} to Downloads"),
-                    false => format!("Saved {} of {count} to Downloads", paths.len()),
+                    true => trf("Saved {count} to Downloads", &[("count", &count)]),
+                    false => trf(
+                        "Saved {saved} of {count} to Downloads",
+                        &[("saved", &paths.len()), ("count", &count)],
+                    ),
                 };
                 this.say(said, cx);
                 // One reveal for all of them, so Finder opens once with the
@@ -3531,11 +3583,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let Some((message, files)) = self.open_attachments() else {
-            self.say("Open a message first", cx);
+            self.say(tr("Open a message first"), cx);
             return;
         };
         let Some((index, name)) = files.into_iter().next() else {
-            self.say("Nothing to preview: this message has no stored attachments", cx);
+            self.say(tr("Nothing to preview: this message has no stored attachments"), cx);
             return;
         };
         self.preview_attachment(message, index, name, cx);
@@ -3590,6 +3642,7 @@ impl Workspace {
     }
 
     /// Clears a note, if it is still the one this attachment put there.
+    #[cfg(target_os = "macos")]
     fn clear_attachment_note(&mut self, message: MessageId, index: usize, cx: &mut Context<Self>) {
         if self
             .attachment_note
@@ -3618,43 +3671,6 @@ impl Workspace {
     /// The bytes have to reach the filesystem for this, since Quick Look takes
     /// a path. They go to a private directory this process owns, readable by
     /// nobody else, and are deleted as soon as the preview closes.
-    /// Turns a press on an attachment chip into a drag out of the window,
-    /// once the pointer has moved far enough to mean it.
-    pub(crate) fn drag_attachment_out(
-        &mut self,
-        event: &gpui::MouseMoveEvent,
-        window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) {
-        if event.pressed_button != Some(gpui::MouseButton::Left) {
-            self.attachment_press = None;
-            return;
-        }
-        let Some(press) = &self.attachment_press else { return };
-        let moved = event.position - press.at;
-        if f32::from(moved.x).abs() + f32::from(moved.y).abs() < ATTACHMENT_DRAG_THRESHOLD {
-            return;
-        }
-        // Taken, so the rest of this drag cannot start a second one. AppKit
-        // runs the drag from here and keeps the mouse-up, so the chip's click
-        // — its preview — does not fire as well.
-        let Some(press) = self.attachment_press.take() else { return };
-
-        #[cfg(target_os = "macos")]
-        crate::attachment_drag::begin(
-            window,
-            crate::attachment_drag::DragFile {
-                store: self.store.clone(),
-                accounts: self.account_configs(),
-                message: press.message,
-                index: press.index,
-                name: press.name,
-            },
-        );
-        #[cfg(not(target_os = "macos"))]
-        let _ = (window, press);
-    }
-
     #[cfg(target_os = "macos")]
     pub fn preview_attachment(
         &mut self,
@@ -3666,7 +3682,7 @@ impl Workspace {
         let store = self.store.clone();
         let accounts = self.account_configs();
         log::debug!("preview attachment {index} of message {}", message.0);
-        self.note_attachment(message, index, "Opening\u{2026}", NoteTone::Working, cx);
+        self.note_attachment(message, index, tr("Opening\u{2026}"), NoteTone::Working, cx);
 
         self.with_attachment_progress(message, index, cx, move |cx, meter, _, claim| {
         cx.spawn(async move |this, cx| {
@@ -3758,16 +3774,16 @@ impl Workspace {
     /// Both, because the chip has room for a few words and the reason is
     /// sometimes a chain of them.
     fn report_attachment_failure(
-        this: &gpui::WeakEntity<Self>,
-        cx: &mut gpui::AsyncApp,
+        this: &crate::ui::WeakEntity<Self>,
+        cx: &mut crate::ui::AsyncApp,
         message: MessageId,
         index: usize,
         error: anyhow::Error,
     ) {
         log::warn!("attachment {index} of message {}: {error:#}", message.0);
         this.update(cx, |this, cx| {
-            this.say(format!("Could not open: {error:#}"), cx);
-            this.note_attachment(message, index, "Could not open", NoteTone::Failed, cx);
+            this.say(trf("Could not open: {error}", &[("error", &format!("{error:#}"))]), cx);
+            this.note_attachment(message, index, tr("Could not open"), NoteTone::Failed, cx);
         })
         .ok();
     }
@@ -3788,7 +3804,7 @@ impl Workspace {
         let store = self.store.clone();
         let accounts = self.account_configs();
         log::debug!("save attachment {index} of message {}", message.0);
-        self.note_attachment(message, index, "Saving\u{2026}", NoteTone::Working, cx);
+        self.note_attachment(message, index, tr("Saving\u{2026}"), NoteTone::Working, cx);
 
         // Saving ends when the file is written, so the chip is released by the
         // task finishing and this needs no claim of its own.
@@ -3807,11 +3823,11 @@ impl Workspace {
             match saved {
                 Ok(path) => {
                     this.update(cx, |this, cx| {
-                        this.say(format!("Saved to {}", path.display()), cx);
+                        this.say(trf("Saved to {path}", &[("path", &path.display())]), cx);
                         this.note_attachment(
                             message,
                             index,
-                            "Saved to Downloads",
+                            tr("Saved to Downloads"),
                             NoteTone::Done,
                             cx,
                         );
@@ -3841,16 +3857,6 @@ impl Workspace {
 
     fn extend_prev(&mut self, _: &ExtendPrev, _: &mut Window, cx: &mut Context<Self>) {
         self.extend_to(self.selected.saturating_sub(1), cx);
-    }
-
-    fn next_field(&mut self, _: &NextField, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus_next();
-        cx.notify();
-    }
-
-    fn prev_field(&mut self, _: &PrevField, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus_prev();
-        cx.notify();
     }
 
     fn toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
@@ -3887,8 +3893,8 @@ impl Workspace {
         self.images.set_always(on);
 
         self.status = match on {
-            true => "Images in messages will load".into(),
-            false => "Images will be blocked until asked for".into(),
+            true => tr("Images in messages will load").into(),
+            false => tr("Images will be blocked until asked for").into(),
         };
 
         if on {
@@ -3901,8 +3907,8 @@ impl Workspace {
     pub fn toggle_unified_inbox_now(&mut self, cx: &mut Context<Self>) {
         self.settings.unified_inbox = !self.settings.unified_inbox;
         self.status = match self.settings.unified_inbox {
-            true => "All Mail shown".into(),
-            false => "All Mail hidden".into(),
+            true => tr("All Mail shown").into(),
+            false => tr("All Mail hidden").into(),
         };
         self.leave_hidden_scope(cx);
         self.persist_settings(cx);
@@ -3979,8 +3985,8 @@ impl Workspace {
     fn copy_sender(&mut self, _: &CopySender, _: &mut Window, cx: &mut Context<Self>) {
         let Some(envelope) = self.selected_envelope() else { return };
         let addr = envelope.from.addr.clone();
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string(addr.clone()));
-        self.status = format!("Copied {addr}");
+        cx.write_to_clipboard(crate::ui::ClipboardItem::new_string(addr.clone()));
+        self.status = trf("Copied {addr}", &[("addr", &addr)]);
         cx.notify();
     }
 
@@ -4031,8 +4037,7 @@ impl Workspace {
                     this.activities.begin(
                         ActivityKind::Push,
                         match owed {
-                            1 => "Sending 1 change\u{2026}".to_string(),
-                            n => format!("Sending {n} changes\u{2026}"),
+                            n => trn(n, "Sending {n} change\u{2026}", "Sending {n} changes\u{2026}"),
                         },
                     );
                     cx.notify();
@@ -4244,7 +4249,7 @@ impl Workspace {
             return;
         }
         let Some(mailbox) = self.open_mailbox().cloned() else {
-            self.status = "Open a folder first \u{2014} \"older\" is per folder".into();
+            self.status = tr("Open a folder first \u{2014} \"older\" is per folder").into();
             cx.notify();
             return;
         };
@@ -4252,7 +4257,7 @@ impl Workspace {
         let config = match Config::load(Config::default_path()) {
             Ok(config) => config,
             Err(e) => {
-                self.status = format!("Could not read accounts.toml: {e}");
+                self.status = trf("Could not read accounts.toml: {e}", &[("e", &e)]);
                 cx.notify();
                 return;
             }
@@ -4267,22 +4272,22 @@ impl Workspace {
             .into_iter()
             .find(|a| a.email.eq_ignore_ascii_case(&account.email))
         else {
-            self.status = format!("{} is not in accounts.toml any more", account.email);
+            self.status = trf("{email} is not in accounts.toml any more", &[("email", &account.email)]);
             cx.notify();
             return;
         };
 
         self.backfilling = true;
         self.activities
-            .begin(ActivityKind::Backfill, format!("Fetching older {}\u{2026}", mailbox.name));
-        self.status = format!("Fetching older {}\u{2026}", mailbox.name);
+            .begin(ActivityKind::Backfill, trf("Fetching older {folder}\u{2026}", &[("folder", &mailbox.name)]));
+        self.status = trf("Fetching older {folder}\u{2026}", &[("folder", &mailbox.name)]);
         cx.notify();
 
         let store = self.store.clone();
         let path = mailbox.path.clone();
         let (mailbox_id, account_id) = (mailbox.id, mailbox.account_id);
 
-        let label = format!("Fetching older {}\u{2026}", mailbox.name);
+        let label = trf("Fetching older {folder}\u{2026}", &[("folder", &mailbox.name)]);
         let (tx, rx) = smol::channel::unbounded::<f32>();
 
         self.backfill_task = Some(cx.spawn(async move |this, cx| {
@@ -4323,7 +4328,7 @@ impl Workspace {
                 this.activities.end(ActivityKind::Backfill);
                 this.status = match &result {
                     Ok(report) => report.summary(),
-                    Err(e) => format!("Could not fetch older mail: {e:#}"),
+                    Err(e) => trf("Could not fetch older mail: {error}", &[("error", &format!("{e:#}"))]),
                 };
 
                 this.refresh_folders_async(cx);
@@ -4358,12 +4363,12 @@ impl Workspace {
             // Only ever asked for by a person here — launch and the watchers
             // do not start one in the demo — so it gets an answer they see.
             if only.is_none() {
-                self.say("The demo mailbox has no server to check", cx);
+                self.say(tr("The demo mailbox has no server to check"), cx);
             }
             return;
         }
         if self.syncing {
-            self.status = "Already syncing".into();
+            self.status = tr("Already syncing").into();
             cx.notify();
             return;
         }
@@ -4371,7 +4376,7 @@ impl Workspace {
         let mut config = match Config::load(Config::default_path()) {
             Ok(config) => config,
             Err(e) => {
-                self.status = format!("Could not read accounts.toml: {e}");
+                self.status = trf("Could not read accounts.toml: {e}", &[("e", &e)]);
                 cx.notify();
                 return;
             }
@@ -4379,7 +4384,10 @@ impl Workspace {
 
         if config.accounts.is_empty() {
             self.status =
-                format!("No accounts configured \u{2014} press {} to add one", crate::keys::native("cmd-,"));
+                trf(
+                "No accounts configured \u{2014} press {key} to add one",
+                &[("key", &crate::keys::native("cmd-,"))],
+            );
             cx.notify();
             return;
         }
@@ -4397,8 +4405,8 @@ impl Workspace {
         // amounts of time and the strip at the foot of the sidebar is the
         // only thing that says which one is running.
         let label = match mode {
-            SyncMode::Everything => "Syncing\u{2026}",
-            SyncMode::Inboxes => "Checking for new mail\u{2026}",
+            SyncMode::Everything => tr("Syncing\u{2026}"),
+            SyncMode::Inboxes => tr("Checking for new mail\u{2026}"),
         };
         self.syncing = true;
         self.status = label.into();
@@ -4534,7 +4542,7 @@ impl Workspace {
                         this.last_arrival_reload = Instant::now();
                         this.reload(cx);
                     }
-                    cx.notify();
+                    cx.notify_panes(panes::SIDEBAR | panes::STATUS | panes::OVERLAY);
                 })
                 .ok();
             }
@@ -4601,14 +4609,14 @@ impl Workspace {
                 // archiving a stack of mail, "did that stick" is the question
                 // the status bar is being read for.
                 let mail_line = match (fetched, reconciled) {
-                    (0, 0) => "Up to date".to_string(),
-                    (0, n) => format!("{} flags updated", crate::perf::format_count(n)),
-                    (n, 0) => format!("Synced {} new messages", crate::perf::format_count(n)),
-                    (n, r) => format!(
-                        "Synced {} new messages \u{00b7} {} flags updated",
-                        crate::perf::format_count(n),
-                        crate::perf::format_count(r),
-                    ),
+                    (0, 0) => tr("Up to date").to_string(),
+                    (0, n) => trn(n, "{n} flag updated", "{n} flags updated"),
+                    (n, 0) => trn(n, "Synced {n} new message", "Synced {n} new messages"),
+                    (n, r) => [
+                        trn(n, "Synced {n} new message", "Synced {n} new messages"),
+                        trn(r, "{n} flag updated", "{n} flags updated"),
+                    ]
+                    .join(" \u{00b7} "),
                 };
                 this.status = if !failures.is_empty() {
                     failures.join(" \u{00b7} ")
@@ -4667,7 +4675,7 @@ impl Workspace {
 
     fn new_mailbox(&mut self, _: &NewMailbox, window: &mut Window, cx: &mut Context<Self>) {
         let Some(account) = self.current_account() else {
-            self.status = "Pick an account in the sidebar first".into();
+            self.status = tr("Pick an account in the sidebar first").into();
             cx.notify();
             return;
         };
@@ -4676,7 +4684,7 @@ impl Workspace {
 
     fn rename_mailbox(&mut self, _: &RenameMailbox, window: &mut Window, cx: &mut Context<Self>) {
         let Some(mailbox) = self.selected_mailbox() else {
-            self.status = "Pick the folder to rename in the sidebar".into();
+            self.status = tr("Pick the folder to rename in the sidebar").into();
             cx.notify();
             return;
         };
@@ -4685,7 +4693,7 @@ impl Workspace {
 
     fn delete_mailbox(&mut self, _: &DeleteMailbox, window: &mut Window, cx: &mut Context<Self>) {
         let Some(mailbox) = self.selected_mailbox() else {
-            self.status = "Pick the folder to delete in the sidebar".into();
+            self.status = tr("Pick the folder to delete in the sidebar").into();
             cx.notify();
             return;
         };
@@ -4699,7 +4707,7 @@ impl Workspace {
 /// They are always saved into one folder. `open -R` selects every one of them
 /// in it; the other platforms can only point at a single file, and the first
 /// brings up the folder the rest are in.
-fn reveal(paths: &[std::path::PathBuf], cx: &gpui::App) {
+fn reveal(paths: &[std::path::PathBuf], cx: &mut App) {
     #[cfg(target_os = "macos")]
     {
         let _ = cx;
@@ -4740,18 +4748,6 @@ fn write_to_downloads(name: &str, bytes: &[u8]) -> anyhow::Result<std::path::Pat
 
     std::fs::write(&path, bytes).with_context(|| format!("writing {}", path.display()))?;
     Ok(path)
-}
-
-/// The web view is made after launch rather than with the window.
-#[cfg(target_os = "macos")]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum WebViewState {
-    /// Waiting for the first message list to be on screen.
-    NotYet,
-    /// Asked for on the next frame.
-    Coming,
-    /// Made, or failed to be; `web_view` says which.
-    Made,
 }
 
 /// How many rows a new list shows before the rest of it has been read. More
@@ -4827,6 +4823,7 @@ fn clear_preview_dir(path: &std::path::Path) {
 #[cfg(any(target_os = "macos", test))]
 fn write_to_preview_dir(name: &str, bytes: &[u8]) -> anyhow::Result<std::path::PathBuf> {
     use anyhow::Context as _;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -4836,11 +4833,15 @@ fn write_to_preview_dir(name: &str, bytes: &[u8]) -> anyhow::Result<std::path::P
         .join(format!("spool-preview.{}", std::process::id()))
         .join(NEXT.fetch_add(1, Ordering::Relaxed).to_string());
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    // Windows has no modes to set: its temporary directory is inside the
+    // user's own profile, which other accounts cannot read.
+    #[cfg(unix)]
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
         .with_context(|| format!("securing {}", dir.display()))?;
 
     let path = dir.join(sanitize_filename(name));
     std::fs::write(&path, bytes).with_context(|| format!("writing {}", path.display()))?;
+    #[cfg(unix)]
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
         .with_context(|| format!("securing {}", path.display()))?;
     Ok(path)
@@ -4850,18 +4851,6 @@ fn write_to_preview_dir(name: &str, bytes: &[u8]) -> anyhow::Result<std::path::P
 ///
 /// The name came from a stranger. Without this, an attachment called
 /// `../../.ssh/authorized_keys` would be written exactly there.
-/// See [`Workspace::attachment_press`].
-pub(crate) struct AttachmentPress {
-    pub message: MessageId,
-    pub index: usize,
-    pub name: String,
-    pub at: gpui::Point<gpui::Pixels>,
-}
-
-/// How far, in pixels, a press on an attachment has to travel to be a drag
-/// rather than a click that wobbled.
-const ATTACHMENT_DRAG_THRESHOLD: f32 = 4.;
-
 pub(crate) fn sanitize_filename(name: &str) -> String {
     let base = name
         .rsplit(['/', '\\'])
@@ -4916,12 +4905,12 @@ impl AccountProblem {
     /// The sidebar's sentence: what is wrong, then what to do.
     pub fn summary(&self) -> String {
         match self.refused_at {
-            Some(_) => format!(
+            Some(_) => trf(
                 "The server refused the login. Check the password in Settings \u{2014} Spool will not retry \
-                 on its own for an hour, so a wrong one cannot get this address banned.\n\n{}",
-                self.reason
+                 on its own for an hour, so a wrong one cannot get this address banned.\n\n{reason}",
+                &[("reason", &self.reason)],
             ),
-            None => format!("Not syncing: {}", self.reason),
+            None => trf("Not syncing: {reason}", &[("reason", &self.reason)]),
         }
     }
 }
@@ -5070,14 +5059,17 @@ fn fraction_within_account(progress: &Progress) -> Option<f32> {
 /// closing report is left alone: it already names its account.
 fn describe_progress(progress: &Progress, account: Option<&str>) -> String {
     let line = match progress {
-        Progress::Connecting { host } => format!("Connecting to {host}\u{2026}"),
-        Progress::ListingFolders => "Listing folders\u{2026}".into(),
-        Progress::Pushing => "Sending your changes\u{2026}".into(),
-        Progress::FoldersListed { count } => format!("Found {count} folders"),
-        Progress::Folder { name, done, total } => {
-            format!("Syncing {name} ({}/{total})", (done + 1).min(*total))
+        Progress::Connecting { host } => trf("Connecting to {host}\u{2026}", &[("host", &host)]),
+        Progress::ListingFolders => tr("Listing folders\u{2026}").into(),
+        Progress::Pushing => tr("Sending your changes\u{2026}").into(),
+        Progress::FoldersListed { count } => trn(*count, "Found {n} folder", "Found {n} folders"),
+        Progress::Folder { name, done, total } => trf(
+            "Syncing {name} ({done}/{total})",
+            &[("name", &name), ("done", &(done + 1).min(*total)), ("total", &total)],
+        ),
+        Progress::Fetched { folder, count } => {
+            trf("{folder}: {count} new", &[("folder", &folder), ("count", &count)])
         }
-        Progress::Fetched { folder, count } => format!("{folder}: {count} new"),
         // Nothing to say: a folder finishing is only interesting to the
         // sidebar, which is watching the set rather than reading the line.
         Progress::FolderDone { .. } => return String::new(),
@@ -5212,7 +5204,7 @@ fn cursor_after_removal(first_removed: usize, remaining: usize, land: Landing) -
 
 /// What pressing enter in the palette settled on.
 enum Chosen {
-    Command(Box<dyn gpui::Action>),
+    Command(Box<dyn crate::ui::Action>),
     Folder(MailboxId),
 }
 
@@ -5336,66 +5328,39 @@ impl EventEmitter<()> for Workspace {}
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        #[cfg(target_os = "macos")]
-        self.ensure_web_view(window, cx);
-        // The timing readout is a development tool; a release build does not
-        // time its own frames.
-        let frame_started = cfg!(debug_assertions).then(Instant::now);
+        // Built once: each pane draws itself again when what it shows changes
+        // (see `panes`), so nothing out here may depend on state that does.
+        let look = self.look;
 
-        // The global is the only source of truth for the palette. Cloned once
-        // per frame and passed down, so no render helper has to reach back
-        // into `cx` while it is already borrowed for event listeners.
-        let theme = cx.theme().clone();
-
-        // How many rows fit, so PageDown moves by a screen rather than a guess.
-        self.perf.visible_rows =
-            (frame::content_size(window).height / self.settings.messages.row_height())
-                .floor()
-                .max(1.) as usize;
-
-        // The sidebar runs the full height of the window and the header bar
-        // sits only over the content beside it, the way a native app is built:
-        // one horizontal rule across the whole window cuts the sidebar in two
-        // and is the thing that reads as "not a Mac app".
-        let content = div()
+        // Each part is drawn on its own, so that a change shown by one does
+        // not cost drawing the rest (see `panes`).
+        let row = div()
             .flex()
-            .flex_col()
             .flex_1()
-            .min_w_0()
-            .child(self.render_title_bar(&theme, window, cx))
-            .child(
-                // The content is a card lifted off the chrome: the header bar
-                // above it and the sidebar beside it are the same panel, and
-                // the corner where they meet is where the message surface
-                // begins. One rounded corner does most of the work of saying
-                // which of the two you are looking at.
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .rounded_tl(px(10.))
-                    .border_t_1()
-                    .border_l_1()
-                    .border_color(theme.border)
-                    .bg(theme.background)
-                    .child(self.render_message_list(&theme, cx))
-                    .child(self.render_divider(Divider::List, &theme, cx))
-                    .child(self.render_reader(&theme, window, cx)),
-            );
+            .min_h_0()
+            .child(pane(self, window, cx, panes::SIDEBAR, Self::sidebar_pane))
+            .child(pane(self, window, cx, panes::LIST, Self::list_pane))
+            .child(pane(self, window, cx, panes::READER, Self::reader_pane));
 
         let body = div()
             .flex()
             .flex_1()
             .min_h_0()
-            .when(self.sidebar_visible, |this| {
-                this.child(self.render_sidebar(&theme, window, cx))
-                    .child(self.render_divider(Divider::Sidebar, &theme, cx))
-            })
-            .child(content);
+            .child(pane(self, window, cx, panes::RAIL, Self::rail_pane))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .gap(px(tokens::PANE_GAP))
+                    .pr(px(tokens::PANE_GAP))
+                    .child(pane(self, window, cx, panes::COMMAND, Self::command_pane))
+                    .child(row),
+            );
 
-        let (top_left, top_right) = frame::corners(window);
-        let root = div()
+        div()
             .key_context("Spool")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::close_action))
@@ -5462,62 +5427,128 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::rename_mailbox))
             .on_action(cx.listener(Self::delete_mailbox))
             .on_action(cx.listener(Self::run_extension_command_action))
-            .on_action(cx.listener(Self::next_field))
-            .on_action(cx.listener(Self::prev_field))
             .relative()
             .size_full()
             .flex()
             .flex_col()
-            .when(self.dragging.is_some(), |this| {
-                this.on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
-                    this.drag_to(event.position.x, cx);
-                }))
-            })
-            .when(self.scroll_drag.is_some(), |this| {
-                this.on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
-                    this.drag_scrollbar_to(event.position.y, cx);
-                }))
-            })
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                this.drag_to(event.position.x, cx);
+            }))
             .on_mouse_up(
-                gpui::MouseButton::Left,
-                cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
-                    this.end_drag(cx);
-                    this.end_scrollbar_drag(cx);
-                }),
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| this.end_drag(cx)),
             )
-            .on_mouse_up_out(
-                gpui::MouseButton::Left,
-                cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
-                    this.end_drag(cx);
-                    this.end_scrollbar_drag(cx);
-                }),
-            )
-            // The window's own surface is the chrome; the content sits on top
-            // of it as a card, so what shows through at the edges is panel.
-            .bg(theme.panel)
-            .rounded_tl(top_left)
-            .rounded_tr(top_right)
-            .font_family(theme.font)
-            .text_size(theme.text_size)
-            .text_color(theme.text)
+            // The window's own surface is the canvas the panes sit on.
+            .bg(move || look.get().canvas)
+            .font_family(move || look.get().font)
+            .text_size(move || look.get().size)
+            .text_color(move || look.get().text)
             .line_height(px(18.))
-            .relative()
+            .child(pane(self, window, cx, panes::TOP, Self::top_pane))
             .child(body)
-            .children(self.render_toast(&theme))
-            .children(
-                self.settings.status_bar.then(|| self.render_status_bar(&theme, cx)),
-            )
-            .children(self.render_palette(&theme, cx))
-            .children(self.render_folder_menu(&theme, cx))
-            .children(self.render_folder_prompt(&theme, cx));
-        let root = frame::wrap(frame::TitleBar::Toolbar, root, window, cx);
-
-        if let Some(started) = frame_started {
-            self.perf.record_frame(started.elapsed());
-        }
-        root
+            .child(pane(self, window, cx, panes::STATUS, Self::status_pane))
+            // Last, so that it is drawn over everything.
+            .child(pane(self, window, cx, panes::OVERLAY, Self::overlay_pane))
     }
 }
+
+/// The parts of the window, each as [`pane`] draws it again.
+impl Workspace {
+    fn top_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        // How many rows fit, so PageDown moves by a screen rather than a guess.
+        let height = window.window_bounds().map_or(800., |(.., height, _)| height);
+        self.perf.visible_rows =
+            (height / self.settings.messages.row_height().0).floor().max(1.) as usize;
+        let theme = cx.theme().clone();
+        vec![self.render_top_bar(&theme, cx).into_any_element()]
+    }
+
+    fn rail_pane(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let theme = cx.theme().clone();
+        vec![self.render_rail(&theme, cx).into_any_element()]
+    }
+
+    fn command_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let theme = cx.theme().clone();
+        vec![self.render_command_bar(&theme, window, cx).into_any_element()]
+    }
+
+    fn sidebar_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if !self.sidebar_visible {
+            return Vec::new();
+        }
+        let theme = cx.theme().clone();
+        vec![
+            self.render_sidebar(&theme, window, cx).into_any_element(),
+            self.render_divider(Divider::Sidebar, &theme, cx).into_any_element(),
+        ]
+    }
+
+    fn list_pane(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        // The timing readout is a development tool; a release build does not
+        // time its own drawing.
+        let started = cfg!(debug_assertions).then(Instant::now);
+        let theme = cx.theme().clone();
+        let pane = vec![
+            self.render_message_list(&theme, cx).into_any_element(),
+            self.render_divider(Divider::List, &theme, cx).into_any_element(),
+        ];
+        if let Some(started) = started {
+            self.perf.record_frame(started.elapsed());
+        }
+        pane
+    }
+
+    fn reader_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let theme = cx.theme().clone();
+        // The messages are cards of their own on this surround.
+        let card = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .rounded(px(tokens::PANE_RADIUS))
+            .bg(theme.surround)
+            .child(self.render_reader(&theme, window, cx));
+        vec![card.into_any_element()]
+    }
+
+    fn status_pane(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if !self.settings.status_bar {
+            // The panes keep the same margin under them as beside them.
+            return vec![div().h(px(tokens::PANE_GAP)).flex_shrink_0().into_any_element()];
+        }
+        let theme = cx.theme().clone();
+        vec![self.render_status_bar(&theme, cx).into_any_element()]
+    }
+
+    fn overlay_pane(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let theme = cx.theme().clone();
+        let mut over = Vec::new();
+        over.extend(self.render_toast(&theme));
+        over.extend(self.render_palette(&theme, cx).map(|e| e.into_any_element()));
+        over.extend(self.render_folder_menu(&theme, cx).map(|e| e.into_any_element()));
+        over.extend(self.render_folder_prompt(&theme, cx).map(|e| e.into_any_element()));
+        over
+    }
+}
+
+/// The parts that show which message is open and what is known about it.
+const OPEN_MESSAGE: u32 = panes::TOP
+    | panes::COMMAND
+    | panes::READER
+    | panes::STATUS
+    | panes::OVERLAY;
+
+/// The parts that show how much is unread where.
+const FOLDER_COUNTS: u32 = panes::TOP
+    | panes::RAIL
+    | panes::COMMAND
+    | panes::SIDEBAR
+    | panes::STATUS
+    | panes::OVERLAY;
 
 /// The height of a frame budget at 120 Hz, used to color the perf readout.
 pub const FRAME_BUDGET: Duration = Duration::from_micros(8_333);
@@ -5564,17 +5595,21 @@ mod tests {
 
     #[test]
     fn a_previewed_file_is_readable_by_nobody_else() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let path = write_to_preview_dir("statement.pdf", b"%PDF-1.4").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"%PDF-1.4");
 
         // An attachment can be a bank statement and the temp directory is
         // shared with every other account on the machine.
-        let file = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(file, 0o600, "file mode {file:o}");
-        let dir = std::fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777;
-        assert_eq!(dir, 0o700, "directory mode {dir:o}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let file = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file, 0o600, "file mode {file:o}");
+            let dir =
+                std::fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir, 0o700, "directory mode {dir:o}");
+        }
 
         clear_preview_dir(&path);
         assert!(!path.exists(), "and it does not outlive the preview");

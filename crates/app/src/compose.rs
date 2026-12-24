@@ -21,10 +21,10 @@ use std::{
     time::Duration,
 };
 
-use gpui::{
-    AnyElement, App, Bounds, Context, Entity, ExternalPaths, FocusHandle, Focusable, ScrollHandle,
-    SharedString, Subscription, Task, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowHandle,
-    WindowOptions, div, point, prelude::*, px, size,
+use crate::ui::prelude::*;
+use crate::ui::{
+    AnyElement, App, Context, Entity, FocusHandle, Focusable, Hsla, MouseButton, Render, SharedString,
+    Subscription, Task, WeakEntity, Window, WindowHandle, WindowSpec, div, open_window, px, svg,
 };
 use spool_core::{
     Address, MessageId, assist, format_size,
@@ -36,6 +36,9 @@ use spool_store::{Store, suggest::Suggestion};
 use crate::settings::Settings;
 
 use crate::{
+    i18n::{tr, trf, trn},
+    icons,
+    theme::tokens,
     actions::{
         AcceptCompletion, Cancel, CompletionNext, CompletionPrev, DecreaseComposeFont,
         DiscardDraft, IncreaseComposeFont, NextField, PrevField, ResetComposeFont, SendMessage,
@@ -44,25 +47,12 @@ use crate::{
     text_area::{AreaChanged, AreaStyle, ImagePasted, TextArea},
     recipients::{RecipientField, RecipientsChanged},
     text_input::{InputChanged, TextInput},
-    theme::{Theme, ThemeAccess, ThemeId},
+    theme::{Theme, ThemeAccess},
     workspace::Workspace,
 };
 
-/// The page a message is written on.
-///
-/// White in every theme, which is the one place this app does not follow its
-/// own palette: a message is composed on the page the *recipient* will read it
-/// on, and that page is white in essentially every mail client there is.
-/// Writing pale text on a dark ground and posting it into a white one is how
-/// people end up sending unreadable mail without knowing it.
 mod group;
 pub(crate) use group::Group;
-
-const PAGE: gpui::Hsla = gpui::Hsla { h: 0., s: 0., l: 1., a: 1. };
-
-/// The ink on that page: the Light theme's own text colour, so the pairing is
-/// one that was already chosen rather than invented here.
-const INK: gpui::Hsla = gpui::Hsla { h: 0.593, s: 0.127, l: 0.139, a: 1. };
 
 /// How long typing has to stop before the draft is written out.
 ///
@@ -89,8 +79,6 @@ pub struct Composer {
     bcc: Entity<RecipientField>,
     subject: Entity<TextInput>,
     body: Entity<TextArea>,
-    /// The box the body scrolls in, which the body keeps its caret inside.
-    body_scroll: ScrollHandle,
     /// How long this waits for an answer once sent, in days, or `None` for
     /// not at all. Only while follow-up reminders are on.
     remind: Option<u32>,
@@ -121,20 +109,6 @@ pub struct Composer {
     /// The sending account's signature, when it is written in HTML; see
     /// [`Draft::signature_html`].
     signature_html: Option<String>,
-    /// The text of the writing part of the HTML editor, as the page last
-    /// reported it — what the writing tools work on in HTML.
-    writing_text: String,
-    /// The HTML editor, while the message is being written as HTML.
-    #[cfg(target_os = "macos")]
-    editor: Option<crate::html_editor::SharedEditor>,
-    /// Empties the editor's inbox while there is an editor.
-    editor_poll: Option<Task<()>>,
-    /// Whether the editor takes the keyboard when it is built.
-    focus_editor: bool,
-    /// Whether the last thing the writing tools did was in the HTML editor,
-    /// where taking it back is the page's own undo.
-    html_undo: bool,
-
     /// The files travelling with this message.
     ///
     /// Bytes, read at the moment they were attached — see `draft::Attached`.
@@ -219,7 +193,6 @@ pub struct Composer {
     /// The pending autosave. Held so a new keystroke can drop it, which is the
     /// whole of the debounce.
     save_task: Option<Task<()>>,
-    send_task: Option<Task<()>>,
     /// The writing tool that is running, and its request. Dropping the task
     /// is what cancels it.
     assist: Option<(Job, Task<()>)>,
@@ -304,29 +277,27 @@ impl Composer {
         cx: &mut Context<Self>,
     ) -> Self {
         let to = cx.new(|cx| {
-            let mut field = RecipientField::new("Recipients", cx);
+            let mut field = RecipientField::new(tr("Recipients"), cx);
             field.set_addresses(&draft.to, cx);
             field
         });
         let cc = cx.new(|cx| {
-            let mut field = RecipientField::new("Cc", cx);
+            let mut field = RecipientField::new(tr("Cc"), cx);
             field.set_addresses(&draft.cc, cx);
             field
         });
         let bcc = cx.new(|cx| {
-            let mut field = RecipientField::new("Bcc \u{2014} nobody else sees these", cx);
+            let mut field = RecipientField::new(tr("Bcc \u{2014} nobody else sees these"), cx);
             field.set_addresses(&draft.bcc, cx);
             field
         });
         let subject = cx.new(|cx| {
-            let mut input = TextInput::new("Subject", cx);
+            let mut input = TextInput::new(tr("Subject"), cx);
             input.set_content(draft.subject.clone(), cx);
             input
         });
-        let body_scroll = ScrollHandle::new();
         let body = cx.new(|cx| {
-            let mut area = TextArea::new("Write your message\u{2026}", cx);
-            area.follow_with(body_scroll.clone());
+            let mut area = TextArea::new(tr("Write your message\u{2026}"), cx);
             area.set_style(body_style(text_size, cx), cx);
             area.set_text(draft.body.clone(), cx);
             // A reply's body opens with two blank lines above the quote; the
@@ -395,7 +366,6 @@ impl Composer {
             bcc,
             subject,
             body,
-            body_scroll,
             remind: reminders.then_some(spool_core::follow_up::DEFAULT_WAIT),
             remind_chosen: false,
             reminders,
@@ -408,12 +378,6 @@ impl Composer {
             quoted_html: draft.quoted_html.clone(),
             html: draft.html.clone(),
             signature_html: signature_html.clone(),
-            writing_text: String::new(),
-            #[cfg(target_os = "macos")]
-            editor: None,
-            editor_poll: None,
-            focus_editor: focus == Focus::Body,
-            html_undo: false,
             attachments: draft.attachments.clone(),
             attach_error: None,
             // False even when the composer opens with files — a forward, or a
@@ -442,7 +406,6 @@ impl Composer {
             completion: None,
             completion_task: None,
             save_task: None,
-            send_task: None,
             assist: None,
             writer: None,
             assist_note: None,
@@ -489,10 +452,9 @@ impl Composer {
             return None;
         }
         let label = match self.remind {
-            None => "No reminder".to_string(),
-            Some(1) => "Remind in 1 day".to_string(),
-            Some(7) => "Remind in 1 week".to_string(),
-            Some(days) => format!("Remind in {days} days"),
+            None => tr("No reminder").to_string(),
+            Some(7) => tr("Remind in 1 week").to_string(),
+            Some(days) => trn(days as usize, "Remind in {n} day", "Remind in {n} days"),
         };
         Some(
             div()
@@ -535,15 +497,9 @@ impl Composer {
             .rounded_md()
             .border_1()
             .border_color(theme.border)
-            .tooltip(|_, cx| {
-                cx.new(|_| crate::chrome::Tip {
-                    text: "HTML: **bold**, *italic*, - lists and links are formatted; a \
-                           formatted message you reply to keeps its formatting"
-                        .into(),
-                })
-                .into()
-            })
-            .child(option(Format::Plain, "Text"))
+            .tooltip(tr("HTML: **bold**, *italic*, - lists and links are formatted; a \
+                         formatted message you reply to keeps its formatting"))
+            .child(option(Format::Plain, tr("Text")))
             .child(option(Format::Html, "HTML"))
             .into_any_element()
     }
@@ -555,215 +511,29 @@ impl Composer {
         }
         self.format = format;
         if format == Format::Plain {
-            // Back to the text, which the editor has kept up to date. What
-            // was formatted is not carried over: text has nowhere to put it,
-            // and HTML made again from the text starts from what is there.
+            // What was formatted is not carried over: text has nowhere to
+            // put it, and HTML made again from the text starts from what is
+            // there.
             self.html = None;
-            self.close_editor();
         }
         self.edited(cx);
         cx.notify();
     }
 
-    /// Whether the message is being written in the HTML editor.
-    fn editing_html(&self) -> bool {
-        self.active_editor().is_some()
-    }
-
-    /// Puts what a writing tool produced into the HTML editor's writing part,
-    /// when there is an editor. Whether it did.
-    fn write_into_editor(&mut self, text: &str) -> bool {
-        #[cfg(target_os = "macos")]
-        if let Some(editor) = self.active_editor() {
-            editor.borrow().set_writing(&spool_core::markup::to_html(text));
-            editor.borrow().focus();
-            self.html_undo = true;
-            return true;
-        }
-        let _ = text;
-        false
-    }
-
-    /// A writing tool, on the HTML editor's writing part — all of it, since
-    /// the page's selection is its own.
-    fn run_tool_on_writing(&mut self, tool: assist::Tool, cx: &mut Context<Self>) {
-        let passage = self.writing_text.trim().to_string();
-        if passage.is_empty() {
-            self.assist_note = Some(("Write something first.".into(), false));
-            cx.notify();
-            return;
-        }
-        let request = assist::Request { tool, passage };
-        self.assist_note = None;
-
-        let task = cx.spawn(async move |this, cx| {
-            let reply = cx
-                .background_executor()
-                .spawn(async move { crate::assist::run(&request).await })
-                .await;
-            this.update(cx, |this, cx| {
-                match reply {
-                    Ok(crate::assist::Outcome::Changed(text)) => {
-                        this.write_into_editor(&text);
-                    }
-                    Ok(crate::assist::Outcome::Unchanged) => {
-                        this.assist_note = Some((
-                            match tool {
-                                assist::Tool::Proofread => "No mistakes found.".into(),
-                                _ => format!(
-                                    "{} didn\u{2019}t suggest any changes to this.",
-                                    spool_net::ai::provider().name()
-                                ),
-                            },
-                            false,
-                        ));
-                    }
-                    Err(e) => this.assist_note = Some((format!("{e:#}"), true)),
-                }
-                this.assist = None;
-                cx.notify();
-            })
-            .ok();
-        });
-        self.assist = Some((Job::Tool(tool), task));
-        cx.notify();
-    }
-
-    /// Takes the HTML editor away.
-    fn close_editor(&mut self) {
-        #[cfg(target_os = "macos")]
-        {
-            self.editor = None;
-        }
-        self.editor_poll = None;
-    }
-
-    /// The HTML editor, when the message is being written in one.
-    #[cfg(target_os = "macos")]
-    fn active_editor(&self) -> Option<crate::html_editor::SharedEditor> {
-        self.editor.clone().filter(|_| self.format == Format::Html)
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    fn active_editor(&self) -> Option<()> {
-        None
-    }
-
-    /// Builds the HTML editor if the message is HTML and there is none yet.
-    ///
-    /// On the first frame that needs it, because it needs the window. Its
-    /// content is what was edited before, or HTML made from the text.
-    #[cfg(target_os = "macos")]
-    fn ensure_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<crate::html_editor::SharedEditor> {
-        if self.format != Format::Html {
-            return None;
-        }
-        if let Some(editor) = &self.editor {
-            return Some(editor.clone());
-        }
-
-        let content = match &self.html {
-            Some(html) => html.clone(),
-            None => {
-                let content = draft::editor_content(&self.draft(cx));
-                // Made, not written: a reply nobody has touched is still
-                // untouched with its HTML worked out.
-                if self.opened.format == Format::Html && self.opened.html.is_none() {
-                    self.opened.html = Some(content.clone());
-                }
-                self.html = Some(content.clone());
-                content
-            }
-        };
-        let focus = std::mem::take(&mut self.focus_editor);
-        let editor = crate::html_editor::HtmlEditor::new(
-            window,
-            &spool_core::markup::hold_remote(&content),
-            focus,
-        )?;
-        if focus {
-            editor.borrow().focus();
-        }
-        self.writing_text = spool_core::markup::to_text(&content);
-        self.editor = Some(editor.clone());
-
-        let polled = editor.clone();
-        self.editor_poll = Some(cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor().timer(std::time::Duration::from_millis(80)).await;
-                let events = polled.borrow_mut().take_events();
-                if events.is_empty() {
-                    continue;
-                }
-                if this.update_in(cx, |this, window, cx| this.editor_events(events, window, cx)).is_err() {
-                    break;
-                }
-            }
-        }));
-        Some(editor)
-    }
-
-    /// What the page said.
-    #[cfg(target_os = "macos")]
-    fn editor_events(
-        &mut self,
-        events: Vec<crate::html_editor::EditorEvent>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        use crate::html_editor::EditorEvent;
-        for event in events {
-            match event {
-                EditorEvent::Changed { html, writing } => {
-                    let html = spool_core::markup::release_remote(&html);
-                    // The text version follows the HTML, so the two parts of
-                    // the message say the same thing — and switching back to
-                    // text shows what was written.
-                    let text = spool_core::markup::to_text(&html);
-                    self.html = Some(html);
-                    self.writing_text = writing;
-                    self.body.update(cx, |area, cx| area.set_text(text, cx));
-                    self.edited(cx);
-                }
-                EditorEvent::Send => self.send(window, cx),
-                EditorEvent::Discard => self.discard(window, cx),
-                EditorEvent::Escape => self.cancel(&Cancel, window, cx),
-                // Off whatever field gpui thought had the keyboard, so none
-                // of its keys — ⌘A, ⌘Z, the arrows — are taken before the
-                // page sees them. The composer's own keys still work.
-                EditorEvent::Focused => window.focus(&self.focus_handle),
-                EditorEvent::Back => {
-                    crate::html_editor::release_keyboard(window);
-                    window.focus(&self.subject.read(cx).focus_handle.clone());
-                    cx.notify();
-                }
-                EditorEvent::Attach { name, bytes } => {
-                    self.attachments.push(Attached::new(name, bytes));
-                    self.attach_error = None;
-                    self.attachments_changed = true;
-                    self.edited(cx);
-                }
-            }
-        }
-    }
-
-
     /// Opens the file picker, and attaches whatever comes back.
     fn choose_files(&mut self, cx: &mut Context<Self>) {
-        let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: None,
-        });
+        let picked = nsh_core::element::file_dialog()
+            .title(tr("Attach files"))
+            .button_label(tr("Attach"))
+            .open_files();
 
         cx.spawn(async move |this, cx| {
-            // Three layers of "maybe": the channel, the dialog being
-            // cancelled, and the platform refusing. All three mean the same
-            // thing here — no files — so none of them is an error worth
-            // showing.
-            let Ok(Ok(Some(paths))) = paths.await else { return };
-
+            // A cancelled dialog and a refused one both mean the same thing
+            // here — no files — so neither is an error worth showing.
+            let Ok(paths) = picked.await else { return };
+            if paths.is_empty() {
+                return;
+            }
             this.update(cx, |this, cx| this.attach_paths(&paths, cx)).ok();
         })
         .detach();
@@ -804,15 +574,16 @@ impl Composer {
     /// a part called `attachment` arrives in the recipient's client as a thing
     /// they cannot tell from any other. Numbered within the message so pasting
     /// three screenshots does not produce three files with the same name.
-    fn attach_image(&mut self, image: &gpui::Image, cx: &mut Context<Self>) {
+    fn attach_image(&mut self, image: &crate::ui::Image, cx: &mut Context<Self>) {
+        
         let extension = match image.format {
-            gpui::ImageFormat::Png => "png",
-            gpui::ImageFormat::Jpeg => "jpg",
-            gpui::ImageFormat::Webp => "webp",
-            gpui::ImageFormat::Gif => "gif",
-            gpui::ImageFormat::Svg => "svg",
-            gpui::ImageFormat::Bmp => "bmp",
-            gpui::ImageFormat::Tiff => "tiff",
+            crate::ui::ImageFormat::Png => "png",
+            crate::ui::ImageFormat::Jpeg => "jpg",
+            crate::ui::ImageFormat::Webp => "webp",
+            crate::ui::ImageFormat::Gif => "gif",
+            crate::ui::ImageFormat::Svg => "svg",
+            crate::ui::ImageFormat::Bmp => "bmp",
+            crate::ui::ImageFormat::Tiff => "tiff",
         };
 
         let pasted = self
@@ -848,11 +619,11 @@ impl Composer {
         if let Some(group) = &self.group
             && self.subject.read(cx).text().trim().is_empty()
         {
-            return format!("Message to {}", group.name);
+            return trf("Message to {name}", &[("name", &group.name)]);
         }
         match self.subject.read(cx).text().trim() {
-            "" if self.replying_to.is_some() => "Reply".into(),
-            "" => "New Message".into(),
+            "" if self.replying_to.is_some() => tr("Reply").into(),
+            "" => tr("New Message").into(),
             subject => subject.to_string(),
         }
     }
@@ -872,7 +643,7 @@ impl Composer {
     /// Deferred: this is called from inside the composer's own update, and a
     /// window cannot be removed while the entity it is rendering is borrowed.
     fn close_window(&self, cx: &mut Context<Self>) {
-        let Some(window) = self.window else { return };
+        let Some(window) = self.window.clone() else { return };
         cx.defer(move |cx| {
             window.update(cx, |_, window, _| window.remove_window()).ok();
         });
@@ -973,9 +744,10 @@ impl Composer {
                 workspace.restored_draft = Some((id, draft));
                 let key = crate::keys::native("cmd-shift-d");
                 workspace.status = match subject.as_str() {
-                    "" => format!("Draft saved \u{2014} {key} to keep writing"),
-                    subject => format!(
-                        "Draft saved: \u{201c}{subject}\u{201d} \u{2014} {key} to keep writing"
+                    "" => trf("Draft saved \u{2014} {key} to keep writing", &[("key", &key)]),
+                    subject => trf(
+                        "Draft saved: \u{201c}{subject}\u{201d} \u{2014} {key} to keep writing",
+                        &[("subject", &subject), ("key", &key)],
                     ),
                 };
                 cx.notify();
@@ -988,7 +760,7 @@ impl Composer {
         self.settled.set(true);
         if self.group.is_none() {
             self.forget();
-            self.tell_mailbox("Draft discarded".into(), cx);
+            self.tell_mailbox(tr("Draft discarded").into(), cx);
         }
         window.remove_window();
     }
@@ -996,7 +768,7 @@ impl Composer {
     /// Sends, and leaves.
     ///
     /// The order here is the feature: the draft goes to the mailbox window
-    /// first, then this window takes off. Nothing waits for the server —
+    /// first, then this window closes. Nothing waits for the server —
     /// pressing send *is* the send, and what the server says about it arrives
     /// in the mailbox's status line whenever it arrives.
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1017,14 +789,14 @@ impl Composer {
         }
 
         if let Some(bad) = self.bad_recipient(cx) {
-            self.error = Some(format!("Cannot send: {bad} is not an address"));
+            self.error = Some(trf("Cannot send: {address} is not an address", &[("address", &bad)]));
             cx.notify();
             return;
         }
 
         let draft = self.draft(cx);
         if let Some(problem) = draft.problem() {
-            self.error = Some(format!("Cannot send: {problem}"));
+            self.error = Some(trf("Cannot send: {problem}", &[("problem", &tr(problem))]));
             cx.notify();
             return;
         }
@@ -1047,43 +819,7 @@ impl Composer {
             .update(cx, |workspace, cx| workspace.send_draft(draft, draft_id, wait, cx))
             .ok();
 
-        self.take_off(window, cx);
-    }
-
-    /// Flies the window off the screen, then closes it.
-    ///
-    /// Frame by frame rather than by handing the window to Cocoa's own
-    /// animator: the curve is the point — see [`crate::flight`] — and a
-    /// window that has to be *closed* at the end of it needs something that
-    /// says when the end is.
-    fn take_off(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(flight) = crate::flight::Flight::ready(window) else {
-            // No window to move, so nothing to watch: close, which is what
-            // this replaced.
-            self.close_window(cx);
-            return;
-        };
-
-        let handle = self.window;
-        self.send_task = Some(cx.spawn(async move |_, cx| {
-            let started = std::time::Instant::now();
-
-            loop {
-                cx.background_executor().timer(crate::flight::FRAME).await;
-
-                let elapsed = started.elapsed();
-                let t = elapsed.as_secs_f32() / crate::flight::DURATION.as_secs_f32();
-                flight.step(t);
-
-                if elapsed >= crate::flight::DURATION {
-                    break;
-                }
-            }
-
-            if let Some(handle) = handle {
-                handle.update(cx, |_, window, _| window.remove_window()).ok();
-            }
-        }));
+        self.close_window(cx);
     }
 
     /// Says something in the mailbox's status line.
@@ -1107,11 +843,9 @@ impl Composer {
     /// alternative is a message accepted by the composer and refused by a
     /// server, hours later, to somebody who has stopped thinking about it.
     fn bad_recipient(&self, cx: &App) -> Option<SharedString> {
-        [&self.to, &self.cc, &self.bcc]
-            .into_iter()
-            .flat_map(|field| field.read(cx).pills())
-            .find(|pill| !pill.is_valid())
-            .map(|pill| pill.label())
+        [&self.to, &self.cc, &self.bcc].into_iter().find_map(|field| {
+            field.read(cx).pills().iter().find(|pill| !pill.is_valid()).map(|pill| pill.label())
+        })
     }
 
     fn send_action(&mut self, _: &SendMessage, window: &mut Window, cx: &mut Context<Self>) {
@@ -1159,11 +893,36 @@ impl Composer {
         if self.accept_completion(cx) {
             return;
         }
-        window.focus_next();
+        self.step_field(1, window, cx);
     }
 
-    fn prev_field(&mut self, _: &PrevField, window: &mut Window, _: &mut Context<Self>) {
-        window.focus_prev();
+    fn prev_field(&mut self, _: &PrevField, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_field(-1, window, cx);
+    }
+
+    /// Moves the keyboard to the next or the previous field, skipping the
+    /// ones that are not showing.
+    fn step_field(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let grouped = self.group.is_some();
+        let mut order = Vec::with_capacity(5);
+        if !grouped {
+            order.push(self.to.read(cx).focus_handle(cx));
+            if self.show_cc {
+                order.push(self.cc.read(cx).focus_handle(cx));
+            }
+            if self.show_bcc {
+                order.push(self.bcc.read(cx).focus_handle(cx));
+            }
+        }
+        order.push(self.subject.read(cx).focus_handle.clone());
+        order.push(self.body.read(cx).focus_handle.clone());
+
+        let count = order.len() as isize;
+        let next = match order.iter().position(|handle| handle.is_focused(window)) {
+            Some(at) => (at as isize + by).rem_euclid(count),
+            None => 0,
+        };
+        window.focus(&order[next as usize]);
     }
 
     /// The field that is being completed, and its input.
@@ -1327,11 +1086,6 @@ impl Composer {
             self.open_writing_settings(cx);
             return;
         }
-        if self.editing_html() {
-            self.run_tool_on_writing(tool, cx);
-            return;
-        }
-
         let body = self.body.read(cx).text().to_string();
         let selection = self.body.read(cx).selection();
         let selected = !body[selection.clone()].trim().is_empty();
@@ -1344,7 +1098,7 @@ impl Composer {
         };
         if range.is_empty() {
             self.assist_note =
-                Some(("Write something first, or select the text to change.".into(), false));
+                Some((tr("Write something first, or select the text to change.").into(), false));
             cx.notify();
             return;
         }
@@ -1367,8 +1121,8 @@ impl Composer {
                     Ok(_) if current != body => {
                         log::info!("writing tool {tool:?}: draft changed while it ran; not applied");
                         this.assist_note = Some((
-                            "The message changed while it was being worked on, so nothing was \
-                             replaced. Try again."
+                            tr("The message changed while it was being worked on, so nothing was \
+                                replaced. Try again.")
                                 .into(),
                             true,
                         ));
@@ -1377,10 +1131,10 @@ impl Composer {
                         log::info!("writing tool {tool:?}: no change suggested");
                         this.assist_note = Some((
                             match tool {
-                                assist::Tool::Proofread => "No mistakes found.".into(),
-                                _ => format!(
-                                    "{} didn\u{2019}t suggest any changes to this.",
-                                    spool_net::ai::provider().name()
+                                assist::Tool::Proofread => tr("No mistakes found.").into(),
+                                _ => trf(
+                                    "{provider} didn\u{2019}t suggest any changes to this.",
+                                    &[("provider", &spool_net::ai::provider().name())],
                                 ),
                             },
                             false,
@@ -1429,8 +1183,8 @@ impl Composer {
         }
 
         let placeholder = match self.replying_to {
-            Some(_) => "What should the reply say?",
-            None => "Describe the email \u{2014} \"a welcome email for Sam\"",
+            Some(_) => tr("What should the reply say?"),
+            None => tr("Describe the email \u{2014} \"a welcome email for Sam\""),
         };
         let input = cx.new(|cx| TextInput::new(placeholder, cx));
         window.focus(&input.read(cx).focus_handle.clone());
@@ -1499,18 +1253,13 @@ impl Composer {
             author,
             to,
             subject: subject.clone(),
-            draft: match self.editing_html() {
-                true => self.writing_text.clone(),
-                false => body[assist::written_part(&body)].to_string(),
-            },
+            draft: body[assist::written_part(&body)].to_string(),
             answering: None,
         };
         let replying_to = self.replying_to;
         let store = self.store.clone();
         self.assist_note = None;
-        if !self.editing_html() {
-            window.focus(&self.body.read(cx).focus_handle.clone());
-        }
+        window.focus(&self.body.read(cx).focus_handle.clone());
 
         let task = cx.spawn(async move |this, cx| {
             let written = cx
@@ -1524,24 +1273,10 @@ impl Composer {
             this.update(cx, |this, cx| {
                 let current = this.body.read(cx).text().to_string();
                 match written {
-                    // In the HTML editor it replaces the writing part as one
-                    // step the page's undo can take back, so a change made
-                    // meanwhile is not lost for good.
-                    Ok((new_subject, text)) if this.editing_html() => {
-                        this.write_into_editor(&text);
-                        this.subject_undo = None;
-                        if let Some(new_subject) = new_subject
-                            && this.subject.read(cx).text().trim().is_empty()
-                        {
-                            this.subject.update(cx, |input, cx| input.set_content(new_subject, cx));
-                            this.subject_undo = Some(subject);
-                        }
-                        this.writer = None;
-                    }
                     Ok(_) if current != body => {
                         this.assist_note = Some((
-                            "The message changed while it was being written, so nothing was \
-                             replaced. Try again."
+                            tr("The message changed while it was being written, so nothing was \
+                                replaced. Try again.")
                                 .into(),
                             true,
                         ));
@@ -1585,17 +1320,6 @@ impl Composer {
     }
 
     fn undo_tool(&mut self, cx: &mut Context<Self>) {
-        #[cfg(target_os = "macos")]
-        if std::mem::take(&mut self.html_undo) {
-            if let Some(editor) = self.active_editor() {
-                editor.borrow().command(crate::html_editor::Command::Undo);
-            }
-            if let Some(subject) = self.subject_undo.take() {
-                self.subject.update(cx, |input, cx| input.set_content(subject, cx));
-            }
-            cx.notify();
-            return;
-        }
         let Some((before, after)) = self.assist_undo.take() else { return };
         if self.body.read(cx).text() != after {
             return;
@@ -1620,7 +1344,7 @@ impl Composer {
             return None;
         }
         let ready = assistant.is_ready();
-        let connect = format!("{} to use the writing tools", assistant.what_to_connect());
+        let connect = trf("{action} to use the writing tools", &[("action", &assistant.what_to_connect())]);
 
         let link = |id: &'static str, label: SharedString| {
             div()
@@ -1654,17 +1378,18 @@ impl Composer {
 
         let selected = !self.body.read(cx).selection().is_empty();
         let body = self.body.read(cx).text().to_string();
-        let can_undo =
-            self.html_undo || self.assist_undo.as_ref().is_some_and(|(_, after)| *after == body);
+        let can_undo = self.assist_undo.as_ref().is_some_and(|(_, after)| *after == body);
 
         if let Some((job, _)) = &self.assist {
             let working = match job {
-                Job::Tool(tool) => format!(
-                    "{} {}\u{2026}",
-                    tool.working(),
-                    if selected { "the selection" } else { "your message" }
+                Job::Tool(tool) => trf(
+                    "{working} {what}\u{2026}",
+                    &[
+                        ("working", &tr(tool.working())),
+                        ("what", &if selected { tr("the selection") } else { tr("your message") }),
+                    ],
                 ),
-                Job::Write => "Writing your email\u{2026}".to_string(),
+                Job::Write => tr("Writing your email\u{2026}").to_string(),
             };
             return Some(
                 row.child(
@@ -1674,7 +1399,7 @@ impl Composer {
                         .child(SharedString::from(working)),
                 )
                 .child(
-                    link("assist-cancel", "Cancel".into())
+                    link("assist-cancel", tr("Cancel").into())
                         .on_click(cx.listener(|this, _, _, cx| this.cancel_tool(cx))),
                 )
                 .into_any_element(),
@@ -1692,7 +1417,7 @@ impl Composer {
                 .text_color(if writing { theme.text } else { theme.accent })
                 .hover(|s| s.text_color(theme.text))
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_writer(window, cx)))
-                .child("Write\u{2026}"),
+                .child(tr("Write\u{2026}")),
         );
 
         for tool in assist::Tool::ALL {
@@ -1709,7 +1434,7 @@ impl Composer {
                         window.focus(&this.body.read(cx).focus_handle.clone());
                         this.run_tool(tool, cx)
                     }))
-                    .child(tool.label()),
+                    .child(tr(tool.label())),
             );
         }
 
@@ -1726,11 +1451,11 @@ impl Composer {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.write_from_prompt(onboard_prompt.to_string(), window, cx)
                 }))
-                .child(onboard_label),
+                .child(tr(onboard_label)),
         );
 
         row = row.child(div().flex_1()).child(match can_undo {
-            true => link("assist-undo", "Undo".into())
+            true => link("assist-undo", tr("Undo").into())
                 .on_click(cx.listener(|this, _, window, cx| {
                     window.focus(&this.body.read(cx).focus_handle.clone());
                     this.undo_tool(cx)
@@ -1740,7 +1465,7 @@ impl Composer {
                 .flex_shrink_0()
                 .text_size(theme.small_text_size)
                 .text_color(theme.text_faint)
-                .child(if selected { "on the selection" } else { "on your message" })
+                .child(if selected { tr("on the selection") } else { tr("on your message") })
                 .into_any_element(),
         });
 
@@ -1781,9 +1506,9 @@ impl Composer {
         let prompts: Vec<(String, String)> = match (&writer.suggestions, self.replying_to) {
             (Some(found), _) => found.iter().map(|s| (s.clone(), s.clone())).collect(),
             (None, Some(_)) => {
-                assist::REPLY_PROMPTS.iter().map(|(l, p)| (l.to_string(), p.to_string())).collect()
+                assist::REPLY_PROMPTS.iter().map(|(l, p)| (tr(l).to_string(), p.to_string())).collect()
             }
-            (None, None) => assist::NEW_PROMPTS.iter().map(|(l, p)| (l.to_string(), p.to_string())).collect(),
+            (None, None) => assist::NEW_PROMPTS.iter().map(|(l, p)| (tr(l).to_string(), p.to_string())).collect(),
         };
         let thinking = writer.thinking;
 
@@ -1795,9 +1520,9 @@ impl Composer {
             .rounded_md()
             .cursor_pointer()
             .text_size(theme.small_text_size)
-            .bg(theme.accent)
-            .text_color(theme.text_on_accent)
-            .hover(|s| s.opacity(0.9))
+            .bg(theme.primary)
+            .text_color(theme.on_primary)
+            .hover(|s| s.bg(theme.primary_hover))
             .on_click(cx.listener({
                 let input = input.clone();
                 move |this, _, window, cx| {
@@ -1805,7 +1530,7 @@ impl Composer {
                     this.write_from_prompt(prompt, window, cx)
                 }
             }))
-            .child("Write");
+            .child(tr("Write"));
 
         let chips = prompts.into_iter().enumerate().map(|(ix, (label, prompt))| {
             div()
@@ -1866,7 +1591,7 @@ impl Composer {
                             div()
                                 .text_size(theme.small_text_size)
                                 .text_color(theme.text_faint)
-                                .child("Thinking of replies\u{2026}")
+                                .child(tr("Thinking of replies\u{2026}"))
                         })),
                 )
                 .into_any_element(),
@@ -1890,28 +1615,24 @@ fn answering(store: &Store, message: MessageId) -> Option<assist::Answering> {
     Some(assist::Answering { from, subject: envelope.subject, text })
 }
 
+/// The body is written on the theme's own page, so a dark window has a dark
+/// one. What is sent carries no colour of its own: the recipient's client
+/// draws it in theirs.
 fn body_style(text_size: f32, cx: &App) -> AreaStyle {
-    let (caret, selection) = page_marks();
+    let (caret, selection) = page_marks(cx.theme());
     AreaStyle {
         font_family: Some(cx.theme().mono_font.into()),
         font_size: Some(px(text_size)),
-        font_weight: None,
         line_height: None,
         caret: Some(caret),
         selection: Some(selection),
-        ink: None,
+        ink: Some(cx.theme().text),
     }
 }
 
-/// The caret, and the fill behind selected text, as drawn on [`PAGE`].
-///
-/// These are drawn on the page rather than on the window, so they come from
-/// the palette designed for a white ground rather than from the one the rest
-/// of the window is using. On the dark theme the window's own would put a
-/// white caret on white paper and a fill dark enough for near-white text
-/// under near-black [`INK`] — which is how both of them came to be invisible.
-fn page_marks() -> (gpui::Hsla, gpui::Hsla) {
-    (INK, Theme::new(ThemeId::Light).text_selection)
+/// The caret, and the fill behind selected text, as drawn on the page.
+fn page_marks(theme: &Theme) -> (Hsla, Hsla) {
+    (theme.text, theme.text_selection)
 }
 
 /// The address currently being typed: whatever follows the last comma.
@@ -1953,10 +1674,6 @@ impl Composer {
                     .gap_1p5()
                     .w_full()
                     .cursor_pointer()
-                    // Swallowed, or the dismissal on the window behind would
-                    // close the menu on the way down and this would reopen it
-                    // on the way up: a toggle that never turns off.
-                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .text_color(theme.text)
                     .hover(|s| s.text_color(theme.accent))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1974,14 +1691,7 @@ impl Composer {
                             .child("\u{25BE}"),
                     ),
             )
-            // Deferred, or the rows below this one paint over it: they are
-            // later siblings, and an absolutely positioned child is still
-            // painted with its parent. This is what `deferred` is for — the
-            // menu is laid out here and drawn last.
-            .children(
-                self.picking_from
-                    .then(|| gpui::deferred(self.render_identities(theme, cx)).into_any_element()),
-            )
+            .children(self.picking_from.then(|| self.render_identities(theme, cx)))
             .into_any_element()
     }
 
@@ -2009,7 +1719,7 @@ impl Composer {
             .border_1()
             .border_color(theme.border)
             .shadow_lg()
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .occlude()
             .children(self.identities.iter().enumerate().map(|(index, identity)| {
                 let chosen = identity.addr.eq_ignore_ascii_case(&current);
                 let picked = identity.clone();
@@ -2042,6 +1752,7 @@ impl Composer {
                             .child(SharedString::from(identity_label(identity))),
                     )
             }))
+            .z_index(10)
             .into_any_element()
     }
 
@@ -2072,12 +1783,11 @@ impl Composer {
                 self.body.update(cx, |area, cx| area.set_text(swapped, cx));
             }
             // The same swap in the HTML, where the signature is still the one
-            // that was put there; the editor is built again to show it.
+            // that was put there.
             if let Some(html) = &self.html
                 && let Some(swapped) = draft::resign_html(html, &was, &now)
             {
                 self.html = Some(swapped);
-                self.close_editor();
             }
         }
 
@@ -2161,13 +1871,13 @@ impl Composer {
                         .child(SharedString::from(match large {
                             // Said plainly, and still sendable. Spool does not
                             // know what the server at the other end accepts.
-                            true => format!(
-                                "{} attached \u{2014} many servers refuse messages this large",
-                                format_size(encoded.min(u32::MAX as usize) as u32),
+                            true => trf(
+                                "{size} attached \u{2014} many servers refuse messages this large",
+                                &[("size", &format_size(encoded.min(u32::MAX as usize) as u32))],
                             ),
-                            false => format!(
-                                "{} attached",
-                                format_size(encoded.min(u32::MAX as usize) as u32)
+                            false => trf(
+                                "{size} attached",
+                                &[("size", &format_size(encoded.min(u32::MAX as usize) as u32))],
                             ),
                         }))
                 }))
@@ -2175,7 +1885,7 @@ impl Composer {
                     div()
                         .text_size(theme.small_text_size)
                         .text_color(theme.red)
-                        .child(SharedString::from(format!("Could not attach {message}")))
+                        .child(SharedString::from(trf("Could not attach {what}", &[("what", &message)])))
                 }))
                 .into_any_element(),
         )
@@ -2232,14 +1942,14 @@ impl Composer {
                 )
         });
 
-        // `deferred` because painting order is document order: the Subject
-        // row is a later sibling of this one and would otherwise be drawn on
-        // top of the list, which is exactly what it did.
+        // Raised, or the Subject row, a later sibling of this one, would be
+        // drawn on top of the list.
         Some(
-            gpui::deferred(
                 div()
+                    .z_index(10)
+                    .occlude()
                     .absolute()
-                    .top_full()
+                    .top(crate::ui::relative(1.))
                     .left(px(76.))
                     .right(px(16.))
                     .mt_1()
@@ -2249,9 +1959,8 @@ impl Composer {
                     .border_1()
                     .border_color(theme.border)
                     .shadow_lg()
-                    .children(rows),
-            )
-            .into_any_element(),
+                    .children(rows)
+                    .into_any_element(),
         )
     }
 }
@@ -2265,39 +1974,18 @@ impl Focusable for Composer {
 impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-
-        // The HTML editor stands in for the text editor while the message is
-        // HTML. It is a native view over the window, so on a frame where
-        // something is drawn over the body — the address suggestions, the From
-        // menu — it steps aside, or it would cover them.
-        #[cfg(target_os = "macos")]
-        let editor = self.ensure_editor(window, cx);
-        #[cfg(target_os = "macos")]
-        let html_body = editor.as_ref().map(|editor| {
-            let covered = self.completion.is_some() || self.picking_from;
-            if covered {
-                editor.borrow_mut().hide();
-            }
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .bg(PAGE)
-                .child(match covered {
-                    true => div().flex_1().into_any_element(),
-                    false => crate::html_editor::EditorElement::new(editor.clone()).into_any_element(),
-                })
+        // The body keeps its own colours, which a change of theme leaves behind.
+        let style = body_style(self.text_size, cx);
+        self.body.update(cx, |body, cx| {
+            body.set_style(style, cx);
+            // As is what stands in it while empty, over a change of language.
+            body.set_placeholder(tr("Write your message\u{2026}"), cx);
         });
-        #[cfg(not(target_os = "macos"))]
-        let html_body: Option<gpui::Div> = None;
-        let editing_html = html_body.is_some();
+        self.subject.update(cx, |subject, cx| subject.set_placeholder(tr("Subject"), cx));
 
         // The window is titled with the subject, the way every mail client
-        // does it, so a stack of composers can be told apart from the Window
-        // menu alone. Set here rather than on a subscription because this is
-        // the one place that has both the window and the current text — and
-        // only when it changed, since it crosses into AppKit.
+        // does it, so a stack of composers can be told apart from the taskbar
+        // alone.
         let title = self.title(cx);
         if self.titled.as_deref() != Some(title.as_str()) {
             window.set_window_title(&title);
@@ -2308,7 +1996,7 @@ impl Render for Composer {
         let grouped = self.group.is_some();
         let problem: Option<String> = match grouped {
             true => self.group_problem(cx),
-            false => draft.problem().map(str::to_string),
+            false => draft.problem().map(|p| tr(p).to_string()),
         };
         let recipients = draft.recipients().len();
         let sending = self.sending;
@@ -2320,10 +2008,16 @@ impl Render for Composer {
         let group_panel = self.render_group_panel(&theme, cx);
         let (count_label, send_label) = match self.group_send_labels() {
             Some((count, send)) => (Some(count), send),
-            None => (None, "Send".to_string()),
+            None => (None, tr("Send").to_string()),
         };
 
-        let field = |label: &'static str, input: AnyElement| {
+        // Which field has the keyboard, for the line under it.
+        let to_focused = self.to.read(cx).focus_handle(cx).is_focused(window);
+        let cc_focused = self.cc.read(cx).focus_handle(cx).is_focused(window);
+        let bcc_focused = self.bcc.read(cx).focus_handle(cx).is_focused(window);
+        let subject_focused = self.subject.read(cx).focus_handle.is_focused(window);
+
+        let field = |label: &'static str, focused: bool, input: AnyElement| {
             div()
                 // Positioned, so a suggestion list can hang below the row
                 // rather than pushing the rest of the form down every time a
@@ -2332,61 +2026,212 @@ impl Render for Composer {
                 .flex()
                 .items_center()
                 .gap_3()
-                .px_4()
-                .py_2()
+                .mx_4()
+                .py_1p5()
+                .min_h(px(36.))
                 .border_b_1()
-                .border_color(theme.border_subtle)
+                .border_color(if focused { theme.accent } else { theme.border_subtle })
                 .child(
                     div()
-                        .w(px(56.))
+                        .w(px(64.))
                         .flex_shrink_0()
                         .text_size(theme.small_text_size)
-                        .text_color(theme.text_faint)
+                        .text_color(theme.text_muted)
                         .child(label),
                 )
                 .child(div().flex_1().min_w_0().child(input))
         };
 
-        // Tab order follows reading order. Without explicit stops gpui has no
-        // opinion about what "next" means.
-        // Reading order, and only the fields that are on screen: tabbing into
-        // a Cc that is not showing would move the caret somewhere invisible.
-        let mut stop = 0;
-        let mut next = || {
-            stop += 1;
-            stop - 1
+        // Cc and Bcc, at the end of the To line.
+        let link = |id: &'static str, label: &'static str, on: bool, tip: &'static str| {
+            div()
+                .id(id)
+                .flex_shrink_0()
+                .cursor_pointer()
+                .px_1p5()
+                .rounded(px(tokens::CONTROL_RADIUS))
+                .text_size(theme.small_text_size)
+                .text_color(if on { theme.accent } else { theme.text_muted })
+                .hover(|s| s.bg(theme.hover).text_color(theme.text))
+                .tooltip(tip)
+                .child(label)
         };
-        let _stops = [
-            self.to.read(cx).focus_handle(cx).tab_index(next()).tab_stop(!grouped),
-            self.cc.read(cx).focus_handle(cx).tab_index(next()).tab_stop(show_cc),
-            self.bcc.read(cx).focus_handle(cx).tab_index(next()).tab_stop(show_bcc),
-            self.subject.read(cx).focus_handle.clone().tab_index(next()).tab_stop(true),
-            self.body.read(cx).focus_handle.clone().tab_index(next()).tab_stop(true),
-        ];
 
-        let content = div()
-            // Its own context: `tab` moves between fields here, and the
-            // mailbox's single-letter bindings belong to a window showing a
-            // list, not to one you are typing into.
-            .key_context("Compose")
-            .track_focus(&self.focus_handle)
-            // A click anywhere gpui draws is a click outside the HTML editor —
-            // the editor's own clicks go straight to the page — so the
-            // keyboard comes back from it. Without this a click on To or Cc
-            // moves gpui's focus there while AppKit goes on sending every key
-            // to the page. In the capture phase, so a control that stops the
-            // click from bubbling still gets it.
-            .capture_any_mouse_down(cx.listener(|this, _, window, _| {
-                if this.editing_html() {
-                    #[cfg(target_os = "macos")]
-                    crate::html_editor::release_keyboard(window);
-                    let _ = window;
-                }
+        // The strip along the top: Send first, and what goes with sending.
+        let send_blocked = problem.is_some() || sending;
+        let status = match (&problem, count_label) {
+            (Some(reason), _) => reason.clone(),
+            (None, _) if sending => tr("Sending\u{2026}").into(),
+            (None, Some(count)) => count,
+            (None, None) => trn(recipients, "{n} recipient", "{n} recipients"),
+        };
+        let toolbar = div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_2()
+            .mx(px(tokens::PANE_GAP))
+            .mt(px(tokens::PANE_GAP))
+            .px_2()
+            .h(px(tokens::COMMAND_BAR_HEIGHT))
+            .rounded(px(tokens::PANE_RADIUS))
+            .bg(theme.elevated)
+            .shadow_sm()
+            .child(
+                div()
+                    .id("compose-send")
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1p5()
+                    .px_3()
+                    .h(px(tokens::CONTROL_HEIGHT))
+                    .rounded(px(tokens::CONTROL_RADIUS))
+                    .when(!send_blocked, |s| {
+                        s.cursor_pointer()
+                            .bg(theme.primary)
+                            .text_color(theme.on_primary)
+                            .hover(|s| s.bg(theme.primary_hover))
+                    })
+                    // Disabled rather than absent: the reason it cannot send
+                    // is shown along the same strip.
+                    .when(send_blocked, |s| {
+                        s.bg(theme.selected_inactive).text_color(theme.text_faint)
+                    })
+                    .tooltip(crate::keys::label("cmd-enter"))
+                    .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
+                    .child(
+                        svg()
+                            .path(icons::SEND)
+                            .size(px(14.))
+                            .text_color(if send_blocked { theme.text_faint } else { theme.on_primary }),
+                    )
+                    .child(send_label),
+            )
+            .child(
+                div()
+                    .id("compose-attach")
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1p5()
+                    .px_2()
+                    .h(px(tokens::CONTROL_HEIGHT))
+                    .rounded(px(tokens::CONTROL_RADIUS))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover))
+                    .on_click(cx.listener(|this, _, _, cx| this.choose_files(cx)))
+                    .child(svg().path(icons::PAPERCLIP).size(px(14.)).text_color(theme.text_muted))
+                    .child(tr("Attach")),
+            )
+            .child(self.render_format_toggle(&theme, cx))
+            .children(self.render_remind(&theme, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(theme.small_text_size)
+                    .text_color(theme.text_faint)
+                    .child(SharedString::from(status)),
+            )
+            .child(
+                div()
+                    .id("compose-discard")
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .size(px(tokens::CONTROL_HEIGHT))
+                    .rounded(px(tokens::CONTROL_RADIUS))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover))
+                    .tooltip(tr("Discard"))
+                    .on_click(cx.listener(|this, _, window, cx| this.discard(window, cx)))
+                    .child(svg().path(icons::DELETE).size(px(15.)).text_color(theme.red)),
+            );
+
+        // The message itself, on a card under the strip.
+        let card = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .m(px(tokens::PANE_GAP))
+            .rounded(px(tokens::PANE_RADIUS))
+            .bg(theme.background)
+            .overflow_hidden()
+            .pt_1()
+            // Stacked from the top down, so that a list hanging from one row
+            // is drawn over the rows under it.
+            .child(field(tr("From"), false, self.render_from(&theme, cx)).z_index(5))
+            .child(match group_to {
+                Some(group_to) => field(tr("To"), false, group_to).z_index(4),
+                None => field(tr("To"), to_focused, self.to.clone().into_any_element())
+                    .z_index(4)
+                    .child(
+                        link("compose-cc", tr("Cc"), show_cc, if show_cc { tr("Hide Cc") } else { tr("Add Cc") })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_cc = !this.show_cc;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        link("compose-bcc", tr("Bcc"), show_bcc, if show_bcc { tr("Hide Bcc") } else { tr("Add Bcc") })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_bcc = !this.show_bcc;
+                                cx.notify();
+                            })),
+                    )
+                    .children(self.render_completion(Recipients::To, &theme, cx)),
+            })
+            .children(show_cc.then(|| {
+                field(tr("Cc"), cc_focused, self.cc.clone().into_any_element())
+                    .z_index(3)
+                    .children(self.render_completion(Recipients::Cc, &theme, cx))
             }))
+            .children(show_bcc.then(|| {
+                field(tr("Bcc"), bcc_focused, self.bcc.clone().into_any_element())
+                    .z_index(2)
+                    .children(self.render_completion(Recipients::Bcc, &theme, cx))
+            }))
+            .child(field(tr("Subject"), subject_focused, self.subject.clone().into_any_element()))
+            .children(fill_row.map(|row| field(tr("Fill in"), false, row)))
+            .children(self.render_tools(&theme, cx))
+            .child(
+                // A block, not a flex row: a flex row stretches the area to
+                // exactly its own height, and then there is nothing to scroll.
+                div()
+                    .id("compose-body")
+                    .flex_1()
+                    .min_h_0()
+                    .px_4()
+                    .py_3()
+                    .overflow_y_scroll()
+                    .bg(theme.background)
+                    .text_color(theme.text)
+                    // The face and size are set on the area itself, not here.
+                    // See `AreaStyle`.
+                    .child(self.body.clone()),
+            )
+            .children(self.render_attachments(&theme, cx))
+            .children(error.map(|message| {
+                div()
+                    .px_4()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .text_size(theme.small_text_size)
+                    .text_color(theme.red)
+                    .child(SharedString::from(message))
+            }));
+
+        div()
+            .track_focus(&self.focus_handle)
             // Anywhere else is a dismissal, which is what every menu does and
             // what stops one being left open behind the message being written.
             .on_mouse_down(
-                gpui::MouseButton::Left,
+                MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     if this.picking_from {
                         this.picking_from = false;
@@ -2410,176 +2255,22 @@ impl Render for Composer {
             // purpose. There is nowhere in a composer a file could be dropped
             // and mean anything else, and a drop zone that only accepts files
             // in one rectangle is one people miss.
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                this.attach_paths(paths.paths(), cx);
-            }))
+            .on_file_drop({
+                let this = cx.entity().downgrade();
+                move |paths, _, app| {
+                    let _ = this.update(app, |this, cx| this.attach_paths(paths, cx));
+                }
+            })
             .size_full()
             .flex()
-            .bg(theme.background)
+            .bg(theme.canvas)
             .font_family(theme.font)
             .text_size(theme.text_size)
             .text_color(theme.text)
             .line_height(px(18.))
             // The message, and beside it — for a group — who it goes to.
-            .child(div().flex().flex_col().flex_1().min_w_0().h_full()
-            .child(field("From", self.render_from(&theme, cx)))
-            .child(match group_to {
-                Some(group_to) => field("To", group_to),
-                None => field("To", self.to.clone().into_any_element())
-                    .children(self.render_completion(Recipients::To, &theme, cx)),
-            })
-            .children(show_cc.then(|| {
-                field("Cc", self.cc.clone().into_any_element())
-                    .children(self.render_completion(Recipients::Cc, &theme, cx))
-            }))
-            .children(show_bcc.then(|| {
-                field("Bcc", self.bcc.clone().into_any_element())
-                    .children(self.render_completion(Recipients::Bcc, &theme, cx))
-            }))
-            .child(field("Subject", self.subject.clone().into_any_element()))
-            .children(fill_row.map(|row| field("Fill in", row)))
-            .children(self.render_tools(&theme, cx))
-            .children(html_body)
-            .when(!editing_html, |this| this.child(
-                // A block, not a flex row: a flex row stretches the area to
-                // exactly its own height, and then there is nothing to scroll.
-                div()
-                    .id("compose-body")
-                    .flex_1()
-                    .min_h_0()
-                    .px_4()
-                    .py_3()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.body_scroll)
-                    .bg(PAGE)
-                    .text_color(INK)
-                    // The face and size are set on the area itself, not here:
-                    // it shapes during layout, where a style set on this div
-                    // has already gone out of scope. See `AreaStyle`.
-                    .child(self.body.clone()),
-            ))
-            .children(self.render_attachments(&theme, cx))
-            .children(error.map(|message| {
-                div()
-                    .px_4()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .text_size(theme.small_text_size)
-                    .text_color(theme.red)
-                    .child(SharedString::from(message))
-            }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .px_4()
-                    .py_2p5()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .when(!grouped, |row| row.child(
-                                div()
-                                    .id("compose-cc")
-                                    .cursor_pointer()
-                                    .text_size(theme.small_text_size)
-                                    .text_color(theme.text_faint)
-                                    .hover(|s| s.text_color(theme.text))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_cc = !this.show_cc;
-                                        cx.notify();
-                                    }))
-                                    .child(if show_cc { "Hide Cc" } else { "Add Cc" }),
-                            ))
-                            .when(!grouped, |row| row.child(
-                                div()
-                                    .id("compose-bcc")
-                                    .cursor_pointer()
-                                    .text_size(theme.small_text_size)
-                                    .text_color(theme.text_faint)
-                                    .hover(|s| s.text_color(theme.text))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_bcc = !this.show_bcc;
-                                        cx.notify();
-                                    }))
-                                    .child(if show_bcc { "Hide Bcc" } else { "Add Bcc" }),
-                            ))
-                            .child(self.render_format_toggle(&theme, cx))
-                            .child(
-                                div()
-                                    .id("compose-attach")
-                                    .cursor_pointer()
-                                    .text_size(theme.small_text_size)
-                                    .text_color(theme.text_faint)
-                                    .hover(|s| s.text_color(theme.text))
-                                    .on_click(cx.listener(|this, _, _, cx| this.choose_files(cx)))
-                                    .child("Attach\u{2026}"),
-                            )
-                            .child(
-                                div()
-                                    .id("compose-discard")
-                                    .cursor_pointer()
-                                    .text_size(theme.small_text_size)
-                                    .text_color(theme.text_faint)
-                                    .hover(|s| s.text_color(theme.red))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.discard(window, cx)
-                                    }))
-                                    .child("Discard"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .children(self.render_remind(&theme, cx))
-                            .child(
-                                div()
-                                    .text_size(theme.small_text_size)
-                                    .text_color(theme.text_faint)
-                                    .child(SharedString::from(match (&problem, count_label) {
-                                        (Some(reason), _) => reason.clone(),
-                                        (None, _) if sending => "Sending\u{2026}".into(),
-                                        (None, Some(count)) => count,
-                                        (None, None) => format!(
-                                            "{recipients} recipient{}",
-                                            if recipients == 1 { "" } else { "s" }
-                                        ),
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .id("compose-send")
-                                    .px_3()
-                                    .py_1p5()
-                                    .rounded_md()
-                                    .when(problem.is_none() && !sending, |s| {
-                                        s.cursor_pointer()
-                                            .bg(theme.accent)
-                                            .text_color(theme.text_on_accent)
-                                            .hover(|s| s.opacity(0.9))
-                                    })
-                                    // Disabled rather than absent: the reason
-                                    // it cannot send is shown next to it.
-                                    .when(problem.is_some() || sending, |s| {
-                                        s.bg(theme.selected_inactive).text_color(theme.text_faint)
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
-                                    .child(send_label),
-                            ),
-                    ),
-            ))
-            .children(group_panel);
-
-        let title = self.titled.clone().unwrap_or_default();
-        crate::frame::wrap(crate::frame::TitleBar::Titled(title.into()), content, window, cx)
+            .child(div().flex().flex_col().flex_1().min_w_0().h_full().child(toolbar).child(card))
+            .children(group_panel)
     }
 }
 
@@ -2587,7 +2278,7 @@ impl Workspace {
     /// Opens a blank message from the selected account.
     pub fn open_compose(&mut self, cx: &mut Context<Self>) {
         let Some(from) = self.sending_identity() else {
-            self.status = "No account configured to send from".into();
+            self.status = tr("No account configured to send from").into();
             cx.notify();
             return;
         };
@@ -2614,7 +2305,7 @@ impl Workspace {
     /// a closed draft reachable at all.
     pub fn resume_draft(&mut self, cx: &mut Context<Self>) {
         let Some((id, draft)) = self.restored_draft.take() else {
-            self.status = "No saved draft".into();
+            self.status = tr("No saved draft").into();
             cx.notify();
             return;
         };
@@ -2687,7 +2378,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let Some(from) = self.reply_identity(&envelope, &body) else {
-            self.status = "No account configured to send from".into();
+            self.status = tr("No account configured to send from").into();
             cx.notify();
             return;
         };
@@ -2734,7 +2425,7 @@ impl Workspace {
             .map(|account| Address::new(account.name.clone(), account.email.clone()))
             .or_else(|| self.sending_identity());
         let Some(identity) = identity else {
-            self.status = "No account configured to send from".into();
+            self.status = tr("No account configured to send from").into();
             cx.notify();
             return;
         };
@@ -2752,7 +2443,7 @@ impl Workspace {
     /// filled everything in starts at the writing.
     pub(crate) fn compose_mailto(&mut self, mail: spool_core::mailto::Mailto, cx: &mut Context<Self>) {
         let Some(from) = self.sending_identity() else {
-            self.say("No account configured to send from", cx);
+            self.say(tr("No account configured to send from"), cx);
             return;
         };
         let mut draft = Draft::new(from);
@@ -2795,7 +2486,7 @@ impl Workspace {
         // The same rule as a reply: a message forwarded on goes out from the
         // address it came to.
         let Some(from) = self.reply_identity(&envelope, &body) else {
-            self.status = "No account configured to send from".into();
+            self.status = tr("No account configured to send from").into();
             cx.notify();
             return;
         };
@@ -2841,8 +2532,7 @@ impl Workspace {
         let count = files.len();
 
         self.set_sticky_status(match count {
-            1 => "Fetching the attachment\u{2026}".into(),
-            n => format!("Fetching {n} attachments\u{2026}"),
+            n => trn(n, "Fetching the attachment\u{2026}", "Fetching {n} attachments\u{2026}"),
         });
         cx.notify();
 
@@ -2882,7 +2572,7 @@ impl Workspace {
 
                 this.set_sticky_status(match missing.is_empty() {
                     true => String::new(),
-                    false => format!("Could not attach {}", missing.join(", ")),
+                    false => trf("Could not attach {files}", &[("files", &missing.join(", "))]),
                 });
                 this.open_composer(&draft, Focus::Recipients, None, cx);
             })
@@ -2917,7 +2607,7 @@ impl Workspace {
     ) {
         // Windows that have closed leave their handle behind; this is the
         // only moment worth sweeping them.
-        self.composers.retain(|handle| handle.read(cx).is_ok());
+        self.composers.retain(|handle| handle.entity(cx).is_ok());
 
         if let Some(answering) = draft.replying_to
             && let Some(open) = self.composer_answering(answering, cx)
@@ -2942,53 +2632,41 @@ impl Workspace {
         // mailbox is still in the middle of opening it, and cannot read it.
         let reminders = self.settings.follow_ups;
 
-        // Cascaded rather than stacked: a second composer landing exactly on
-        // the first is a window you cannot see is there.
-        let step = self.composers.len().min(6) as f32 * 26.;
         // A group's needs room down the right for who it goes to.
-        let (width, height) = if group.is_some() { (1060., 680.) } else { (720., 620.) };
-        let mut bounds = Bounds::centered(None, size(px(width), px(height)), cx);
-        bounds.origin += point(px(step), px(step));
-
-        let options = WindowOptions {
-            titlebar: Some(TitlebarOptions {
-                title: Some("New Message".into()),
-                // The mailbox draws its own chrome because its sidebar runs to
-                // the top of the window. A composer is an ordinary window and
-                // takes the system's, which is part of what makes it feel like
-                // a document rather than a dialog.
-                appears_transparent: false,
-                traffic_light_position: None,
-            }),
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(420.), px(320.))),
-            ..Default::default()
+        let size = if group.is_some() { (1060., 680.) } else { (760., 640.) };
+        let spec = WindowSpec {
+            title: tr("New Message").into(),
+            context: "Compose",
+            size,
+            min_size: Some((420., 320.)),
+            position: None,
+            maximized: false,
+            fixed: false,
         };
 
-        let opened = crate::frame::open(cx, options, |window, cx| {
-            cx.new(|cx| {
-                Composer::new(
-                    &draft, focus, draft_id, identities, store, workspace, group, text_size, reminders, window,
-                    cx,
-                )
-            })
+        let opened = open_window(cx, spec, move |window, cx| {
+            Composer::new(
+                &draft, focus, draft_id, identities, store, workspace, group, text_size, reminders, window,
+                cx,
+            )
         });
 
         match opened {
             Ok(handle) => {
+                let attached = handle.clone();
                 handle
                     .update(cx, |composer, window, cx| {
-                        composer.attach(handle);
+                        composer.attach(attached.clone());
 
                         // Saved on the way out however the window is closed:
-                        // the red button does not go through this app's own
+                        // the close button does not go through this app's own
                         // close action. Skipped once the draft has been dealt
                         // with, because by then the window is going away and
                         // reaching into it again is an error in the log.
                         let settled = composer.settled();
                         window.on_window_should_close(cx, move |_, cx| {
                             if !settled.get() {
-                                handle
+                                attached
                                     .update(cx, |composer, _, cx| composer.hand_back(cx))
                                     .ok();
                             }
@@ -2999,7 +2677,7 @@ impl Workspace {
                 self.composers.push(handle);
             }
             Err(e) => {
-                self.status = format!("Could not open the composer: {e}");
+                self.status = trf("Could not open the composer: {error}", &[("error", &e)]);
                 cx.notify();
             }
         }
@@ -3014,13 +2692,13 @@ impl Workspace {
         message: MessageId,
         cx: &mut Context<Self>,
     ) -> Option<WindowHandle<Composer>> {
-        self.composers.retain(|handle| handle.read(cx).is_ok());
+        self.composers.retain(|handle| handle.entity(cx).is_ok());
         self.composers
             .iter()
             .find(|handle| {
-                handle.read(cx).map(|c| c.replying_to == Some(message)).unwrap_or(false)
+                handle.entity(cx).is_ok_and(|c| c.read(cx).replying_to == Some(message))
             })
-            .copied()
+            .cloned()
     }
 
     /// Writes out every open composer's draft.
@@ -3032,13 +2710,13 @@ impl Workspace {
         for handle in &composers {
             // Windows that have already closed are not errors to report; they
             // saved on the way out.
-            if handle.read(cx).is_err() {
+            if handle.entity(cx).is_err() {
                 continue;
             }
             handle.update(cx, |composer, _, cx| composer.save_now(cx)).ok();
         }
         self.composers = composers;
-        self.composers.retain(|handle| handle.read(cx).is_ok());
+        self.composers.retain(|handle| handle.entity(cx).is_ok());
     }
 
     /// This account's signature, from `accounts.toml`.
@@ -3180,7 +2858,9 @@ pub(crate) async fn deliver(store: Store, draft: Draft) -> anyhow::Result<String
         .iter()
         .find(|a| a.email.eq_ignore_ascii_case(&draft.from.addr))
         .or_else(|| config.accounts.first())
-        .with_context(|| format!("no account configured for {}", draft.from.addr))?;
+        .with_context(|| {
+            crate::i18n::trf("no account configured for {address}", &[("address", &draft.from.addr)])
+        })?;
 
     let credentials = account.credentials().await?;
 
@@ -3320,14 +3000,14 @@ mod tests {
 
     #[test]
     fn the_page_can_be_written_and_read_on_in_every_theme() {
-        use super::{INK, PAGE};
-        use crate::theme::{ThemeId, contrast};
+        use crate::theme::{Theme, ThemeId, contrast};
 
         for id in ThemeId::ALL {
-            let (caret, selection) = super::page_marks();
+            let theme = Theme::new(id);
+            let (caret, selection) = super::page_marks(&theme);
 
             // The caret has to be findable against the paper it sits on.
-            let against_page = contrast(caret, PAGE);
+            let against_page = contrast(caret, theme.background);
             assert!(
                 against_page >= 4.5,
                 "{}: the caret is only {against_page:.1}:1 against the page",
@@ -3335,7 +3015,7 @@ mod tests {
             );
 
             // And the ink has to survive being selected.
-            let ink_on_selection = contrast(INK, selection);
+            let ink_on_selection = contrast(theme.text, selection);
             assert!(
                 ink_on_selection >= 4.5,
                 "{}: ink on the selection is only {ink_on_selection:.1}:1",
@@ -3343,7 +3023,7 @@ mod tests {
             );
 
             // A fill you cannot tell from the paper is not a selection.
-            let selection_on_page = contrast(selection, PAGE);
+            let selection_on_page = contrast(selection, theme.background);
             assert!(
                 selection_on_page >= 1.5,
                 "{}: the selection is only {selection_on_page:.2}:1 against the page",

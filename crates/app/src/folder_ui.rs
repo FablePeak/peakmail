@@ -9,13 +9,20 @@
 //! so it names the mailbox, says how many messages go with it, and refuses
 //! outright for the special-use folders every account needs.
 
-use gpui::{AnyElement, Context, Entity, FontWeight, SharedString, Window, div, prelude::*, px};
+use crate::ui::prelude::*;
+use crate::ui::{
+    AnyElement, Context, Entity, FontWeight, SharedString, Subscription, Window, div, px,
+};
 use spool_core::{AccountId, MailboxId, MailboxRole};
 use spool_net::{Config, FolderOp};
 use spool_store::Scope;
 
 use crate::{
-    activity::ActivityKind, text_input::TextInput, theme::Theme, workspace::Workspace,
+    activity::ActivityKind,
+    i18n::{tr, trf, trn},
+    text_input::TextInput,
+    theme::{Theme, tokens},
+    workspace::Workspace,
 };
 
 /// What the prompt on screen is about to do.
@@ -36,7 +43,7 @@ pub struct FolderPrompt {
     pub delimiter: String,
     pub busy: bool,
     pub error: Option<String>,
-    _subscription: Option<gpui::Subscription>,
+    _subscription: Option<Subscription>,
 }
 
 impl Workspace {
@@ -88,7 +95,10 @@ impl Workspace {
             && let Some(folder) = self.mailboxes.iter().find(|m| m.id == mailbox)
             && folder.role != MailboxRole::Other
         {
-            self.status = format!("{} is a special folder and cannot be changed", folder.name);
+            self.status = trf(
+                "{name} is a special folder and cannot be changed",
+                &[("name", &folder.name)],
+            );
             cx.notify();
             return;
         }
@@ -98,9 +108,12 @@ impl Workspace {
             _ => {
                 let placeholder = match action {
                     FolderAction::Create { .. } => {
-                        format!("Folder name \u{2014} {delimiter} to nest it")
+                        trf(
+                            "Folder name \u{2014} {delimiter} to nest it",
+                            &[("delimiter", &delimiter)],
+                        )
                     }
-                    _ => "New path".to_string(),
+                    _ => tr("New path").to_string(),
                 };
                 let existing = match action {
                     FolderAction::Rename { mailbox } => self
@@ -224,13 +237,16 @@ impl Workspace {
                                 .upsert_mailbox(account_id, path, MailboxRole::Other)
                                 .map(|id| {
                                     this.scope = Scope::Mailbox(id);
-                                    format!("Created {path}")
+                                    trf("Created {path}", &[("path", path)])
                                 }),
                             (FolderOp::Rename { to, .. }, Some(mailbox)) => store
                                 .rename_mailbox(mailbox, to, &delimiter)
                                 .map(|moved| match moved {
-                                    1 => format!("Renamed to {to}"),
-                                    n => format!("Renamed to {to} and {} inside it", n - 1),
+                                    1 => trf("Renamed to {to}", &[("to", to)]),
+                                    n => trf(
+                                        "Renamed to {to} and {count} inside it",
+                                        &[("to", to), ("count", &(n - 1))],
+                                    ),
                                 }),
                             (FolderOp::Delete { path }, Some(mailbox)) => {
                                 // Standing in a folder that no longer exists
@@ -239,8 +255,11 @@ impl Workspace {
                                     this.scope = Scope::Everything;
                                 }
                                 store.delete_mailbox(mailbox).map(|count| match count {
-                                    0 => format!("Deleted {path}"),
-                                    n => format!("Deleted {path} and {n} messages"),
+                                    0 => trf("Deleted {path}", &[("path", path)]),
+                                    n => trf(
+                                        "Deleted {path} and {count} messages",
+                                        &[("path", path), ("count", &n)],
+                                    ),
                                 })
                             }
                             _ => Ok(String::new()),
@@ -251,7 +270,7 @@ impl Workspace {
                             Ok(message) => message,
                             // The server did it; only the local copy is stale,
                             // and the next sync reconciles it.
-                            Err(e) => format!("Done on the server, but: {e:#}"),
+                            Err(e) => trf("Done on the server, but: {error}", &[("error", &format!("{e:#}"))]),
                         });
                         this.refresh_folders(cx);
                         this.reload(cx);
@@ -285,16 +304,16 @@ impl Workspace {
                     .iter()
                     .any(|m| m.account_id == account && m.path.eq_ignore_ascii_case(&path))
                 {
-                    return Err(format!("{path} already exists"));
+                    return Err(trf("{path} already exists", &[("path", &path)]));
                 }
                 Ok((account, FolderOp::Create { path }, None))
             }
             FolderAction::Rename { mailbox } => {
                 let folder =
-                    self.mailboxes.iter().find(|m| m.id == mailbox).ok_or("no such folder")?;
+                    self.mailboxes.iter().find(|m| m.id == mailbox).ok_or(tr("no such folder"))?;
                 let path = clean_path(typed, delimiter)?;
                 if path == folder.path {
-                    return Err("That is the name it already has".into());
+                    return Err(tr("That is the name it already has").into());
                 }
                 Ok((
                     folder.account_id,
@@ -304,7 +323,7 @@ impl Workspace {
             }
             FolderAction::Delete { mailbox } => {
                 let folder =
-                    self.mailboxes.iter().find(|m| m.id == mailbox).ok_or("no such folder")?;
+                    self.mailboxes.iter().find(|m| m.id == mailbox).ok_or(tr("no such folder"))?;
                 Ok((
                     folder.account_id,
                     FolderOp::Delete { path: folder.path.clone() },
@@ -323,7 +342,7 @@ impl Workspace {
 
         let (title, detail, confirm) = match prompt.action {
             FolderAction::Create { .. } => {
-                ("New folder".to_string(), String::new(), "Create")
+                (tr("New folder").to_string(), String::new(), tr("Create"))
             }
             FolderAction::Rename { mailbox } => {
                 let name = self
@@ -332,25 +351,23 @@ impl Workspace {
                     .find(|m| m.id == mailbox)
                     .map(|m| m.path.clone())
                     .unwrap_or_default();
-                (format!("Rename {name}"), String::new(), "Rename")
+                (trf("Rename {name}", &[("name", &name)]), String::new(), tr("Rename"))
             }
             FolderAction::Delete { mailbox } => {
                 let folder = self.mailboxes.iter().find(|m| m.id == mailbox);
                 let name = folder.map(|m| m.path.clone()).unwrap_or_default();
                 let held = folder.map(|m| m.total).unwrap_or(0);
                 (
-                    format!("Delete {name}?"),
+                    trf("Delete {name}?", &[("name", &name)]),
                     match held {
-                        0 => "The folder is empty. This cannot be undone.".to_string(),
-                        1 => "The message in it is deleted from the server too. \
-                              This cannot be undone."
-                            .to_string(),
-                        n => format!(
-                            "All {n} messages in it are deleted from the server too. \
-                             This cannot be undone."
+                        0 => tr("The folder is empty. This cannot be undone.").to_string(),
+                        n => trn(
+                            n as usize,
+                            "The message in it is deleted from the server too. This cannot be undone.",
+                            "All {n} messages in it are deleted from the server too. This cannot be undone.",
                         ),
                     },
-                    "Delete",
+                    tr("Delete"),
                 )
             }
         };
@@ -379,13 +396,14 @@ impl Workspace {
                         .flex()
                         .flex_col()
                         .gap_3()
-                        .rounded_lg()
-                        .bg(theme.panel)
+                        .rounded(px(tokens::PANE_RADIUS))
+                        .shadow_lg()
+                        .bg(theme.elevated)
                         .border_1()
                         .border_color(theme.border)
-                        // The modal swallows its own clicks so the scrim does
+                        // The modal takes its own clicks so the scrim does
                         // not close it out from under the caret.
-                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .occlude()
                         .child(
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -429,9 +447,9 @@ impl Workspace {
                                         .text_size(theme.small_text_size)
                                         .text_color(theme.text_faint)
                                         .child(if busy {
-                                            "Talking to the server\u{2026}"
+                                            tr("Talking to the server\u{2026}")
                                         } else {
-                                            "enter to confirm \u{00b7} escape to cancel"
+                                            tr("enter to confirm \u{00b7} escape to cancel")
                                         }),
                                 )
                                 .child(
@@ -441,8 +459,12 @@ impl Workspace {
                                         .py_1()
                                         .rounded_md()
                                         .cursor_pointer()
-                                        .bg(if destructive { theme.red } else { theme.accent })
-                                        .text_color(theme.panel)
+                                        .bg(if destructive { theme.red } else { theme.primary })
+                                        .text_color(if destructive {
+                                            theme.text_on_accent
+                                        } else {
+                                            theme.on_primary
+                                        })
                                         .when(busy, |s| s.opacity(0.5))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.confirm_folder_prompt(cx);
@@ -478,18 +500,24 @@ async fn run(email: &str, op: &FolderOp) -> anyhow::Result<()> {
 fn clean_path(typed: &str, delimiter: &str) -> Result<String, String> {
     let path = typed.trim();
     if path.is_empty() {
-        return Err("A folder needs a name".into());
+        return Err(tr("A folder needs a name").into());
     }
     if path.contains(['\r', '\n', '"']) {
-        return Err("A folder name cannot contain quotes or line breaks".into());
+        return Err(tr("A folder name cannot contain quotes or line breaks").into());
     }
     if !delimiter.is_empty() {
         let trimmed = path.trim_matches(|c: char| delimiter.starts_with(c));
         if trimmed.is_empty() || path.contains(&format!("{delimiter}{delimiter}")) {
-            return Err(format!("{delimiter} separates folder names; it cannot stand alone"));
+            return Err(trf(
+                "{delimiter} separates folder names; it cannot stand alone",
+                &[("delimiter", &delimiter)],
+            ));
         }
         if trimmed != path {
-            return Err(format!("A folder name cannot start or end with {delimiter}"));
+            return Err(trf(
+                "A folder name cannot start or end with {delimiter}",
+                &[("delimiter", &delimiter)],
+            ));
         }
     }
     Ok(path.to_string())

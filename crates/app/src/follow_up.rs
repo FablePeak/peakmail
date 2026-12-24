@@ -9,7 +9,11 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use gpui::{AnyElement, Context, SharedString, Task, div, prelude::*};
+use nsh_core::element::{self, ParentElement as _};
+
+use crate::i18n::{tr, trf, trn};
+use crate::ui::prelude::*;
+use crate::ui::{AnyElement, Context, SharedString, Task, div, px};
 use spool_core::follow_up::{FollowUp, Waiting, follow_up_instructions, follow_up_prompt, read_follow_up};
 use spool_core::{AccountId, Address, MailboxRole};
 use spool_store::follow_up::Reminder;
@@ -233,13 +237,16 @@ impl Workspace {
             this.update(cx, |this, cx| match found {
                 Ok(Some((envelope, body))) => this.follow_up_on(envelope, body, reminder.nudge.clone(), cx),
                 Ok(None) => this.say(
-                    format!(
-                        "The sent copy of \u{201c}{}\u{201d} is not here to answer. Sync Sent and try again.",
-                        reminder.subject
+                    trf(
+                        "The sent copy of \u{201c}{subject}\u{201d} is not here to answer. Sync Sent and try again.",
+                        &[("subject", &reminder.subject)],
                     ),
                     cx,
                 ),
-                Err(e) => this.say(format!("Could not open the follow-up: {e:#}"), cx),
+                Err(e) => this.say(
+                    trf("Could not open the follow-up: {error}", &[("error", &format!("{e:#}"))]),
+                    cx,
+                ),
             })
             .ok();
         })
@@ -269,9 +276,6 @@ impl Workspace {
         }
         let now = now();
         let shown = if self.follow_ups.expanded { due.len() } else { due.len().min(SHOWN) };
-        // A width fixed before the text is measured, as the list's rows have:
-        // gpui only ellipsizes text whose width is definite when it is
-        // measured, and one left to flex is cut at a guess instead.
         let text_width = (self.list_width() - 1. - 24. - BUTTONS).max(40.);
         let hidden = due.len() - shown;
 
@@ -282,7 +286,7 @@ impl Workspace {
             .map(|(ix, reminder)| {
                 let (nudge_id, done_id) = (reminder.message_id.clone(), reminder.message_id.clone());
                 let subject = match reminder.subject.as_str() {
-                    "" => "(no subject)".to_string(),
+                    "" => tr("(no subject)").to_string(),
                     subject => subject.to_string(),
                 };
                 div()
@@ -292,23 +296,23 @@ impl Workspace {
                     .min_w_0()
                     .child(
                         div()
-                            .w(gpui::px(text_width))
-                            .flex_none()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .line_clamp(1)
+                            .w(px(text_width))
+                            .flex_shrink_0()
+                            .truncate()
                             .text_size(theme.small_text_size)
                             .text_color(theme.text_faint)
                             .child(
-                                gpui::StyledText::new(SharedString::from(format!(
-                                    "{} \u{00b7} {subject} \u{00b7} {}",
-                                    reminder.sent_to,
-                                    waited(now - reminder.sent_at)
-                                )))
-                                .with_highlights([(
-                                    0..reminder.sent_to.len(),
-                                    gpui::HighlightStyle { color: Some(theme.text), ..Default::default() },
-                                )]),
+                                // Who it went to stands out from the rest.
+                                element::text(SharedString::default())
+                                    .number_of_lines(1)
+                                    .child(
+                                        element::text(SharedString::from(reminder.sent_to.clone()))
+                                            .text_color(theme.text),
+                                    )
+                                    .child(element::text(SharedString::from(format!(
+                                        " \u{00b7} {subject} \u{00b7} {}",
+                                        waited(now - reminder.sent_at)
+                                    )))),
                             ),
                     )
                     .child(
@@ -323,7 +327,7 @@ impl Workspace {
                             .text_color(theme.accent)
                             .hover(|s| s.bg(theme.hover))
                             .on_click(cx.listener(move |this, _, _, cx| this.nudge(&nudge_id, cx)))
-                            .child("Nudge"),
+                            .child(tr("Nudge")),
                     )
                     .child(
                         div()
@@ -337,7 +341,7 @@ impl Workspace {
                             .text_color(theme.text_faint)
                             .hover(|s| s.bg(theme.hover).text_color(theme.text_muted))
                             .on_click(cx.listener(move |this, _, _, cx| this.dismiss_follow_up(&done_id, cx)))
-                            .child("Done"),
+                            .child(tr("Done")),
                     )
                     .into_any_element()
             })
@@ -357,10 +361,7 @@ impl Workspace {
                     div()
                         .text_size(theme.small_text_size)
                         .text_color(theme.text_muted)
-                        .child(match due.len() {
-                            1 => "\u{21a9} Waiting on a reply".to_string(),
-                            n => format!("\u{21a9} Waiting on {n} replies"),
-                        }),
+                        .child(trn(due.len(), "\u{21a9} Waiting on a reply", "\u{21a9} Waiting on {n} replies")),
                 )
                 .children(rows)
                 .when(hidden > 0 || self.follow_ups.expanded && due.len() > SHOWN, |strip| {
@@ -376,8 +377,8 @@ impl Workspace {
                                 cx.notify();
                             }))
                             .child(match hidden {
-                                0 => "Show fewer".to_string(),
-                                n => format!("{n} more"),
+                                0 => tr("Show fewer").to_string(),
+                                n => trn(n, "{n} more", "{n} more"),
                             }),
                     )
                 })
@@ -393,7 +394,7 @@ async fn look_at_reminders(
     store: &Store,
     ready: bool,
     authors: &[(AccountId, String)],
-    cx: &mut gpui::AsyncApp,
+    cx: &mut crate::ui::AsyncApp,
 ) -> Option<String> {
     let store_now = store.clone();
     let checked = cx
@@ -472,10 +473,12 @@ fn named(to: &[Address], cc: &[Address]) -> String {
         name => name.to_string(),
     };
     match everyone.as_slice() {
-        [] => "Nobody".to_string(),
+        [] => tr("Nobody").to_string(),
         [one] => name(one),
-        [one, two] => format!("{} and {}", name(one), name(two)),
-        [one, rest @ ..] => format!("{} and {} others", name(one), rest.len()),
+        [one, two] => trf("{one} and {two}", &[("one", &name(one)), ("two", &name(two))]),
+        [one, rest @ ..] => {
+            trf("{one} and {n} others", &[("one", &name(one)), ("n", &rest.len())])
+        }
     }
 }
 

@@ -12,7 +12,9 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*};
+use crate::i18n::{tr, trf};
+use crate::ui::prelude::*;
+use crate::ui::{AnyElement, Context, FontWeight, SharedString, Window, div};
 use spool_core::priority::{
     self as sort, Addressed, BATCH, Candidate, Kind, QuickReply, quick_reply_instructions,
     quick_reply_prompt, read_quick_replies, read_triage, triage_instructions, triage_prompt,
@@ -234,7 +236,7 @@ impl Workspace {
 
     /// Asks to turn Priority on, where something needed it.
     fn ask_for_priority(&mut self, cx: &mut Context<Self>) {
-        self.say("Turn on \u{201c}Sort new mail by priority\u{201d} in Settings \u{2192} AI", cx);
+        self.say(tr("Turn on \u{201c}Sort new mail by priority\u{201d} in Settings \u{2192} AI"), cx);
         crate::assist::open_settings(&cx.entity().downgrade(), cx);
     }
 
@@ -292,14 +294,14 @@ impl Workspace {
                 .await;
             this.update(cx, |this, cx| match moved {
                 Ok(true) => {
-                    this.say(format!("Moved into Priority. Mail from {sender} will be sorted with this in mind"), cx);
+                    this.say(trf("Moved into Priority. Mail from {sender} will be sorted with this in mind", &[("sender", &sender)]), cx);
                     this.priority_changed(cx);
                 }
                 Ok(false) => {
-                    this.say(format!("Moved out of Priority. Mail from {sender} will be sorted with this in mind"), cx);
+                    this.say(trf("Moved out of Priority. Mail from {sender} will be sorted with this in mind", &[("sender", &sender)]), cx);
                     this.priority_changed(cx);
                 }
-                Err(e) => this.say(format!("Couldn\u{2019}t change Priority: {e:#}"), cx),
+                Err(e) => this.say(trf("Couldn\u{2019}t change Priority: {error}", &[("error", &format!("{e:#}"))]), cx),
             })
             .ok();
         })
@@ -344,8 +346,8 @@ impl Workspace {
         let replies: Vec<QuickReply> = open.replies.clone().unwrap_or_default();
 
         let what = match triage.kind {
-            Kind::Reply => "Needs a reply",
-            _ => "Needs you",
+            Kind::Reply => tr("Needs a reply"),
+            _ => tr("Needs you"),
         };
         let line: SharedString = match triage.reason.trim() {
             "" => what.into(),
@@ -396,7 +398,7 @@ impl Workspace {
                     div()
                         .text_size(theme.small_text_size)
                         .text_color(theme.text_muted)
-                        .line_clamp(2)
+                        .number_of_lines(2)
                         .child(preview),
                 )
         });
@@ -406,12 +408,12 @@ impl Workspace {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .mx_6()
+                .mx_4()
                 .mt_3()
                 .px_3()
                 .py_2()
                 .rounded_md()
-                .bg(theme.panel)
+                .bg(theme.strip)
                 .border_1()
                 .border_color(theme.border)
                 .text_size(theme.small_text_size)
@@ -430,32 +432,13 @@ impl Workspace {
                                 .text_color(theme.text_faint)
                                 .hover(|s| s.text_color(theme.text))
                                 .on_click(cx.listener(|this, _, _, cx| this.mark_priority_now(cx)))
-                                .child("Not priority"),
+                                .child(tr("Not priority")),
                         ),
                 )
                 .children((!open.replies.as_ref().is_none_or(Vec::is_empty)).then(|| {
                     div().flex().gap_2().children(cards)
                 }))
                 .into_any_element(),
-        )
-    }
-
-    /// The list header's Priority button, while Priority is on.
-    pub(crate) fn render_priority_toggle(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.settings.priority {
-            return None;
-        }
-        let on = self.filter == Filter::Priority;
-        Some(
-            crate::chrome::toggle_button(
-                "priority-filter",
-                PRIORITY.into(),
-                if on { "Show all mail".into() } else { "Show priority mail".into() },
-                on,
-                theme,
-            )
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_priority_filter_now(cx)))
-            .into_any_element(),
         )
     }
 }
@@ -558,8 +541,8 @@ async fn write_quick_replies(
     store: &Store,
     you: &[You],
     since: i64,
-    this: &gpui::WeakEntity<Workspace>,
-    cx: &mut gpui::AsyncApp,
+    this: &crate::ui::WeakEntity<Workspace>,
+    cx: &mut crate::ui::AsyncApp,
 ) -> Option<String> {
     let store_now = store.clone();
     let wanting = cx

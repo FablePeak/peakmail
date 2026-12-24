@@ -1,10 +1,9 @@
 //! The account and folder sidebar.
 
-use std::time::Duration;
-
-use gpui::{
-    Animation, AnimationExt, AnyElement, Context, Hsla, SharedString, Window, div, ease_in_out,
-    prelude::*, px,
+use crate::ui::prelude::*;
+use crate::ui::{
+    AnyElement, App, ClickEvent, Context, ElementId, FontWeight, Hsla, MouseButton, MouseDownEvent,
+    SharedString, Window, div, px, svg,
 };
 use spool_core::{Account, Mailbox, MailboxRole};
 
@@ -14,9 +13,8 @@ use crate::update::Stage;
 use spool_store::Scope;
 
 use crate::{
-    frame,
-    perf::format_count,
-    theme::Theme,
+    i18n::{grouped, tr},
+    theme::{Theme, tokens},
     workspace::{DraggedMessages, Workspace},
 };
 
@@ -32,7 +30,7 @@ impl Workspace {
         theme: &Theme,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
         // The row the keyboard is on, while the sidebar has the keyboard.
         let ring = self.sidebar_ring(window);
 
@@ -44,8 +42,7 @@ impl Workspace {
         // piece of the sidebar's order that is the reader's rather than the
         // server's.
         let accounts = self.sorted_accounts();
-        let emails: std::rc::Rc<Vec<String>> =
-            std::rc::Rc::new(accounts.iter().map(|a| a.email.clone()).collect());
+        
         for account in accounts {
             let folders: Vec<&Mailbox> = self
                 .mailboxes
@@ -55,7 +52,6 @@ impl Workspace {
             sections.push(self.render_account_section(
                 account,
                 &folders,
-                &emails,
                 ring.as_ref(),
                 theme,
                 cx,
@@ -68,32 +64,9 @@ impl Workspace {
             .w(px(self.sidebar_width()))
             .flex_shrink_0()
             .h_full()
-            .bg(theme.panel)
-            .rounded_tl(frame::corners(window).0)
-            // The sidebar runs the whole height of the window, so its own top
-            // strip is where the traffic lights live. No rule crosses it: that
-            // continuous panel down the side of the window is most of what
-            // makes it read as a Mac app rather than a web page.
-            .child(
-                frame::handle(div(), window)
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .h(px(crate::chrome::HEADER_HEIGHT))
-                    .flex_shrink_0()
-                    .pl(px(crate::chrome::TRAFFIC_LIGHT_INSET))
-                    .pr_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(theme.small_text_size)
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.text_muted)
-                            .child("Spool"),
-                    ),
-            )
+            .overflow_hidden()
+            // On the canvas itself, with no card of its own.
+            .bg(theme.canvas)
             .child(
                 div()
                     .id("sidebar-scroll")
@@ -102,7 +75,7 @@ impl Workspace {
                     .key_context("Sidebar")
                     .track_focus(&self.sidebar_focus)
                     .on_mouse_down(
-                        gpui::MouseButton::Left,
+                        MouseButton::Left,
                         cx.listener(|this, _, window, _| window.focus(&this.sidebar_focus)),
                     )
                     .flex()
@@ -117,6 +90,7 @@ impl Workspace {
                             .then(|| self.render_unified_row(ring.as_ref(), theme, cx)),
                     )
                     .children(sections)
+                    .child(self.render_add_account(theme, cx))
                     // Below the folders, because a folder is where mail is and
                     // an extension's panel is something about it.
                     .children(self.render_extension_panels(theme)),
@@ -164,14 +138,14 @@ impl Workspace {
                                 .items_center()
                                 .gap_1p5()
                                 .text_size(theme.small_text_size)
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.text_faint)
                                 .children(contributed.glyph.clone().map(|g| div().child(g)))
                                 .child(contributed.title.clone()),
                         )
                         .child(
                             div()
-                                .id(gpui::SharedString::from(format!(
+                                .id(SharedString::from(format!(
                                     "panel-{}",
                                     contributed.qualified
                                 )))
@@ -233,9 +207,7 @@ impl Workspace {
                         .flex_shrink_0()
                         .text_color(if failed { theme.red } else { theme.text_faint })
                         .when_some(why.clone(), |s, why| {
-                            s.tooltip(move |_, cx| {
-                                cx.new(|_| crate::chrome::Tip { text: why.clone() }).into()
-                            })
+                            s.tooltip(why.clone())
                         })
                         .child(status)
                 }))
@@ -245,13 +217,11 @@ impl Workspace {
                         .flex_shrink_0()
                         .cursor_pointer()
                         .text_color(theme.accent)
-                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .font_weight(FontWeight::MEDIUM)
                         .hover(|s| s.underline())
                         .on_click(cx.listener(|workspace, _, _, cx| workspace.advance_update(cx)))
                         .child(label)
                 }))
-                .when(self.settings.clients, |s| s.child(clients_button(theme, cx)))
-                .child(settings_button(theme))
                 .into_any_element(),
         )
     }
@@ -286,7 +256,7 @@ impl Workspace {
                 folder_row(
                     "all-mail",
                     crate::icons::FOLDER_ALL,
-                    "All Mail".into(),
+                    tr("All Mail").into(),
                     unread,
                     total,
                     here,
@@ -299,16 +269,43 @@ impl Workspace {
                     // Not in any account's tree, and nothing to fold: its
                     // glyph starts where the accounts' triangles do.
                     Disclosure::Omitted,
-                    cx.listener(|this, _, _, cx| {
+                    cx.listener(|this, _, window, cx| {
+                        window.focus(&this.sidebar_focus);
                         this.sidebar_cursor = Some(RowKey::AllMail);
                         this.select_scope(Scope::Everything, cx)
                     }),
                 )
-                .when(ring == Some(&RowKey::AllMail), |row| row.bg(theme.selected))
+                .when(ring == Some(&RowKey::AllMail), |row| row.bg(theme.folder_selected))
                 .when(ring.is_none() && here, |row| {
-                    row.bg(theme.selected_inactive)
+                    row.bg(theme.folder_selected)
                 }),
             )
+            .into_any_element()
+    }
+
+    /// The last line under the accounts: another one.
+    fn render_add_account(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("sidebar-add-account")
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .h(px(36.))
+            .mt_2()
+            .px_3()
+            .rounded(px(tokens::CONTROL_RADIUS))
+            .cursor_pointer()
+            .text_color(theme.accent)
+            .hover(|s| s.bg(theme.hover))
+            .on_click(cx.listener(|_, _, _, cx| {
+                let workspace = cx.entity();
+                cx.defer(move |cx| {
+                    let section = crate::settings_ui::Section::Accounts;
+                    crate::settings_window::open_at(workspace.clone(), section, cx);
+                    workspace.update(cx, |workspace, cx| workspace.add_account(cx));
+                });
+            }))
+            .child(tr("Add account"))
             .into_any_element()
     }
 
@@ -316,7 +313,6 @@ impl Workspace {
         &self,
         account: &Account,
         folders: &[&Mailbox],
-        emails: &std::rc::Rc<Vec<String>>,
         ring: Option<&RowKey>,
         theme: &Theme,
         cx: &mut Context<Self>,
@@ -325,6 +321,7 @@ impl Workspace {
         let account_id = account.id;
         let email = account.email.clone();
         let collapsed = self.settings.sidebar.account_collapsed(&email);
+        let dropping = self.drop_account.as_deref() == Some(email.as_str());
 
         // What a collapsed account is hiding. Shown only when it is hiding
         // something: the point of folding an account away is that it stops
@@ -359,42 +356,32 @@ impl Workspace {
         };
         let onto = email.clone();
         let line = theme.accent;
-        let order = emails.clone();
 
         let header = div()
             .id(SharedString::from(format!("account-{}", account.id)))
             // Accounts are dragged into the order you want them read in. It
             // is the header that moves, not a folder: everything below an
             // account belongs to it, so the section travels whole.
-            .on_drag(dragged, move |account, _, _, cx| {
-                cx.new(|_| crate::message_list::DragGhost {
-                    label: account.label.clone(),
-                })
-            })
-            // A line on the edge the account will settle against, rather than
+            .drag_preview(crate::message_list::drag_pill(&dragged.label, theme))
+            .on_drag(dragged)
+            // An outline around the account it will settle beside, rather than
             // a filled row: a filled row is what dropping *mail into* a
             // folder looks like, and these two gestures live inches apart.
-            .drag_over::<crate::workspace::DraggedAccount>({
-                let order = order.clone();
+            .on_drag_hover::<crate::workspace::DraggedAccount>({
                 let onto = onto.clone();
-                move |style, dragged, _, _| {
-                    let from = order.iter().position(|e| e == dragged.email.as_ref());
-                    let to = order.iter().position(|e| e == &onto);
-                    match (from, to) {
-                        (Some(from), Some(to)) if from < to => {
-                            style.border_color(line).border_b_1()
-                        }
-                        (Some(_), Some(_)) => style.border_color(line).border_t_1(),
-                        _ => style,
-                    }
-                }
+                cx.listener(move |this, over: &bool, _, cx| {
+                    this.drop_account = over.then(|| onto.clone());
+                    cx.notify();
+                })
             })
             .on_drop(cx.listener({
                 let onto = onto.clone();
                 move |this, dragged: &crate::workspace::DraggedAccount, _, cx| {
+                    this.drop_account = None;
                     this.reorder_account(dragged, &onto, cx);
                 }
             }))
+            .when(dropping, |s| s.border_1().border_color(line))
             .flex()
             .items_center()
             .gap_2()
@@ -403,17 +390,18 @@ impl Workspace {
             .mt_2()
             .rounded_md()
             .when(ring == Some(&RowKey::Account(account_id)), |s| {
-                s.bg(theme.selected)
+                s.bg(theme.folder_selected)
             })
             .cursor_pointer()
             .hover(|s| s.bg(theme.hover))
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
+                window.focus(&this.sidebar_focus);
                 this.sidebar_cursor = Some(RowKey::Account(account_id));
                 this.select_scope(Scope::Account(account_id), cx)
             }))
             .on_mouse_down(
-                gpui::MouseButton::Right,
-                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     this.open_folder_menu(MenuTarget::Account(account_id), event.position, cx);
                     cx.stop_propagation();
                 }),
@@ -439,7 +427,7 @@ impl Workspace {
                     .min_w_0()
                     .text_size(theme.small_text_size)
                     .text_color(theme.text_muted)
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::SEMIBOLD)
                     .truncate()
                     .child(SharedString::from(account.name.clone())),
             )
@@ -463,9 +451,9 @@ impl Workspace {
                         div()
                             .flex_shrink_0()
                             .text_size(theme.small_text_size)
-                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.count)
-                            .child(format_count(hidden_unread as usize))
+                            .child(grouped(hidden_unread as usize))
                             .into_any_element()
                     }),
                 },
@@ -488,7 +476,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .child(header)
-            .child(div().flex().flex_col().px_2().gap_px().children(rows))
+            .child(div().flex().flex_col().px_2().gap(px(1.)).children(rows))
             .into_any_element()
     }
 
@@ -502,7 +490,7 @@ impl Workspace {
         context: &FolderRows,
         node: &crate::folder_tree::Node<'_>,
         depth: usize,
-        rows: &mut Vec<gpui::AnyElement>,
+        rows: &mut Vec<AnyElement>,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) {
@@ -539,7 +527,8 @@ impl Workspace {
             path: node.path.clone(),
         };
         let ringed = context.ring.as_ref() == Some(&key);
-        let on_click = cx.listener(move |this, _, _, cx| {
+        let on_click = cx.listener(move |this, _, window, cx| {
+            window.focus(&this.sidebar_focus);
             this.sidebar_cursor = Some(key.clone());
             match id {
                 Some(id) => this.select_mailbox(id, cx),
@@ -569,7 +558,7 @@ impl Workspace {
         let mut row = folder_row(
             SharedString::from(format!("folder-{}-{}", context.email, node.path)),
             crate::icons::folder(node.role()),
-            node.name.clone().into(),
+            crate::folder_tree::display_name(node.role(), &node.name).into(),
             unread,
             total,
             id.is_some_and(|id| self.scope == Scope::Mailbox(id)),
@@ -582,28 +571,30 @@ impl Workspace {
         );
 
         if let Some(id) = id {
-            let drop_bg = theme.selected;
-            let drop_border = theme.focus_ring;
+            let over = self.drop_folder == Some(id);
             row = row
                 // Every folder is a destination. The highlight is the only
                 // thing telling you the drop will land, so it goes on the row
                 // itself rather than on a container.
-                .drag_over::<DraggedMessages>(move |style, _, _, _| {
-                    style.bg(drop_bg).border_color(drop_border)
-                })
+                .on_drag_hover::<DraggedMessages>(cx.listener(move |this, over: &bool, _, cx| {
+                    this.drop_folder = over.then_some(id);
+                    cx.notify();
+                }))
                 .on_drop(cx.listener(move |this, dragged: &DraggedMessages, _, cx| {
+                    this.drop_folder = None;
                     this.drop_on_mailbox(dragged, id, cx);
                 }))
                 // Right-click acts on the row under the pointer, not on the
                 // selection: renaming a folder should not first move you into
                 // it and load a thousand messages you did not ask for.
                 .on_mouse_down(
-                    gpui::MouseButton::Right,
-                    cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                         this.open_folder_menu(MenuTarget::Folder(id), event.position, cx);
                         cx.stop_propagation();
                     }),
-                );
+                )
+                .when(over, |s| s.bg(theme.selected).border_color(theme.focus_ring));
         }
 
         // Like the message list's selection: full strength on the row the
@@ -611,10 +602,8 @@ impl Workspace {
         // inactive shade on the open mailbox otherwise — so it is plain which
         // side the arrows will move.
         let open = id.is_some_and(|id| self.scope == Scope::Mailbox(id));
-        if ringed {
-            row = row.bg(theme.selected);
-        } else if open {
-            row = row.bg(theme.selected_inactive);
+        if ringed || open {
+            row = row.bg(theme.folder_selected);
         }
         rows.push(row.into_any_element());
 
@@ -673,14 +662,13 @@ pub fn reorder(rows: &[String], moved: &str, onto: &str) -> Vec<String> {
 /// here", and a click that means both that and "open this" would be a click
 /// nobody could aim.
 fn twisty(
-    id: impl Into<gpui::ElementId>,
+    id: impl Into<ElementId>,
     collapsed: bool,
     theme: &Theme,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> gpui::Stateful<gpui::Div> {
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> crate::ui::Div {
     div()
         .id(id)
-        .group(TWISTY_GROUP)
         .flex()
         .items_center()
         .justify_center()
@@ -688,18 +676,14 @@ fn twisty(
         .flex_shrink_0()
         .rounded_sm()
         .cursor_pointer()
-        .on_click(move |event, window, cx| {
-            // Without this the row underneath also fires, and opening a
-            // folder's children would move you into it.
-            cx.stop_propagation();
-            on_click(event, window, cx);
-        })
+        .hover(|s| s.bg(theme.hover))
+        // A press goes to the innermost thing that listens, so the row
+        // underneath does not also fire.
+        .on_click(on_click)
         // A drawn chevron rather than the ▸ ▾ characters, which at this size
-        // are a few pixels across and hard to tell apart. An svg is tinted
-        // by its own colour rather than its parent's, so the whole column
-        // lighting it on hover goes through the group.
+        // are a few pixels across and hard to tell apart.
         .child(
-            gpui::svg()
+            svg()
                 .path(if collapsed {
                     crate::icons::CHEVRON_RIGHT
                 } else {
@@ -707,80 +691,15 @@ fn twisty(
                 })
                 .size(px(TWISTY_ICON))
                 .flex_shrink_0()
-                .text_color(theme.text_muted)
-                .group_hover(TWISTY_GROUP, |s| s.text_color(theme.text)),
-        )
-}
-
-/// Names the triangle's column, so hovering anywhere in it lights the chevron.
-const TWISTY_GROUP: &str = "twisty";
-
-/// A gear at the foot of the sidebar, for Settings.
-///
-/// The Mac has Settings in its menu bar, where everybody looks for it.
-/// Nothing else has a menu bar, and a shortcut is no help to somebody who
-/// does not know it yet — so it is here on every platform, out of the way of
-/// the toolbar's buttons that act on mail.
-fn settings_button(theme: &Theme) -> gpui::Stateful<gpui::Div> {
-    let tip: SharedString =
-        format!("Settings ({})", crate::keys::label("cmd-,")).into();
-    let (muted, bright) = (theme.text_faint, theme.text);
-    div()
-        .id("sidebar-settings")
-        .group("sidebar-settings")
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(22.))
-        .flex_shrink_0()
-        .rounded_md()
-        .cursor_pointer()
-        .hover(|s| s.bg(theme.hover))
-        .tooltip(move |_, cx| cx.new(|_| crate::chrome::Tip { text: tip.clone() }).into())
-        .on_click(|_, window, cx| {
-            window.dispatch_action(Box::new(crate::actions::OpenSettings), cx)
-        })
-        .child(
-            gpui::svg()
-                .path(crate::icons::SETTINGS)
-                .size(px(14.))
-                .text_color(muted)
-                .group_hover("sidebar-settings", move |s| s.text_color(bright)),
-        )
-}
-
-/// Clients, once it has been added: beside the gear rather than in the
-/// toolbar, because it opens a window of its own instead of acting on mail,
-/// and drawn the same way as the gear so the two read as a pair.
-fn clients_button(theme: &Theme, cx: &mut Context<Workspace>) -> gpui::Stateful<gpui::Div> {
-    let (muted, bright) = (theme.text_faint, theme.text);
-    div()
-        .id("sidebar-clients")
-        .group("sidebar-clients")
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(22.))
-        .flex_shrink_0()
-        .rounded_md()
-        .cursor_pointer()
-        .hover(|s| s.bg(theme.hover))
-        .tooltip(|_, cx| cx.new(|_| crate::chrome::Tip { text: "Clients".into() }).into())
-        .on_click(cx.listener(|this, _, _, cx| this.open_clients(cx)))
-        .child(
-            gpui::svg()
-                .path(crate::icons::PERSON)
-                .size(px(14.))
-                .text_color(muted)
-                .group_hover("sidebar-clients", move |s| s.text_color(bright)),
+                .text_color(theme.text_muted),
         )
 }
 
 /// How big a folder's mark is drawn, inside its 14-point column.
-const FOLDER_ICON: f32 = 13.;
+const FOLDER_ICON: f32 = 15.;
 
 /// How big the chevron is drawn, inside its column.
-const TWISTY_ICON: f32 = 10.;
+const TWISTY_ICON: f32 = 11.;
 
 /// The width of the disclosure column, which every row reserves whether or not
 /// it has a triangle — otherwise a folder's glyph sits in a different place
@@ -791,39 +710,21 @@ const TWISTY_WIDTH: f32 = 14.;
 ///
 /// Enough to read as a level, not so much that four levels of a Dovecot
 /// account run out of sidebar to be indented in.
-const INDENT: f32 = 11.;
+const INDENT: f32 = 14.;
 
 /// The mark a row wears while it is being synced.
 ///
-/// A dot that breathes rather than a spinning glyph: it occupies exactly the
-/// space the count did, so no row changes width when a sync starts, and there
-/// is no font on the machine whose spinner characters are all the same width.
-/// It says only "something is happening here", which is all this corner of the
-/// row can honestly say mid-fetch.
-fn spinner(theme: &Theme) -> impl IntoElement {
+/// A dot: it occupies exactly the space the count did, so no row changes width
+/// when a sync starts. It says only "something is happening here", which is
+/// all this corner of the row can honestly say mid-fetch.
+fn spinner(theme: &Theme) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
     div()
         .flex_shrink_0()
         .flex()
         .items_center()
         .justify_center()
         .w(px(14.))
-        .child(
-            div()
-                .size(px(6.))
-                .rounded_full()
-                .bg(theme.accent)
-                .with_animation(
-                    "folder-sync",
-                    Animation::new(Duration::from_millis(900))
-                        .repeat()
-                        .with_easing(ease_in_out),
-                    |dot, delta| {
-                        // Fades down and back rather than to nothing: a dot that
-                        // vanishes reads as a row losing its badge.
-                        dot.opacity(0.35 + 0.65 * (delta * std::f32::consts::TAU).sin().abs())
-                    },
-                ),
-        )
+        .child(div().size(px(7.)).rounded_full().bg(theme.accent))
 }
 
 /// What the right-hand corner of a row shows.
@@ -861,7 +762,7 @@ fn corner(syncing: bool, problem: Option<SharedString>) -> Corner {
 /// sidebar otherwise never uses. The reason is on hover, since a sentence in a
 /// 200-point column is a sentence nobody can read — the dot is what has to be
 /// noticed.
-fn failing(reason: SharedString, theme: &Theme) -> impl IntoElement {
+fn failing(reason: SharedString, theme: &Theme) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
     div()
         .id("connection-failing")
         .flex_shrink_0()
@@ -870,19 +771,14 @@ fn failing(reason: SharedString, theme: &Theme) -> impl IntoElement {
         .justify_center()
         .w(px(14.))
         .h(px(14.))
-        .tooltip(move |_, cx| {
-            cx.new(|_| crate::chrome::Tip {
-                text: reason.clone(),
-            })
-            .into()
-        })
+        .tooltip(reason.clone())
         .child(div().size(px(6.)).rounded_full().bg(theme.red))
 }
 
 /// What a folder row has in the column its triangle goes in.
 enum Disclosure {
     /// A folder with children: the triangle that folds them away.
-    Triangle(gpui::AnyElement),
+    Triangle(AnyElement),
     /// A folder without: the column kept, empty, so that a folder with
     /// children and one without still line their names up.
     Space,
@@ -894,7 +790,7 @@ enum Disclosure {
 /// selected and hover states cannot drift apart.
 #[allow(clippy::too_many_arguments)]
 fn folder_row(
-    id: impl Into<gpui::ElementId>,
+    id: impl Into<ElementId>,
     // The folder's mark: one of `crate::icons`, drawn rather than typed, so
     // it is the same size and weight on every platform's fonts.
     icon: &'static str,
@@ -910,8 +806,8 @@ fn folder_row(
     // `disclosure` is what goes in the triangle's column.
     depth: usize,
     disclosure: Disclosure,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> gpui::Stateful<gpui::Div> {
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> crate::ui::Div {
     let text_color = if selected {
         theme.text
     } else {
@@ -922,17 +818,18 @@ fn folder_row(
         .id(id)
         .flex()
         .items_center()
-        .gap_1p5()
+        .gap_2()
         .px_2()
         .pl(px(8. + depth as f32 * INDENT))
-        .py_1()
-        .rounded_md()
+        .h(px(36.))
+        .flex_shrink_0()
+        .rounded(px(tokens::CONTROL_RADIUS))
         .cursor_pointer()
         // Transparent rather than absent: a border that only exists while
         // something is dragged over would shift the row by a pixel.
         .border_1()
-        .border_color(gpui::transparent_black())
-        .when(selected, |s| s.bg(theme.selected))
+        .border_color(crate::ui::transparent_black())
+        .when(selected, |s| s.bg(theme.folder_selected))
         .when(!selected, |s| s.hover(|s| s.bg(theme.hover)))
         .on_click(on_click)
         .children(match disclosure {
@@ -947,7 +844,7 @@ fn folder_row(
                 .flex()
                 .items_center()
                 .child(
-                    gpui::svg()
+                    svg()
                         .path(icon)
                         .size(px(FOLDER_ICON))
                         .text_color(if selected { accent } else { theme.text_faint }),
@@ -960,7 +857,7 @@ fn folder_row(
                 .truncate()
                 .text_color(text_color)
                 .when(unread > 0, |s| {
-                    s.font_weight(gpui::FontWeight::MEDIUM)
+                    s.font_weight(FontWeight::MEDIUM)
                         .text_color(theme.text)
                 })
                 .child(name),
@@ -977,13 +874,13 @@ fn folder_row(
                 .text_size(theme.small_text_size)
                 .when(unread > 0, |s| {
                     s.text_color(theme.count)
-                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .font_weight(FontWeight::MEDIUM)
                 })
                 .when(unread == 0, |s| s.text_color(theme.text_faint))
                 .child(if unread > 0 {
-                    format_count(unread as usize)
+                    grouped(unread as usize)
                 } else if total > 0 {
-                    format_count(total as usize)
+                    grouped(total as usize)
                 } else {
                     String::new()
                 })

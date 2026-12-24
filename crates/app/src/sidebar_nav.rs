@@ -12,7 +12,7 @@
 //! what the keys walk is exactly what is on screen: a folded account's folders
 //! are not there to be walked into.
 
-use gpui::{Context, Window};
+use crate::ui::{Context, Window};
 use spool_core::AccountId;
 use spool_store::Scope;
 

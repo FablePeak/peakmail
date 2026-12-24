@@ -2024,7 +2024,7 @@ fn with_envelopes<R>(
                 // Several: no single index walk gives them in date order, and
                 // fetching each inbox through the index and then sorting is the
                 // slow way round — 90ms for the first page of a 150,000-message
-                // bench against 30ms for scanning the table, which is what
+                // store against 30ms for scanning the table, which is what
                 // listing every folder did. The `+` keeps SQLite on the scan.
                 _ => {
                     let places = vec!["?"; inboxes.len()].join(", ");

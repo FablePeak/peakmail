@@ -10,7 +10,7 @@
   bigger to be seen at all. The viewBox is cropped to the artwork for the same
   reason — what is left is margin, and margin here is icon that is not there.
 
-  gpui rasterises this to an alpha mask and tints it with the element's text
+  The app rasterises this to an alpha mask and tints it with the element's text
   colour, so the stroke colour below only makes the file valid on its own.
   What matters is the shape, and that all of it is opaque.
 -->

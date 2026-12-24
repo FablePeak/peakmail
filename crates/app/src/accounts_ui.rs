@@ -11,9 +11,10 @@
 //! password is not read back into the form, so a stray keystroke cannot
 //! silently replace a working credential with a truncated one.
 
-use gpui::{
-    AnyElement, Context, Div, Entity, FontWeight, Pixels, SharedString, Stateful, Window, div,
-    prelude::*, px,
+use crate::ui::prelude::*;
+use crate::ui::{
+    AnyElement, Context, Div, ElementId, Entity, FontWeight, Pixels, SharedString,
+    Stateful, Window, div, px, transparent_black,
 };
 use spool_net::{
     AccountConfig, Auth, Config, Probe, Provider, ProviderId, Security, Slot, oauth, probe,
@@ -22,6 +23,7 @@ use spool_net::{
 use spool_store::Scope;
 
 use crate::{
+    i18n::{tr, trf, trn},
     text_area::{AreaStyle, TextArea},
     text_input::TextInput,
     theme::Theme,
@@ -66,31 +68,31 @@ impl Field {
 
     fn label(self) -> &'static str {
         match self {
-            Field::Name => "Account name",
-            Field::Email => "Email address",
-            Field::Password => "Password",
-            Field::ImapHost => "Server",
-            Field::ImapPort => "Port",
-            Field::ImapUser => "Username",
-            Field::SmtpHost => "Server",
-            Field::SmtpPort => "Port",
-            Field::SmtpUser => "Username",
-            Field::ClientId => "Client ID",
-            Field::ClientSecret => "Client secret",
+            Field::Name => tr("Account name"),
+            Field::Email => tr("Email address"),
+            Field::Password => tr("Password"),
+            Field::ImapHost => tr("Server"),
+            Field::ImapPort => tr("Port"),
+            Field::ImapUser => tr("Username"),
+            Field::SmtpHost => tr("Server"),
+            Field::SmtpPort => tr("Port"),
+            Field::SmtpUser => tr("Username"),
+            Field::ClientId => tr("Client ID"),
+            Field::ClientSecret => tr("Client secret"),
         }
     }
 
     fn placeholder(self) -> &'static str {
         match self {
-            Field::Name => "Work",
+            Field::Name => tr("Work"),
             Field::Email => "me@example.com",
-            Field::Password => "App-specific password",
+            Field::Password => tr("App-specific password"),
             Field::ImapHost => "imap.example.com",
             Field::ImapPort => "993",
-            Field::ImapUser => "Same as the address",
+            Field::ImapUser => tr("Same as the address"),
             Field::SmtpHost => "smtp.example.com",
             Field::SmtpPort => "465",
-            Field::SmtpUser => "Same as IMAP",
+            Field::SmtpUser => tr("Same as IMAP"),
             Field::ClientId => "\u{2026}.apps.googleusercontent.com",
             Field::ClientSecret => "GOCSPX-\u{2026}",
         }
@@ -102,14 +104,14 @@ impl Field {
     }
 }
 
-/// How the last "Test connection" went.
+/// How the last tr("Test connection") went.
 pub enum ProbeState {
     Idle,
     Running,
     Done(Probe),
 }
 
-/// How the last "Sign in with Google" went.
+/// How the last tr("Sign in with Google") went.
 pub enum SignInState {
     Idle,
     /// The browser is open and the loopback listener is waiting.
@@ -163,7 +165,6 @@ pub struct AccountEditor {
     pub signature: Entity<TextArea>,
     /// The signature's box, which scrolls once the signature is taller than
     /// it: an HTML signature pasted in is dozens of lines.
-    pub signature_scroll: gpui::ScrollHandle,
     pub probe: ProbeState,
     pub sign_in: SignInState,
     /// Set once a sign-in has stored a refresh token for this draft, so Save
@@ -219,10 +220,8 @@ impl AccountEditor {
             input
         });
 
-        let signature_scroll = gpui::ScrollHandle::new();
         let signature = cx.new(|cx| {
-            let mut area = TextArea::new("Signed off with\u{2026}", cx);
-            area.follow_with(signature_scroll.clone());
+            let mut area = TextArea::new(tr("Signed off with\u{2026}"), cx);
             area.set_text(account.signature.clone(), cx);
             area
         });
@@ -237,7 +236,6 @@ impl AccountEditor {
             color: account.color,
             fields,
             signature,
-            signature_scroll,
             probe: ProbeState::Idle,
             sign_in: SignInState::Idle,
             signed_in: false,
@@ -300,8 +298,8 @@ impl AccountEditor {
 
     fn title(&self) -> &'static str {
         match self.index {
-            Some(_) => "Edit account",
-            None => "Add account",
+            Some(_) => crate::i18n::tr("Edit account"),
+            None => crate::i18n::tr("Add account"),
         }
     }
 }
@@ -358,7 +356,7 @@ impl AccountsState {
             Ok(config) => self.set_accounts(config.accounts),
             Err(e) => {
                 self.notice = Some(Notice {
-                    text: format!("Could not read accounts.toml: {e:#}"),
+                    text: trf("Could not read accounts.toml: {error}", &[("error", &format!("{e:#}"))]),
                     is_error: true,
                 })
             }
@@ -647,18 +645,28 @@ impl Workspace {
         let password = editor.value(Field::Password, cx);
         let signed_in = editor.signed_in;
 
-        let mut problems = draft.problems();
+        let mut problems: Vec<String> = draft
+            .problems()
+            .iter()
+            .map(|problem| match problem.strip_suffix(" does not look like an email address.") {
+                Some(address) => trf(
+                    "{address} does not look like an email address.",
+                    &[("address", &address)],
+                ),
+                None => crate::i18n::translated(problem),
+            })
+            .collect();
         // A Google account with no token would save happily and then fail on
         // every sync, so the one thing the button cannot do for you is
         // required before it lets you leave.
         if draft.auth == Auth::GoogleOauth && !editor.signed_in && !editor.had_token {
-            problems.push("Press \u{201c}Sign in with Google\u{201d} to finish this account.".into());
+            problems.push(tr("Press \u{201c}Sign in with Google\u{201d} to finish this account.").into());
         } else if draft.auth == Auth::GoogleOauth && editor.client_changed(cx) {
             // The client only takes effect through a sign-in, which is what
             // stores it beside a token it can refresh.
             problems.push(
-                "Press \u{201c}Sign in with Google\u{201d} again to switch clients \u{2014} \
-                 Google only accepts a sign-in from the client that made it."
+                tr("Press \u{201c}Sign in with Google\u{201d} again to switch clients \u{2014} \
+                 Google only accepts a sign-in from the client that made it.")
                     .into(),
             );
         }
@@ -720,7 +728,7 @@ impl Workspace {
                             accounts.set_accounts(config.accounts);
                             accounts.editor = None;
                             accounts.notice = Some(Notice {
-                                text: format!("Saved {}.", draft.email),
+                                text: trf("Saved {email}.", &[("email", &draft.email)]),
                                 is_error: false,
                             });
                         }
@@ -749,7 +757,7 @@ impl Workspace {
                     Err(e) => {
                         if let Some(accounts) = this.accounts_mut() {
                             accounts.notice = Some(Notice {
-                                text: format!("Could not save: {e:#}"),
+                                text: trf("Could not save: {error}", &[("error", &format!("{e:#}"))]),
                                 is_error: true,
                             });
                         }
@@ -833,19 +841,20 @@ impl Workspace {
                     accounts.notice = Some(match saved {
                         Ok(()) => Notice {
                             text: match deleted {
-                                Some(0) | None => format!("Removed {}.", removed.email),
-                                Some(1) => {
-                                    format!("Removed {} and 1 downloaded message.", removed.email)
-                                }
-                                Some(n) => format!(
-                                    "Removed {} and {n} downloaded messages.",
-                                    removed.email
+                                Some(0) | None => trf("Removed {email}.", &[("email", &removed.email)]),
+                                Some(1) => trf(
+                                    "Removed {email} and 1 downloaded message.",
+                                    &[("email", &removed.email)],
+                                ),
+                                Some(n) => trf(
+                                    "Removed {email} and {count} downloaded messages.",
+                                    &[("email", &removed.email), ("count", &crate::i18n::grouped(n as usize))],
                                 ),
                             },
                             is_error: false,
                         },
                         Err(e) => Notice {
-                            text: format!("Could not save: {e:#}"),
+                            text: trf("Could not save: {error}", &[("error", &format!("{e:#}"))]),
                             is_error: true,
                         },
                     });
@@ -918,16 +927,22 @@ impl Workspace {
         if let Some(state) = self.accounts_mut() {
             state.confirming_orphan = None;
             state.notice = Some(match removed {
-                Ok(0) => Notice { text: format!("Removed {email}."), is_error: false },
+                Ok(0) => Notice { text: trf("Removed {email}.", &[("email", &email)]), is_error: false },
                 Ok(1) => Notice {
-                    text: format!("Removed {email} and 1 downloaded message."),
+                    text: trf("Removed {email} and 1 downloaded message.", &[("email", &email)]),
                     is_error: false,
                 },
                 Ok(n) => Notice {
-                    text: format!("Removed {email} and {n} downloaded messages."),
+                    text: trf(
+                        "Removed {email} and {count} downloaded messages.",
+                        &[("email", &email), ("count", &crate::i18n::grouped(n as usize))],
+                    ),
                     is_error: false,
                 },
-                Err(e) => Notice { text: format!("Could not remove: {e:#}"), is_error: true },
+                Err(e) => Notice {
+                    text: trf("Could not remove: {error}", &[("error", &format!("{e:#}"))]),
+                    is_error: true,
+                },
             });
         }
 
@@ -1161,20 +1176,13 @@ fn client_differs(stored: &StoredClient, chosen: Option<&str>) -> bool {
     }
 }
 
-/// Hands a URL to the platform's browser.
+/// Hands a URL to the platform's browser. Not through a shell: see [`crate::links`].
 pub(crate) fn open_in_browser(url: &str) {
-    #[cfg(target_os = "macos")]
-    let (program, args): (&str, &[&str]) = ("open", &[]);
-    #[cfg(target_os = "windows")]
-    let (program, args): (&str, &[&str]) = ("cmd", &["/C", "start", ""]);
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let (program, args): (&str, &[&str]) = ("xdg-open", &[]);
-
-    if let Err(e) = std::process::Command::new(program).args(args).arg(url).spawn() {
-        // Not fatal: the listener is already waiting, so pasting the URL by
-        // hand still completes the flow.
-        log::error!("could not open a browser ({e}); visit this URL to sign in: {url}");
+    if !crate::links::is_openable(url) {
+        log::error!("not opening a sign-in address that is not a web address");
+        return;
     }
+    crate::links::open(url);
 }
 
 // ---------------------------------------------------------------- rendering
@@ -1236,17 +1244,17 @@ impl Workspace {
             .child(
                 heading(
                     theme,
-                    "Accounts",
-                    format!(
+                    tr("Accounts"),
+                    trf(
                         "Mail is synced from every account listed here. Passwords and sign-ins \
-                         are kept in {}, not in the config file.",
-                        spool_net::secrets::kept_in(),
+                         are kept in {store}, not in the config file.",
+                        &[("store", &tr(spool_net::secrets::kept_in()))],
                     ),
                 )
                 .child(
                     button("accounts-add", theme, ButtonKind::Primary)
                         .on_click(cx.listener(|this, _, _, cx| this.add_account(cx)))
-                        .child("Add account"),
+                        .child(tr("Add account")),
                 ),
             )
             .when(empty, |this| {
@@ -1261,25 +1269,26 @@ impl Workspace {
                         .border_1()
                         .border_dashed()
                         .border_color(theme.border)
-                        .child(div().text_color(theme.text_muted).child("No accounts yet"))
+                        .child(div().text_color(theme.text_muted).child(tr("No accounts yet")))
                         .child(
                             div()
                                 .text_size(theme.small_text_size)
                                 .text_color(theme.text_faint)
-                                .child("Add one to start syncing mail."),
+                                .child(tr("Add one to start syncing mail.")),
                         ),
                 )
             })
             .child(div().flex().flex_col().gap_2().children(rows))
             .children(self.render_orphaned_accounts(theme, cx))
-            .child(self.render_default_mail_setting(theme, cx))
+            // Not on Windows, where Spool has no way to claim them.
+            .children((!cfg!(windows)).then(|| self.render_default_mail_setting(theme, cx)))
             .child(
                 div()
                     .text_size(theme.small_text_size)
                     .text_color(theme.text_faint)
-                    .child(SharedString::from(format!(
-                        "Stored in {}",
-                        Config::default_path().display()
+                    .child(SharedString::from(trf(
+                        "Stored in {path}",
+                        &[("path", &Config::default_path().display())],
                     ))),
             )
             .into_any_element()
@@ -1296,18 +1305,18 @@ impl Workspace {
         let claiming = self.claiming_default_mail;
         let mac = cfg!(target_os = "macos");
         let status: SharedString = match (&self.default_mail, claiming) {
-            (_, true) if mac => "Waiting for macOS\u{2026}".into(),
-            (_, true) => "Waiting for the system\u{2026}".into(),
-            (Handler::Spool, _) => "Spool opens them.".into(),
-            (Handler::Other(Some(name)), _) => format!("{name} opens them now.").into(),
-            (Handler::Other(None), _) => "Another app opens them now.".into(),
+            (_, true) if mac => tr("Waiting for macOS\u{2026}").into(),
+            (_, true) => tr("Waiting for the system\u{2026}").into(),
+            (Handler::Spool, _) => tr("Spool opens them.").into(),
+            (Handler::Other(Some(name)), _) => trf("{name} opens them now.", &[("name", &name)]).into(),
+            (Handler::Other(None), _) => tr("Another app opens them now.").into(),
             (Handler::Unbundled, _) if mac => {
-                "Only Spool.app can open them \u{2014} not a build run from cargo.".into()
+                tr("Only Spool.app can open them \u{2014} not a build run from cargo.").into()
             }
             (Handler::Unbundled, _) => {
-                "Only an installed Spool can open them \u{2014} see scripts/install-linux.sh.".into()
+                tr("Only an installed Spool can open them \u{2014} see scripts/install-linux.sh.").into()
             }
-            (Handler::System, _) => "Choose Spool for email under Default Apps in your system settings.".into(),
+            (Handler::System, _) => tr("Choose Spool for email under Default Apps in your system settings.").into(),
             (Handler::Unknown, _) => "".into(),
         };
 
@@ -1319,15 +1328,15 @@ impl Workspace {
             .child(
                 heading(
                     theme,
-                    "Email links",
-                    "An address clicked in a browser, a PDF or another app opens a new \
-                     message in whichever app is the default.",
+                    tr("Email links"),
+                    tr("An address clicked in a browser, a PDF or another app opens a new \
+                     message in whichever app is the default."),
                 )
                 .when(self.default_mail.can_claim() && !claiming, |this| {
                     this.child(
                         button("default-mail", theme, ButtonKind::Secondary)
                             .on_click(cx.listener(|this, _, _, cx| this.make_default_mail_app(cx)))
-                            .child("Make Spool the default"),
+                            .child(tr("Make Spool the default")),
                     )
                 }),
             )
@@ -1360,9 +1369,9 @@ impl Workspace {
                 .mt_2()
                 .child(heading(
                     theme,
-                    "Downloaded, not configured",
-                    "Mail left on this machine by an account that is no longer set up. It is \
-                     still in the sidebar and still searchable until it is removed.",
+                    tr("Downloaded, not configured"),
+                    tr("Mail left on this machine by an account that is no longer set up. It is \
+                     still in the sidebar and still searchable until it is removed."),
                 ))
                 .children(orphans.into_iter().map(|(id, email, downloaded)| {
                     div()
@@ -1395,11 +1404,7 @@ impl Workspace {
                                         .text_size(theme.small_text_size)
                                         .text_color(theme.text_faint)
                                         .child(SharedString::from(match downloaded {
-                                            1 => "1 message on this machine".to_string(),
-                                            n => format!(
-                                                "{} messages on this machine",
-                                                crate::perf::format_count(n as usize)
-                                            ),
+                                            n => trn(n as usize, "{n} message on this machine", "{n} messages on this machine"),
                                         })),
                                 ),
                         )
@@ -1409,13 +1414,9 @@ impl Workspace {
                                     this.remove_orphaned_account(id, cx)
                                 }))
                                 .child(match (arming == Some(id), downloaded) {
-                                    (false, _) => "Remove".to_string(),
-                                    (true, 0) => "Remove for good?".to_string(),
-                                    (true, 1) => "Delete 1 message?".to_string(),
-                                    (true, n) => format!(
-                                        "Delete {} messages?",
-                                        crate::perf::format_count(n as usize)
-                                    ),
+                                    (false, _) => tr("Remove").to_string(),
+                                    (true, 0) => tr("Remove for good?").to_string(),
+                                    (true, n) => trn(n as usize, "Delete {n} message?", "Delete {n} messages?"),
                                 }),
                         )
                         .into_any_element()
@@ -1456,18 +1457,18 @@ impl Workspace {
 
         let mut summary = vec![account.email.clone()];
         if provider.id != ProviderId::Other {
-            summary.push(provider.label.to_string());
+            summary.push(tr(provider.label).to_string());
         }
         summary.push(match account.auth {
-            Auth::GoogleOauth => "Google sign-in".to_string(),
+            Auth::GoogleOauth => tr("Google sign-in").to_string(),
             Auth::Password => format!("{}:{}", account.imap_host, account.imap_port),
         });
 
         // Only a definite "missing" is worth a warning; while the keychain is
         // still being read, saying nothing beats saying the wrong thing.
         let warning = (credential == CredentialStatus::Missing).then_some(match account.auth {
-            Auth::GoogleOauth => "Not signed in",
-            Auth::Password => "No password stored",
+            Auth::GoogleOauth => tr("Not signed in"),
+            Auth::Password => tr("No password stored"),
         });
 
         div()
@@ -1531,18 +1532,18 @@ impl Workspace {
             .child(
                 button(("accounts-edit", index), theme, ButtonKind::Secondary)
                     .on_click(cx.listener(move |this, _, _, cx| this.edit_account(index, cx)))
-                    .child("Edit"),
+                    .child(tr("Edit")),
             )
             .child(
                 button(("accounts-remove", index), theme, ButtonKind::Danger)
                     .on_click(cx.listener(move |this, _, _, cx| this.remove_account(index, cx)))
                     .child(match (arming, downloaded) {
-                        (false, _) => "Remove".to_string(),
-                        (true, 0) => "Remove for good?".to_string(),
-                        (true, 1) => "Remove and delete 1 message?".to_string(),
-                        (true, n) => format!(
-                            "Remove and delete {} messages?",
-                            crate::perf::format_count(n as usize)
+                        (false, _) => tr("Remove").to_string(),
+                        (true, 0) => tr("Remove for good?").to_string(),
+                        (true, n) => trn(
+                            n as usize,
+                            "Remove and delete {n} message?",
+                            "Remove and delete {n} messages?",
                         ),
                     }),
             )
@@ -1572,10 +1573,10 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap_4()
-            .child(heading(theme, editor.title(), provider.note_for(editor.auth)))
+            .child(heading(theme, editor.title(), tr(provider.note_for(editor.auth))))
             // Provider
             .child(
-                group(theme, "Provider").child(
+                group(theme, tr("Provider")).child(
                     div().flex().flex_wrap().gap_1p5().children(
                         spool_net::config::PROVIDERS.iter().map(|option| {
                             let id = option.id;
@@ -1583,7 +1584,7 @@ impl Workspace {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.choose_account_provider(id, cx)
                                 }))
-                                .child(option.label)
+                                .child(tr(option.label))
                         }),
                     ),
                 ),
@@ -1600,7 +1601,7 @@ impl Workspace {
             // it is: the account's third identifying mark, and the one doing
             // the work in a unified list where the other two are not showing.
             .child(
-                group(theme, "Colour")
+                group(theme, tr("Colour"))
                     .child(
                         div().flex().flex_wrap().gap_2().children(
                             (0..theme.avatars.len() as u8).map(|index| {
@@ -1612,7 +1613,7 @@ impl Workspace {
                             }),
                         ),
                     )
-                    .child(hint(theme, "Marks this account's mail and folders in the sidebar.")),
+                    .child(hint(theme, tr("Marks this account's mail and folders in the sidebar."))),
             )
             // Authentication. A preset already knows how its provider signs
             // in — Gmail is OAuth — so the choice is offered only where
@@ -1620,13 +1621,13 @@ impl Workspace {
             // the provider.
             .when(!preset, |this| {
                 this.child(
-                    group(theme, "Sign in with").child(
+                    group(theme, tr("Sign in with")).child(
                         div().flex().gap_1p5().children(Auth::ALL.map(|option| {
                             chip(("auth", option as usize), theme, option == editor.auth)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.choose_account_auth(option, cx)
                                 }))
-                                .child(option.label())
+                                .child(tr(option.label()))
                         })),
                     ),
                 )
@@ -1643,15 +1644,15 @@ impl Workspace {
             .when(preset, |this| {
                 this.child(hint(
                     theme,
-                    format!(
-                        "Uses {}. Pick \u{201c}Other\u{201d} above to set them by hand.",
-                        provider.servers()
+                    trf(
+                        "Uses {servers}. Pick \u{201c}Other\u{201d} above to set them by hand.",
+                        &[("servers", &provider.servers())],
                     ),
                 ))
             })
             .when(!preset, |this| {
                 this.child(
-                    group(theme, "Incoming mail (IMAP)")
+                    group(theme, tr("Incoming mail (IMAP)"))
                         .child(
                             div()
                                 .flex()
@@ -1676,14 +1677,14 @@ impl Workspace {
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.choose_imap_security(option, cx)
                                             }))
-                                            .child(option.label())
+                                            .child(tr(option.label()))
                                         },
                                     )),
                                 ),
                         ),
                 )
                 .child(
-                    group(theme, "Outgoing mail (SMTP)")
+                    group(theme, tr("Outgoing mail (SMTP)"))
                         .child(
                             div()
                                 .flex()
@@ -1708,7 +1709,7 @@ impl Workspace {
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.choose_smtp_security(option, cx)
                                             }))
-                                            .child(option.label())
+                                            .child(tr(option.label()))
                                         },
                                     )),
                                 ),
@@ -1716,7 +1717,7 @@ impl Workspace {
                 )
             })
             .child(
-                group(theme, "Signature")
+                group(theme, tr("Signature"))
                     .child(
                         // The area grows to fit what is in it, so the box
                         // around it scrolls: without that, a long signature
@@ -1725,7 +1726,6 @@ impl Workspace {
                             .id("signature")
                             .h(px(SIGNATURE_HEIGHT))
                             .overflow_y_scroll()
-                            .track_scroll(&editor.signature_scroll)
                             .px_2p5()
                             .py_1p5()
                             .rounded_md()
@@ -1740,7 +1740,7 @@ impl Workspace {
                     )
                     .child(hint(
                         theme,
-                        "Added above the quoted text when you reply, under a \u{201c}-- \u{201d} line. Text or HTML.",
+                        tr("Added above the quoted text when you reply, under a \u{201c}-- \u{201d} line. Text or HTML."),
                     )),
             )
             // Problems, then the test results, then the buttons.
@@ -1775,20 +1775,20 @@ impl Workspace {
                         button("accounts-test", theme, ButtonKind::Secondary)
                             .on_click(cx.listener(|this, _, _, cx| this.test_account(cx)))
                             .child(match editor.probe {
-                                ProbeState::Running => "Testing\u{2026}",
-                                _ => "Test connection",
+                                ProbeState::Running => tr("Testing\u{2026}"),
+                                _ => tr("Test connection"),
                             }),
                     )
                     .child(div().flex_1())
                     .child(
                         button("accounts-cancel", theme, ButtonKind::Secondary)
                             .on_click(cx.listener(|this, _, _, cx| this.close_account_editor(cx)))
-                            .child("Cancel"),
+                            .child(tr("Cancel")),
                     )
                     .child(
                         button("accounts-save", theme, ButtonKind::Primary)
                             .on_click(cx.listener(|this, _, _, cx| this.save_account(cx)))
-                            .child(if busy { "Saving\u{2026}" } else { "Save" }),
+                            .child(if busy { tr("Saving\u{2026}") } else { tr("Save") }),
                     ),
             )
             .into_any_element()
@@ -1801,7 +1801,7 @@ impl Workspace {
             .and_then(|s| s.accounts.editor.as_ref())
             .is_some_and(|editor| editor.index.is_some());
 
-        // No group label here: the field's own "Password" is the label, and a
+        // No group label here: the field's own tr("Password") is the label, and a
         // heading above it would just say the word twice.
         div()
             .flex()
@@ -1814,13 +1814,13 @@ impl Workspace {
                     // The field is empty because the stored password was
                     // deliberately not read back; say so, or it reads as
                     // "there is no password".
-                    true => "Leave blank to keep the password already stored. Anything typed \
-                             here replaces it."
+                    true => tr("Leave blank to keep the password already stored. Anything typed \
+                             here replaces it.")
                         .to_string(),
-                    false => format!(
-                        "Stored in {}, never in the config file. Most providers want an \
+                    false => trf(
+                        "Stored in {place}, never in the config file. Most providers want an \
                          app-specific password rather than your login password.",
-                        spool_net::secrets::kept_in(),
+                        &[("place", &spool_net::secrets::kept_in())],
                     ),
                 },
             ))
@@ -1841,20 +1841,20 @@ impl Workspace {
         let (status, color) = match &editor.sign_in {
             SignInState::Idle if connected => (
                 match stored_own {
-                    true => "Connected through your own Google Cloud client. Sign in again only \
-                             if Google has revoked access.",
-                    false => "Connected. Sign in again only if Google has revoked access.",
+                    true => tr("Connected through your own Google Cloud client. Sign in again only \
+                             if Google has revoked access."),
+                    false => tr("Connected. Sign in again only if Google has revoked access."),
                 }
                 .to_string(),
                 theme.text_faint,
             ),
             SignInState::Idle => (String::new(), theme.text_faint),
             SignInState::Waiting => (
-                "Waiting for the browser\u{2026} approve the request there, then come back."
+                tr("Waiting for the browser\u{2026} approve the request there, then come back.")
                     .into(),
                 theme.text_muted,
             ),
-            SignInState::Done(email) => (format!("Signed in as {email}."), theme.green),
+            SignInState::Done(email) => (trf("Signed in as {who}.", &[("who", &email)]), theme.green),
             SignInState::Failed(error) => (error.clone(), theme.red),
         };
 
@@ -1865,17 +1865,17 @@ impl Workspace {
         let own = editor.own_client;
 
         let fields_hint = match (available, stored_own) {
-            (false, _) => "This build has no Google client of its own, so signing in needs one \
+            (false, _) => tr("This build has no Google client of its own, so signing in needs one \
                            from your own Google Cloud project: a Desktop app client, with the \
-                           Gmail API turned on. Spool\u{2019}s README walks through making one.",
-            (true, false) => "A Desktop app client from your own Google Cloud project, with the \
+                           Gmail API turned on. Spool\u{2019}s README walks through making one."),
+            (true, false) => tr("A Desktop app client from your own Google Cloud project, with the \
                               Gmail API turned on. Spool\u{2019}s README walks through making \
-                              one.",
-            (true, true) => "Leave the secret blank to keep the one already stored. Changing \
-                             the client means signing in again.",
+                              one."),
+            (true, true) => tr("Leave the secret blank to keep the one already stored. Changing \
+                             the client means signing in again."),
         };
 
-        group(theme, "Google account")
+        group(theme, tr("Google account"))
             // No hint when it works: the heading above already says the
             // browser opens and that Spool never sees the password, and
             // saying it twice on one short form is the redundancy this pane
@@ -1902,9 +1902,9 @@ impl Workspace {
                         button("accounts-signin", theme, ButtonKind::Primary)
                             .on_click(cx.listener(|this, _, _, cx| this.sign_in_with_google(cx)))
                             .child(match (waiting, connected) {
-                                (true, _) => "Waiting for Google\u{2026}",
-                                (false, true) => "Sign in again",
-                                (false, false) => "Sign in with Google",
+                                (true, _) => tr("Waiting for Google\u{2026}"),
+                                (false, true) => tr("Sign in again"),
+                                (false, false) => tr("Sign in with Google"),
                             }),
                     )
                     // A link rather than a button: almost nobody needs it,
@@ -1921,8 +1921,8 @@ impl Workspace {
                                     this.use_own_google_client(!own, cx)
                                 }))
                                 .child(match own {
-                                    true => "Use Spool\u{2019}s client instead",
-                                    false => "Use your own Google Cloud client",
+                                    true => tr("Use Spool\u{2019}s client instead"),
+                                    false => tr("Use your own Google Cloud client"),
                                 }),
                         )
                     }),
@@ -2084,8 +2084,7 @@ fn hint(theme: &Theme, text: impl Into<SharedString>) -> Div {
 /// The three kinds of button in this pane.
 ///
 /// An enum rather than a `primary: bool` plus a `.hover()` at the call site:
-/// gpui panics if a hover style is set twice on one element, so every variant
-/// has to set its hover exactly once, here.
+/// Every variant sets its hover exactly once, here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ButtonKind {
     /// The action the pane is for. One per view.
@@ -2095,7 +2094,7 @@ pub(crate) enum ButtonKind {
     Danger,
 }
 
-pub(crate) fn button(id: impl Into<gpui::ElementId>, theme: &Theme, kind: ButtonKind) -> Stateful<Div> {
+pub(crate) fn button(id: impl Into<ElementId>, theme: &Theme, kind: ButtonKind) -> Stateful<Div> {
     let base = div()
         .id(id)
         .flex()
@@ -2109,9 +2108,9 @@ pub(crate) fn button(id: impl Into<gpui::ElementId>, theme: &Theme, kind: Button
 
     match kind {
         ButtonKind::Primary => base
-            .bg(theme.accent)
-            .text_color(theme.text_on_accent)
-            .hover(|s| s.bg(theme.accent_muted)),
+            .bg(theme.primary)
+            .text_color(theme.on_primary)
+            .hover(|s| s.bg(theme.primary_hover)),
         ButtonKind::Secondary => base
             .border_1()
             .border_color(theme.border)
@@ -2126,7 +2125,7 @@ pub(crate) fn button(id: impl Into<gpui::ElementId>, theme: &Theme, kind: Button
 }
 
 /// A one-of-many toggle.
-fn chip(id: impl Into<gpui::ElementId>, theme: &Theme, selected: bool) -> Stateful<Div> {
+fn chip(id: impl Into<ElementId>, theme: &Theme, selected: bool) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -2168,7 +2167,7 @@ fn swatch(index: u8, theme: &Theme, selected: bool) -> Stateful<Div> {
         .border_2()
         .when(selected, |s| s.border_color(theme.accent))
         .when(!selected, |s| {
-            s.border_color(gpui::transparent_black()).hover(|s| s.border_color(theme.border))
+            s.border_color(transparent_black()).hover(|s| s.border_color(theme.border))
         })
         .child(div().size(px(16.)).rounded_full().bg(theme.account_color(index)))
 }

@@ -1,0 +1,4 @@
+<!-- Extensions: a puzzle piece. -->
+<svg viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M6 3.6 C6 2.6 6.8 1.9 7.7 1.9 C8.6 1.9 9.4 2.6 9.4 3.6 H12.4 V6.6 C13.4 6.6 14.1 7.4 14.1 8.3 C14.1 9.2 13.4 10 12.4 10 V13.4 H3 V10 C4 10 4.7 9.2 4.7 8.3 C4.7 7.4 4 6.6 3 6.6 V3.6 Z" stroke="#000" stroke-width="1.3" stroke-linejoin="round"/>
+</svg>

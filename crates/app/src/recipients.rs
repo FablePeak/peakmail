@@ -23,14 +23,15 @@
 //! is the widget that already handles text. What is added around it is a list
 //! of addresses, a selection, and the two keys that cross between them.
 
-use gpui::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable, SharedString, Subscription, Window,
-    div, prelude::*, px,
-};
 use spool_core::{Address, address};
 
+use crate::ui::prelude::*;
+use crate::ui::{
+    AnyElement, App, Context, Embed, Entity, EventEmitter, FocusHandle, Focusable, SharedString,
+    Subscription, WeakEntity, div, px,
+};
 use crate::text_input::{Edge, InputChanged, TextInput};
-use crate::theme::{Theme, ThemeAccess};
+use crate::theme::{Theme, ThemeAccess, tokens};
 
 /// One committed recipient.
 ///
@@ -104,6 +105,11 @@ pub struct RecipientField {
     selected: Option<usize>,
     /// The token being typed, which is the only text here.
     input: Entity<TextInput>,
+    /// The field itself, for the pills' clicks.
+    this: WeakEntity<Self>,
+    /// The colours it draws with, read when it last changed: it is drawn
+    /// with no app at hand.
+    theme: Theme,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -114,6 +120,9 @@ impl RecipientField {
         let input = cx.new(|cx| TextInput::new(placeholder, cx));
 
         let subscriptions = vec![
+            cx.observe_global::<Theme>(|this: &mut Self, cx| {
+                this.theme = cx.theme().clone();
+            }),
             cx.subscribe(&input, |this, _, event: &InputChanged, cx| {
                 this.on_typed(event.0.to_string(), cx);
             }),
@@ -124,7 +133,14 @@ impl RecipientField {
             }),
         ];
 
-        Self { pills: Vec::new(), selected: None, input, _subscriptions: subscriptions }
+        Self {
+            pills: Vec::new(),
+            selected: None,
+            input,
+            this: cx.weak_entity(),
+            theme: cx.theme().clone(),
+            _subscriptions: subscriptions,
+        }
     }
 
     pub fn focus_handle(&self, cx: &App) -> FocusHandle {
@@ -278,16 +294,14 @@ impl Focusable for RecipientField {
     }
 }
 
-impl Render for RecipientField {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
-
+impl Embed for RecipientField {
+    fn embed(&self) -> AnyElement {
         let pills: Vec<_> = self
             .pills
             .iter()
             .enumerate()
             .map(|(index, pill)| {
-                render_pill(index, pill, self.selected == Some(index), &theme, cx)
+                render_pill(index, pill, self.selected == Some(index), &self.theme, &self.this)
             })
             .collect();
 
@@ -301,6 +315,7 @@ impl Render for RecipientField {
             // to see what is being typed: without a floor it is squeezed to
             // nothing by a row of pills that has just filled the width.
             .child(div().flex_1().min_w(px(120.)).child(self.input.clone()))
+            .into_any_element()
     }
 }
 
@@ -310,9 +325,10 @@ fn render_pill(
     pill: &Pill,
     selected: bool,
     theme: &Theme,
-    cx: &mut Context<RecipientField>,
-) -> gpui::Stateful<gpui::Div> {
+    field: &WeakEntity<RecipientField>,
+) -> crate::ui::Div {
     let valid = pill.is_valid();
+    let (choose, remove) = (field.clone(), field.clone());
 
     div()
         .id(("recipient", index))
@@ -322,6 +338,7 @@ fn render_pill(
         .gap_1()
         .pl_2()
         .pr_1()
+        .py_0p5()
         .rounded_full()
         .border_1()
         .text_size(theme.small_text_size)
@@ -336,19 +353,23 @@ fn render_pill(
         .when(valid && !selected, |s| {
             s.border_color(theme.border).bg(theme.panel).text_color(theme.text)
         })
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.selected = Some(index);
-            cx.notify();
-        }))
+        .on_click(move |_, _, app| {
+            let _ = choose.update(app, |this, cx| {
+                this.selected = Some(index);
+                cx.notify();
+            });
+        })
         .child(div().child(pill.label()))
         .child(
             div()
                 .id(("remove", index))
                 .px_1()
-                .rounded_full()
+                .rounded(px(tokens::CONTROL_RADIUS))
                 .text_color(theme.text_faint)
                 .hover(|s| s.text_color(theme.text))
-                .on_click(cx.listener(move |this, _, _, cx| this.remove(index, cx)))
+                .on_click(move |_, _, app| {
+                    let _ = remove.update(app, |this, cx| this.remove(index, cx));
+                })
                 .child("\u{00D7}"),
         )
 }

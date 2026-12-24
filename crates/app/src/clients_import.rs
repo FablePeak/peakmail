@@ -12,9 +12,11 @@
 //! what came back, without keeping any of it, so a URL or a token that is
 //! wrong is found out before it is saved and starts failing every hour.
 
+use crate::i18n::{tr, trf, trn};
 use std::path::PathBuf;
 
-use gpui::{AnyElement, Context, Div, Entity, FontWeight, SharedString, Window, div, prelude::*, px};
+use crate::ui::prelude::*;
+use crate::ui::{AnyElement, Context, Div, Entity, FontWeight, SharedString, Window, div, px};
 use spool_core::contacts::{self, Column, Contact, Table};
 use spool_store::book::{Kind, Source, SourceFormat};
 
@@ -85,7 +87,7 @@ const SCHEDULES: [(i64, &str); 5] = [(900, "15 min"), (3_600, "Hourly"), (21_600
 
 impl ClientsWindow {
     pub(crate) fn open_new_client(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = cx.new(|cx| TextInput::new("Ana Ruiz, or Acme Inc.", cx));
+        let name = cx.new(|cx| TextInput::new(tr("Ana Ruiz, or Acme Inc."), cx));
         let email = cx.new(|cx| TextInput::new("ana@acme.com", cx));
         let focus = name.read(cx).focus_handle.clone();
         window.focus(&focus);
@@ -101,7 +103,7 @@ impl ClientsWindow {
         let address = form.email.read(cx).text().trim().trim_start_matches('@').to_string();
         let book = form.book.clone();
         if name.is_empty() && address.is_empty() {
-            self.status = "A client needs a name or an address".into();
+            self.status = tr("A client needs a name or an address").into();
             cx.notify();
             return;
         }
@@ -130,7 +132,7 @@ impl ClientsWindow {
                 .await;
             this.update(cx, |this, _| match made {
                 Ok(id) => {
-                    this.status = "Client added".into();
+                    this.status = tr("Client added").into();
                     this.selected = Some(clients::Key::Client(id));
                     this.section = clients::Section::Everyone;
                 }
@@ -144,22 +146,19 @@ impl ClientsWindow {
 
     /// Asks for a file, then opens the sheet on what is in it.
     pub(crate) fn open_import(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Import".into()),
-        });
+        let picked = nsh_core::element::file_dialog()
+            .title(crate::i18n::tr("Import"))
+            .button_label(crate::i18n::tr("Import"))
+            .open_file();
         let book = self.book_filter.as_ref().map(|b| b.email.clone()).or_else(|| self.accounts.first().map(|a| a.email.clone()));
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else { return };
-            let Some(path) = paths.into_iter().next() else { return };
+            let Ok(Some(path)) = picked.await else { return };
             let read = cx.background_executor().spawn(async move { read_contacts_file(path) }).await;
             this.update(cx, |this, cx| {
                 match read {
                     Ok((file, table, cards)) => {
                         let columns = table.as_ref().map(contacts::guess).unwrap_or_default();
-                        let tags = cx.new(|cx| TextInput::new("Tags for everyone imported, e.g. signup, 2026", cx));
+                        let tags = cx.new(|cx| TextInput::new(tr("Tags for everyone imported, e.g. signup, 2026"), cx));
                         this.sheet = Some(Sheet::Import(ImportSheet { file, table, cards, columns, book, tags, importing: false }));
                     }
                     Err(e) => this.status = format!("{e:#}").into(),
@@ -199,7 +198,7 @@ impl ClientsWindow {
                 this.sheet = None;
                 this.status = match report {
                     Ok(report) => format!("{file}: {}", report.summary()).into(),
-                    Err(e) => format!("Import failed: {e:#}").into(),
+                    Err(e) => trf("Import failed: {error}", &[("error", &format!("{e:#}"))]).into(),
                 };
                 this.section = clients::Section::Clients;
                 cx.notify();
@@ -247,9 +246,9 @@ impl ClientsWindow {
                 input
             })
         };
-        let name = input(cx, "Website signups", source.name.clone());
+        let name = input(cx, tr("Website signups"), source.name.clone());
         let url = input(cx, "https://example.com/admin/signups.json?since={since}", source.url.clone());
-        let token = cx.new(|cx| TextInput::masked("Token sent as Authorization: Bearer \u{2026} (optional)", cx));
+        let token = cx.new(|cx| TextInput::masked(tr("Token sent as Authorization: Bearer \u{2026} (optional)"), cx));
         let tags = input(cx, "signup", source.tags.join(", "));
         let focus = name.read(cx).focus_handle.clone();
         window.focus(&focus);
@@ -334,7 +333,7 @@ impl ClientsWindow {
                         if let Some(Sheet::Sources(sheet)) = this.sheet.as_mut() {
                             sheet.form = None;
                         }
-                        this.status = "Source saved. It pulls on its schedule, or now with Pull.".into();
+                        this.status = tr("Source saved. It pulls on its schedule, or now with Pull.").into();
                         this.reload_sources(cx);
                     }
                     Err(e) => {
@@ -382,7 +381,14 @@ impl ClientsWindow {
                 Ok(found) => {
                     let with_address = found.iter().filter(|c| c.email.contains('@')).count();
                     let examples: Vec<String> = found.iter().filter(|c| c.email.contains('@')).take(3).map(|c| c.email.clone()).collect();
-                    Ok(format!("Found {} contact{}, {with_address} with an address: {}", found.len(), if found.len() == 1 { "" } else { "s" }, examples.join(", ")))
+                    Ok(trf(
+                        "Found {contacts}, {with_address} with an address: {examples}",
+                        &[
+                            ("contacts", &trn(found.len(), "{n} contact", "{n} contacts")),
+                            ("with_address", &with_address),
+                            ("examples", &examples.join(", ")),
+                        ],
+                    ))
                 }
                 Err(e) => Err(format!("{e:#}")),
             };
@@ -450,29 +456,29 @@ impl ClientsWindow {
             .flex()
             .flex_col()
             .gap_3()
-            .child(title("New client", "Somebody to keep notes on, tag, or put on the board.", theme))
+            .child(title(tr("New client"), tr("Somebody to keep notes on, tag, or put on the board."), theme))
             .child(
                 div()
                     .flex()
                     .gap_1()
-                    .child(chip("new-person", "Person", kind == Kind::Person, theme).on_click(cx.listener(|this, _, _, cx| {
+                    .child(chip("new-person", tr("Person"), kind == Kind::Person, theme).on_click(cx.listener(|this, _, _, cx| {
                         if let Some(Sheet::NewClient(form)) = this.sheet.as_mut() {
                             form.kind = Kind::Person;
                         }
                         cx.notify();
                     })))
-                    .child(chip("new-company", "Company", kind == Kind::Company, theme).on_click(cx.listener(|this, _, _, cx| {
+                    .child(chip("new-company", tr("Company"), kind == Kind::Company, theme).on_click(cx.listener(|this, _, _, cx| {
                         if let Some(Sheet::NewClient(form)) = this.sheet.as_mut() {
                             form.kind = Kind::Company;
                         }
                         cx.notify();
                     }))),
             )
-            .child(labelled("Name", &form.name, theme, window, cx))
+            .child(labelled(tr("Name"), &form.name, theme, window, cx))
             .child(labelled(
                 match kind {
-                    Kind::Person => "Email",
-                    Kind::Company => "Domain \u{2014} everyone at it is this company",
+                    Kind::Person => tr("Email"),
+                    Kind::Company => tr("Domain \u{2014} everyone at it is this company"),
                 },
                 &form.email,
                 theme,
@@ -496,14 +502,14 @@ impl ClientsWindow {
                         }),
                     ));
                 }
-                div().flex().flex_col().gap_1().child(caption("Book", theme)).child(chips)
+                div().flex().flex_col().gap_1().child(caption(tr("Book"), theme)).child(chips)
             }))
             .child(buttons(
-                chip("new-cancel", "Cancel", false, theme).on_click(cx.listener(|this, _, _, cx| {
+                chip("new-cancel", tr("Cancel"), false, theme).on_click(cx.listener(|this, _, _, cx| {
                     this.sheet = None;
                     cx.notify();
                 })),
-                chip("new-create", "Add client  \u{21a9}", true, theme).on_click(cx.listener(|this, _, _, cx| this.create_client(cx))),
+                chip("new-create", tr("Add client  \u{21a9}"), true, theme).on_click(cx.listener(|this, _, _, cx| this.create_client(cx))),
             ))
             .into_any_element()
     }
@@ -519,7 +525,7 @@ impl ClientsWindow {
         let mut mapping = div().flex().flex_col().gap_1();
         match (&sheet.table, &sheet.cards) {
             (Some(table), None) => {
-                mapping = mapping.child(caption("Columns \u{2014} click what a column was taken to be, to change it", theme));
+                mapping = mapping.child(caption(tr("Columns \u{2014} click what a column was taken to be, to change it"), theme));
                 for (i, header) in table.headers.iter().enumerate() {
                     let column = sheet.columns.get(i).copied().unwrap_or(Column::Skip);
                     let samples = table.samples(i, 3).join(" \u{00b7} ");
@@ -537,10 +543,10 @@ impl ClientsWindow {
                                     .line_clamp(1)
                                     .text_ellipsis()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .child(if header.is_empty() { format!("Column {}", i + 1) } else { header.clone() }),
+                                    .child(if header.is_empty() { trf("Column {n}", &[("n", &(i + 1))]) } else { header.clone() }),
                             )
                             .child(
-                                chip(("map", i), column.label(), column != Column::Skip && column != Column::Field, theme).on_click(
+                                chip(("map", i), tr(column.label()), column != Column::Skip && column != Column::Field, theme).on_click(
                                     cx.listener(move |this, _, _, cx| {
                                         if let Some(Sheet::Import(sheet)) = this.sheet.as_mut()
                                             && let Some(slot) = sheet.columns.get_mut(i)
@@ -569,7 +575,7 @@ impl ClientsWindow {
             _ => {
                 let examples: Vec<String> = found.iter().take(3).map(|c| format!("{} <{}>", c.name, c.email)).collect();
                 mapping = mapping
-                    .child(caption("Cards", theme))
+                    .child(caption(tr("Cards"), theme))
                     .child(div().text_size(theme.small_text_size).text_color(theme.text_faint).child(examples.join(" \u{00b7} ")));
             }
         }
@@ -596,24 +602,31 @@ impl ClientsWindow {
             .flex_col()
             .gap_3()
             .child(title(
-                "Import contacts",
-                "People already in the book are matched by address and updated; a name you typed is never overwritten.",
+                tr("Import contacts"),
+                tr("People already in the book are matched by address and updated; a name you typed is never overwritten."),
                 theme,
             ))
             .child(
                 div()
                     .text_size(theme.small_text_size)
                     .text_color(theme.text_muted)
-                    .child(format!("{}: {} rows, {with_address} with an address", sheet.file, found.len())),
+                    .child(trf(
+                        "{file}: {rows}, {with_address} with an address",
+                        &[
+                            ("file", &sheet.file),
+                            ("rows", &trn(found.len(), "{n} row", "{n} rows")),
+                            ("with_address", &with_address),
+                        ],
+                    )),
             )
             .child(mapping)
-            .child(div().flex().flex_col().gap_1().child(caption("Into the book of", theme)).child(books))
+            .child(div().flex().flex_col().gap_1().child(caption(tr("Into the book of"), theme)).child(books))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(caption("Tags", theme))
+                    .child(caption(tr("Tags"), theme))
                     .child(
                         div()
                             .px_2()
@@ -626,11 +639,11 @@ impl ClientsWindow {
                     ),
             )
             .child(buttons(
-                chip("import-cancel", "Cancel", false, theme).on_click(cx.listener(|this, _, _, cx| {
+                chip("import-cancel", tr("Cancel"), false, theme).on_click(cx.listener(|this, _, _, cx| {
                     this.sheet = None;
                     cx.notify();
                 })),
-                chip("import-go", if importing { "Importing\u{2026}".to_string() } else { format!("Import {with_address}") }, with_address > 0, theme)
+                chip("import-go", if importing { tr("Importing\u{2026}").to_string() } else { trf("Import {n}", &[("n", &with_address)]) }, with_address > 0, theme)
                     .on_click(cx.listener(|this, _, _, cx| this.run_import(cx))),
             ))
             .into_any_element()
@@ -642,8 +655,8 @@ impl ClientsWindow {
         let now = now_seconds();
 
         let mut column = div().flex().flex_col().gap_3().child(title(
-            "Sources",
-            "An address that lists your signups as JSON or CSV, pulled on a schedule. New people land in the book you choose, tagged.",
+            tr("Sources"),
+            tr("An address that lists your signups as JSON or CSV, pulled on a schedule. New people land in the book you choose, tagged."),
             theme,
         ));
 
@@ -654,17 +667,17 @@ impl ClientsWindow {
                         .text_size(theme.small_text_size)
                         .text_color(theme.text_faint)
                         .child(
-                            "No sources yet. Any endpoint that answers with a list of people works \u{2014} an admin route that returns \
+                            tr("No sources yet. Any endpoint that answers with a list of people works \u{2014} an admin route that returns \
                              your users as JSON, or a sheet published as CSV. Put {since} in the address and only people new since the \
-                             last pull are asked for.",
+                             last pull are asked for."),
                         ),
                 );
             }
             for source in sheet.sources.clone() {
                 let id = source.id;
                 let is_pulling = pulling.contains(&id);
-                let when = source.last_run.map(|t| format!("{} ago", clients::ago(now - t))).unwrap_or_else(|| "never pulled".into());
-                let schedule = SCHEDULES.iter().find(|(s, _)| *s == source.every).map(|(_, l)| *l).unwrap_or("Custom");
+                let when = source.last_run.map(|t| trf("{ago} ago", &[("ago", &clients::ago(now - t))])).unwrap_or_else(|| tr("never pulled").into());
+                let schedule = SCHEDULES.iter().find(|(s, _)| *s == source.every).map(|(_, l)| tr(l)).unwrap_or(tr("Custom"));
                 let edit = source.clone();
                 let pull = source.clone();
                 column = column.child(
@@ -682,20 +695,20 @@ impl ClientsWindow {
                                 .items_center()
                                 .gap_2()
                                 .child(div().flex_1().font_weight(FontWeight::MEDIUM).child(source.name.clone()))
-                                .when(!source.enabled, |s| s.child(div().text_size(theme.small_text_size).text_color(theme.text_faint).child("Off")))
+                                .when(!source.enabled, |s| s.child(div().text_size(theme.small_text_size).text_color(theme.text_faint).child(tr("Off"))))
                                 .child(
-                                    chip(("pull", id as usize), if is_pulling { "Pulling\u{2026}" } else { "Pull now" }, false, theme)
+                                    chip(("pull", id as usize), if is_pulling { tr("Pulling\u{2026}") } else { tr("Pull now") }, false, theme)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             clients::pull(pull.clone(), cx);
-                                            this.status = format!("Pulling {}\u{2026}", pull.name).into();
+                                            this.status = trf("Pulling {name}\u{2026}", &[("name", &pull.name)]).into();
                                             cx.notify();
                                         })),
                                 )
-                                .child(chip(("edit-source", id as usize), "Edit", false, theme).on_click(cx.listener(
+                                .child(chip(("edit-source", id as usize), tr("Edit"), false, theme).on_click(cx.listener(
                                     move |this, _, window, cx| this.edit_source(Some(edit.clone()), window, cx),
                                 )))
-                                .child(link(("delete-source", id as usize), "Delete", theme).on_click(cx.listener(move |this, _, _, cx| {
-                                    this.run("Source deleted. The people it brought in stay.", cx, move |book, _| {
+                                .child(link(("delete-source", id as usize), tr("Delete"), theme).on_click(cx.listener(move |this, _, _, cx| {
+                                    this.run(tr("Source deleted. The people it brought in stay."), cx, move |book, _| {
                                         book.delete_source(id)?;
                                         let _ = crate::client_sync::store_token(id, "");
                                         Ok(None)
@@ -709,19 +722,26 @@ impl ClientsWindow {
                                 .text_size(theme.small_text_size)
                                 .text_color(theme.text_muted)
                                 .child(format!(
-                                    "{schedule} \u{00b7} into {} \u{00b7} {when}{}",
-                                    if source.book.is_empty() { "no book" } else { source.book.as_str() },
+                                    "{}{}",
+                                    trf(
+                                        "{schedule} \u{00b7} into {book} \u{00b7} {when}",
+                                        &[
+                                            ("schedule", &schedule),
+                                            ("book", &if source.book.is_empty() { tr("no book") } else { source.book.as_str() }),
+                                            ("when", &when),
+                                        ],
+                                    ),
                                     if source.last_note.is_empty() { String::new() } else { format!(" \u{2014} {}", source.last_note) },
                                 )),
                         ),
                 );
             }
             column = column.child(buttons(
-                chip("sources-close", "Done", false, theme).on_click(cx.listener(|this, _, _, cx| {
+                chip("sources-close", tr("Done"), false, theme).on_click(cx.listener(|this, _, _, cx| {
                     this.sheet = None;
                     cx.notify();
                 })),
-                chip("sources-add", "Add a source", true, theme).on_click(cx.listener(|this, _, window, cx| this.edit_source(None, window, cx))),
+                chip("sources-add", tr("Add a source"), true, theme).on_click(cx.listener(|this, _, window, cx| this.edit_source(None, window, cx))),
             ));
             return column.into_any_element();
         }
@@ -750,6 +770,7 @@ impl ClientsWindow {
         }
         let mut schedules = div().flex().flex_wrap().gap_1();
         for (seconds, label) in SCHEDULES {
+            let label = tr(label);
             schedules = schedules.child(chip(("every", seconds as usize), label, every == seconds, theme).on_click(cx.listener(
                 move |this, _, _, cx| {
                     if let Some(Sheet::Sources(sheet)) = this.sheet.as_mut()
@@ -777,8 +798,14 @@ impl ClientsWindow {
             )));
         }
         let token_hint = match form.has_token {
-            true => format!("A token is saved in {}. Leave this empty to keep it.", spool_net::secrets::kept_in()),
-            false => format!("Kept in {}, never in the book.", spool_net::secrets::kept_in()),
+            true => trf(
+                "A token is saved in {store}. Leave this empty to keep it.",
+                &[("store", &tr(spool_net::secrets::kept_in()))],
+            ),
+            false => trf(
+                "Kept in {store}, never in the book.",
+                &[("store", &tr(spool_net::secrets::kept_in()))],
+            ),
         };
 
         column
@@ -789,21 +816,21 @@ impl ClientsWindow {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .child(labelled("Name", &form.name, theme, window, cx))
-                    .child(labelled("Address", &form.url, theme, window, cx))
+                    .child(labelled(tr("Name"), &form.name, theme, window, cx))
+                    .child(labelled(tr("Address"), &form.url, theme, window, cx))
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(labelled("Token", &form.token, theme, window, cx))
+                            .child(labelled(tr("Token"), &form.token, theme, window, cx))
                             .child(div().text_size(theme.small_text_size).text_color(theme.text_faint).child(token_hint)),
                     )
-                    .child(div().flex().gap_6().child(div().flex().flex_col().gap_1().child(caption("Answers in", theme)).child(formats)).child(
-                        div().flex().flex_col().gap_1().child(caption("Pull", theme)).child(schedules),
+                    .child(div().flex().gap_6().child(div().flex().flex_col().gap_1().child(caption(tr("Answers in"), theme)).child(formats)).child(
+                        div().flex().flex_col().gap_1().child(caption(tr("Pull"), theme)).child(schedules),
                     ))
-                    .child(div().flex().flex_col().gap_1().child(caption("Into the book of", theme)).child(books))
-                    .child(labelled("Tags for everyone it brings in", &form.tags, theme, window, cx))
+                    .child(div().flex().flex_col().gap_1().child(caption(tr("Into the book of"), theme)).child(books))
+                    .child(labelled(tr("Tags for everyone it brings in"), &form.tags, theme, window, cx))
                     .child(
                         div().flex().items_center().gap_2().child(crate::settings_ui::switch("source-enabled", theme, enabled).on_click(cx.listener(
                             |this, _, _, cx| {
@@ -815,7 +842,7 @@ impl ClientsWindow {
                                 cx.notify();
                             },
                         )))
-                        .child(div().text_size(theme.small_text_size).text_color(theme.text_muted).child("Pull on the schedule")),
+                        .child(div().text_size(theme.small_text_size).text_color(theme.text_muted).child(tr("Pull on the schedule"))),
                     ),
             )
             .children(tested.map(|said| {
@@ -830,17 +857,17 @@ impl ClientsWindow {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(chip("source-test", if testing { "Testing\u{2026}" } else { "Test" }, false, theme).on_click(cx.listener(
+                    .child(chip("source-test", if testing { tr("Testing\u{2026}") } else { tr("Test") }, false, theme).on_click(cx.listener(
                         |this, _, _, cx| this.test_source(cx),
                     )))
                     .child(div().flex_1())
-                    .child(chip("source-cancel", "Cancel", false, theme).on_click(cx.listener(|this, _, _, cx| {
+                    .child(chip("source-cancel", tr("Cancel"), false, theme).on_click(cx.listener(|this, _, _, cx| {
                         if let Some(Sheet::Sources(sheet)) = this.sheet.as_mut() {
                             sheet.form = None;
                         }
                         cx.notify();
                     })))
-                    .child(chip("source-save", "Save  \u{21a9}", true, theme).on_click(cx.listener(|this, _, _, cx| this.save_source(cx)))),
+                    .child(chip("source-save", tr("Save  \u{21a9}"), true, theme).on_click(cx.listener(|this, _, _, cx| this.save_source(cx)))),
             )
             .into_any_element()
     }
@@ -900,6 +927,6 @@ fn labelled(label: &'static str, input: &Entity<TextInput>, theme: &Theme, windo
     )
 }
 
-fn buttons(cancel: impl IntoElement, confirm: impl IntoElement) -> Div {
+fn buttons(cancel: impl crate::ui::ViewChild, confirm: impl crate::ui::ViewChild) -> Div {
     div().flex().justify_end().gap_2().pt_1().child(cancel).child(confirm)
 }

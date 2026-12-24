@@ -15,7 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use gpui::{Context, prelude::*};
+use crate::ui::{Context, Entity, Window};
 use spool_core::{Envelope, Flags, MailboxId, MailboxRole, MessageId};
 use spool_ext::{api::Effect, manifest::span_seconds, runtime::CommandContext};
 use spool_store::{Query, Scope};
@@ -23,6 +23,7 @@ use spool_store::{Query, Scope};
 use crate::{
     actions::{Command, RunExtensionCommand, commands},
     extensions::{Host, Outcome},
+    i18n::{tr, trf},
     workspace::Workspace,
 };
 
@@ -338,10 +339,19 @@ impl Workspace {
                         // it and draw whatever it contributes.
                         self.start_extensions(cx);
                     }
-                    false => self.say(format!("`{id}` still needs {}", missing.join(", ")), cx),
+                    false => self.say(
+                        trf(
+                            "`{id}` still needs {keys}",
+                            &[("id", &id), ("keys", &missing.join(", "))],
+                        ),
+                        cx,
+                    ),
                 }
             }
-            Err(e) => self.say(format!("Could not write settings for `{id}`: {e}"), cx),
+            Err(e) => self.say(
+                trf("Could not write settings for `{id}`: {e}", &[("id", &id), ("e", &e)]),
+                cx,
+            ),
         }
         cx.notify();
     }
@@ -396,13 +406,13 @@ impl Workspace {
                 cx.notify();
                 self.say(
                 match enabled {
-                    true => format!("`{id}` is on at the next launch"),
-                    false => format!("`{id}` is off at the next launch"),
+                    true => trf("`{id}` is on at the next launch", &[("id", &id)]),
+                    false => trf("`{id}` is off at the next launch", &[("id", &id)]),
                 },
                 cx,
             )
             }
-            Err(e) => self.say(format!("Could not change `{id}`: {e}"), cx),
+            Err(e) => self.say(trf("Could not change `{id}`: {e}", &[("id", &id), ("e", &e)]), cx),
         }
     }
 
@@ -506,7 +516,7 @@ impl Workspace {
     pub(crate) fn run_extension_command_action(
         &mut self,
         action: &RunExtensionCommand,
-        _: &mut gpui::Window,
+        _: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.run_extension_command(action.id.clone(), cx);
@@ -584,8 +594,8 @@ impl Workspace {
 
         if !moves.is_empty() {
             let verb = match &by {
-                Some(extension) => format!("{extension} filed"),
-                None => "Filed".to_string(),
+                Some(extension) => trf("{extension} filed", &[("extension", &extension)]),
+                None => tr("Filed").to_string(),
             };
             self.apply_moves(moves, &verb, crate::workspace::Landing::Replacement, cx);
         }
@@ -853,7 +863,13 @@ impl Workspace {
                 this.update(cx, |this, cx| {
                     this.scan_progress.remove(&key);
                     if stopped.is_none() && total > 0 {
-                        this.say(format!("{name} has been through {total} in {folder}"), cx);
+                        this.say(
+                            trf(
+                                "{name} has been through {total} in {folder}",
+                                &[("name", &name), ("total", &total), ("folder", &folder)],
+                            ),
+                            cx,
+                        );
                     }
                     cx.notify();
                     // Last, not first: this is the task being dropped, from
@@ -891,7 +907,7 @@ fn list_row(
     decl: &spool_ext::manifest::ConfigDecl,
     row: &std::collections::BTreeMap<String, String>,
     cx: &mut Context<Workspace>,
-) -> std::collections::BTreeMap<String, gpui::Entity<crate::text_input::TextInput>> {
+) -> std::collections::BTreeMap<String, Entity<crate::text_input::TextInput>> {
     let row = decl.complete_row(row);
     decl.fields
         .iter()

@@ -21,11 +21,12 @@ use std::{
     sync::Arc,
 };
 
-use gpui::{
-    AnyElement, App, BorrowAppContext, Bounds, Context, Div, Entity, FocusHandle, Focusable, FontWeight, Hsla,
-    MouseButton, Pixels, Point, SharedString, Stateful, Subscription, Task, TitlebarOptions,
-    UniformListScrollHandle, WeakEntity, Window, WindowBounds, WindowOptions, anchored, div, prelude::*, px,
-    size, uniform_list,
+use crate::ui::prelude::*;
+use crate::ui::{
+    AnyElement, App, ClickEvent, Context, Div, ElementId, Entity, FocusHandle, Focusable, FontWeight, Hsla,
+    ListHandle, Modifiers, MouseButton, Position, Render, ScrollStrategy, SharedString, Stateful,
+    Subscription, Task, WeakEntity, Window, WindowSpec, div, open_window, px, svg, transparent_black,
+    virtual_list,
 };
 use spool_core::{Account, AccountId, Address, Envelope, address};
 use spool_store::{
@@ -38,9 +39,9 @@ use crate::{
         Cancel, ExtendNext, ExtendPrev, FocusSearch, ImportContacts, ManageSources, NewClient, SaveNote, SelectNext, SelectPrev,
         ShowClientBoard, ShowClientDirectory, StageLeft, StageRight, Undo as UndoAction,
     },
-    chrome::Tip,
     clients::{self, BookFilter, ClientBook, Counts, Entry, Key, Section, Signal, Sort},
     clock::now_seconds,
+    i18n::{tr, trf, trn},
     keys::label as key_label,
     menus::CloseWindow,
     text_area::TextArea,
@@ -124,6 +125,8 @@ pub(crate) struct Peek {
 pub(crate) struct Read {
     pub body: spool_core::Body,
     pub blocks: Vec<spool_core::html::Block>,
+    /// What the web view a Mac reads rich mail in is chosen by.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub source: spool_core::html::Source,
 }
 
@@ -176,7 +179,7 @@ pub struct ClientsWindow {
     pub(crate) book_filter: Option<BookFilter>,
     pub(crate) sort: Sort,
     /// The sort menu, open where it was asked for.
-    sort_menu: Option<Point<Pixels>>,
+    sort_menu: Option<Position>,
     pub(crate) two_way: bool,
     pub(crate) search: Entity<TextInput>,
     pub(crate) search_text: String,
@@ -191,21 +194,17 @@ pub struct ClientsWindow {
     /// the list to have loaded.
     reveal: bool,
     pub(crate) cursor: usize,
-    pub(crate) list_scroll: UniformListScrollHandle,
+    pub(crate) list_scroll: ListHandle,
 
     pub(crate) profile: Option<Profile>,
     profile_task: Option<Task<()>>,
     pub(crate) tab: Tab,
-    pub(crate) timeline_scroll: UniformListScrollHandle,
+    pub(crate) timeline_scroll: ListHandle,
     pub(crate) peek: Option<Peek>,
-    /// The reader's web view, for an HTML message opened from a history:
-    /// made the first time one is, and kept for the next.
-    #[cfg(target_os = "macos")]
-    pub(crate) web_view: Option<crate::webview::SharedWebView>,
-    /// Whether this frame drew it. A native view is not part of the scene, so
-    /// a frame that does not draw it has to take it off screen.
-    #[cfg(target_os = "macos")]
-    pub(crate) web_view_drawn: bool,
+    /// How many messages each thread in the history has, and the width its
+    /// rows are cut to: worked out as the profile is drawn, read by the rows.
+    pub(crate) history_threads: Arc<HashMap<spool_core::ThreadId, usize>>,
+    pub(crate) history_width: f32,
     peek_task: Option<Task<()>>,
     pub(crate) note_input: Entity<TextArea>,
     pub(crate) editing_note: Option<i64>,
@@ -224,7 +223,9 @@ pub struct ClientsWindow {
     pub(crate) show_closed: bool,
     /// A card on the board was pressed: the press the board hears after it is
     /// not one outside the card, and does not put the card away.
-    pub(crate) card_pressed: bool,
+    /// The stage and the card a dragged client is over.
+    pub(crate) drop_stage: Option<i64>,
+    pub(crate) drop_card: Option<i64>,
 
     pub(crate) sheet: Option<Sheet>,
     pub(crate) undo: Vec<Undo>,
@@ -235,15 +236,15 @@ pub struct ClientsWindow {
 impl ClientsWindow {
     fn new(workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| {
-            let mut input = TextInput::new("Search people, companies, #tags", cx);
-            input.set_short_placeholder("Search");
+            let mut input = TextInput::new(tr("Search people, companies, #tags"), cx);
+            input.set_short_placeholder(tr("Search"));
             input
         });
-        let note_input = cx.new(|cx| TextArea::new(format!("Write a note\u{2026}  {} to save", key_label("cmd-enter")), cx));
-        let tag_input = cx.new(|cx| TextInput::new("Add a tag", cx));
-        let identity_input = cx.new(|cx| TextInput::new("Add an address, or @domain for a whole company", cx));
-        let field_key = cx.new(|cx| TextInput::new("Field", cx));
-        let field_value = cx.new(|cx| TextInput::new("Value", cx));
+        let note_input = cx.new(|cx| TextArea::new(trf("Write a note\u{2026}  {key} to save", &[("key", &key_label("cmd-enter"))]), cx));
+        let tag_input = cx.new(|cx| TextInput::new(tr("Add a tag"), cx));
+        let identity_input = cx.new(|cx| TextInput::new(tr("Add an address, or @domain for a whole company"), cx));
+        let field_key = cx.new(|cx| TextInput::new(tr("Field"), cx));
+        let field_value = cx.new(|cx| TextInput::new(tr("Value"), cx));
 
         let mut subscriptions = vec![
             cx.subscribe(&search, |this: &mut Self, _, event: &InputChanged, cx| {
@@ -307,16 +308,14 @@ impl ClientsWindow {
             pick_anchor: None,
             reveal: false,
             cursor: 0,
-            list_scroll: UniformListScrollHandle::new(),
+            list_scroll: ListHandle::new(),
             profile: None,
             profile_task: None,
             tab: Tab::History,
-            timeline_scroll: UniformListScrollHandle::new(),
+            timeline_scroll: ListHandle::new(),
             peek: None,
-            #[cfg(target_os = "macos")]
-            web_view: None,
-            #[cfg(target_os = "macos")]
-            web_view_drawn: false,
+            history_threads: Arc::default(),
+            history_width: 0.,
             peek_task: None,
             note_input,
             editing_note: None,
@@ -328,7 +327,8 @@ impl ClientsWindow {
             merge_into: None,
             confirm_delete: false,
             show_closed: false,
-            card_pressed: false,
+            drop_stage: None,
+            drop_card: None,
             sheet: None,
             undo: Vec::new(),
             status: SharedString::default(),
@@ -413,7 +413,7 @@ impl ClientsWindow {
                             _ => this.load_profile(false, cx),
                         }
                     }
-                    Err(e) => this.status = format!("Could not read the people index: {e:#}").into(),
+                    Err(e) => this.status = trf("Could not read the people index: {error}", &[("error", &format!("{e:#}"))]).into(),
                 }
                 cx.notify();
             })
@@ -485,7 +485,7 @@ impl ClientsWindow {
             _ => 0,
         };
         if to_top {
-            self.list_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+            self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
         cx.notify();
     }
@@ -500,10 +500,7 @@ impl ClientsWindow {
         }
     }
 
-    /// Whether the sort menu is open, which covers part of the window.
-    pub(crate) fn sort_menu_open(&self) -> bool {
-        self.sort_menu.is_some()
-    }
+    
 
     /// The accounts whose books are put away.
     pub(crate) fn hidden_accounts(&self) -> HashSet<AccountId> {
@@ -568,7 +565,7 @@ impl ClientsWindow {
 
     /// A click on a row: ⌘ adds it to the picks or takes it out, ⇧ picks
     /// the run from the last row clicked, and a plain click is one person.
-    fn click_row(&mut self, row: usize, modifiers: gpui::Modifiers, cx: &mut Context<Self>) {
+    fn click_row(&mut self, row: usize, modifiers: Modifiers, cx: &mut Context<Self>) {
         let Some(key) = self.shown.get(row).map(|&i| self.entries[i].key.clone()) else { return };
         if modifiers.shift {
             self.pick_run(row, cx);
@@ -627,14 +624,14 @@ impl ClientsWindow {
     /// the mailbox. The list scrolls only as far as it must — from the side
     /// the cursor is heading for, so the row does not jump to the other edge.
     fn extend_next(&mut self, _: &ExtendNext, _: &mut Window, cx: &mut Context<Self>) {
-        self.extend_to(self.cursor.saturating_add(1), gpui::ScrollStrategy::Bottom, cx);
+        self.extend_to(self.cursor.saturating_add(1), ScrollStrategy::Bottom, cx);
     }
 
     fn extend_prev(&mut self, _: &ExtendPrev, _: &mut Window, cx: &mut Context<Self>) {
-        self.extend_to(self.cursor.saturating_sub(1), gpui::ScrollStrategy::Top, cx);
+        self.extend_to(self.cursor.saturating_sub(1), ScrollStrategy::Top, cx);
     }
 
-    fn extend_to(&mut self, row: usize, scroll: gpui::ScrollStrategy, cx: &mut Context<Self>) {
+    fn extend_to(&mut self, row: usize, scroll: ScrollStrategy, cx: &mut Context<Self>) {
         if self.view != View::Directory || self.shown.is_empty() {
             return;
         }
@@ -672,8 +669,8 @@ impl ClientsWindow {
         }
         let count = who.len();
         let label = match stage.and_then(|s| self.snapshot.stages.iter().find(|st| st.id == s)) {
-            Some(stage) => format!("Moved {count} to {}", stage.name),
-            None => format!("Took {count} off the board"),
+            Some(stage) => trf("Moved {count} to {stage}", &[("count", &count), ("stage", &clients::stage_label(&stage.name))]),
+            None => trf("Took {count} off the board", &[("count", &count)]),
         };
         self.run(label, cx, move |book, now| {
             let made = book.ensure_clients(&people, now)?;
@@ -691,7 +688,7 @@ impl ClientsWindow {
 
     /// Puts a book away: out of the sidebar, and its people out of the list.
     fn hide_book(&mut self, email: String, cx: &mut Context<Self>) {
-        let label = format!("Put {email} away \u{2014} Settings \u{2192} Extensions brings it back");
+        let label = trf("Put {email} away \u{2014} Settings \u{2192} Extensions brings it back", &[("email", &email)]);
         self.run(label, cx, move |book, _| {
             book.set_book_hidden(&email, true)?;
             Ok(Some(Undo::BookHidden(email)))
@@ -702,7 +699,7 @@ impl ClientsWindow {
         let Some(&index) = self.shown.get(row) else { return };
         let key = self.entries[index].key.clone();
         self.cursor = row;
-        self.list_scroll.scroll_to_item(row, gpui::ScrollStrategy::Center);
+        self.list_scroll.scroll_to_item(row, ScrollStrategy::Center);
         self.select(key, cx);
     }
 
@@ -717,7 +714,7 @@ impl ClientsWindow {
         {
             self.merge_into = None;
             let name = self.entry(&key).map(|e| e.name.clone()).unwrap_or_default();
-            self.run(format!("Merged {name} in"), cx, move |book, now| {
+            self.run(trf("Merged {name} in", &[("name", &name)]), cx, move |book, now| {
                 book.merge(into, from, now)?;
                 Ok(None)
             });
@@ -754,7 +751,7 @@ impl ClientsWindow {
         let client = entry.client.as_ref().map(|c| c.id);
         let key = entry.key.clone();
         if fresh {
-            self.timeline_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+            self.timeline_scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
 
         self.profile_task = Some(cx.spawn(async move |this, cx| {
@@ -781,7 +778,7 @@ impl ClientsWindow {
                         let timeline = timeline(&history, &detail);
                         this.profile = Some(Profile { key, history, detail, timeline });
                     }
-                    Err(e) => this.status = format!("Could not load the history: {e:#}").into(),
+                    Err(e) => this.status = trf("Could not load the history: {error}", &[("error", &format!("{e:#}"))]).into(),
                 }
                 cx.notify();
             })
@@ -882,7 +879,7 @@ impl ClientsWindow {
             self.picked.clear();
         } else if self.merge_into.is_some() {
             self.merge_into = None;
-            self.status = "Merge cancelled".into();
+            self.status = tr("Merge cancelled").into();
         } else if self.peek.is_some() {
             self.peek = None;
         } else if self.edit.is_some() {
@@ -984,8 +981,8 @@ impl ClientsWindow {
 
     pub(crate) fn set_stage(&mut self, key: Key, stage: Option<i64>, pos: Option<f64>, cx: &mut Context<Self>) {
         let label = match stage.and_then(|s| self.snapshot.stages.iter().find(|st| st.id == s)) {
-            Some(stage) => format!("Moved to {}", stage.name),
-            None => "Taken off the board".to_string(),
+            Some(stage) => trf("Moved to {stage}", &[("stage", &clients::stage_label(&stage.name))]),
+            None => tr("Taken off the board").to_string(),
         };
         self.run_on_client(key, label, cx, move |book, client, now| {
             let before = book.set_stage(client, stage, pos, now)?;
@@ -995,22 +992,22 @@ impl ClientsWindow {
 
     fn undo(&mut self, _: &UndoAction, _: &mut Window, cx: &mut Context<Self>) {
         let Some(undo) = self.undo.pop() else {
-            self.status = "Nothing to undo".into();
+            self.status = tr("Nothing to undo").into();
             cx.notify();
             return;
         };
         let (label, change): (&str, Restore) = match undo {
             Undo::Stage { client, before } => (
-                "Put back where it was",
+                tr("Put back where it was"),
                 Box::new(move |book: &Book, now| book.restore_placement(client, before, now)),
             ),
             Undo::Stages(before) => (
-                "Put back where they were",
+                tr("Put back where they were"),
                 Box::new(move |book: &Book, now| book.restore_placements(&before, now)),
             ),
-            Undo::Note(note) => ("Note restored", Box::new(move |book: &Book, _| book.restore_note(&note))),
+            Undo::Note(note) => (tr("Note restored"), Box::new(move |book: &Book, _| book.restore_note(&note))),
             Undo::BookHidden(email) => {
-                ("Book brought back", Box::new(move |book: &Book, _| book.set_book_hidden(&email, false)))
+                (tr("Book brought back"), Box::new(move |book: &Book, _| book.set_book_hidden(&email, false)))
             }
         };
         self.run(label, cx, move |book, now| {
@@ -1031,11 +1028,11 @@ impl ClientsWindow {
         }
         self.note_input.update(cx, |input, cx| input.set_text("", cx));
         match self.editing_note.take() {
-            Some(note) => self.run("Note saved", cx, move |book, now| {
+            Some(note) => self.run(tr("Note saved"), cx, move |book, now| {
                 book.update_note(note, &body, now)?;
                 Ok(None)
             }),
-            None => self.run_on_client(key, "Note added", cx, move |book, client, now| {
+            None => self.run_on_client(key, tr("Note added"), cx, move |book, client, now| {
                 book.add_note(client, &body, now)?;
                 Ok(None)
             }),
@@ -1050,7 +1047,7 @@ impl ClientsWindow {
         if names.is_empty() {
             return;
         }
-        let label = format!("Tagged #{}", names.join(" #"));
+        let label = trf("Tagged #{tags}", &[("tags", &names.join(" #"))]);
         self.run_on_client(key, label, cx, move |book, client, now| {
             for name in &names {
                 book.tag(client, name, now)?;
@@ -1096,8 +1093,7 @@ impl ClientsWindow {
                 false => spool_core::draft::ReplyKind::Sender,
             };
             workspace
-                .update(cx, |workspace, cx| workspace.reply_to_message(envelope, body, html, kind, cx))
-                .ok();
+                .update(cx, |workspace, cx| workspace.reply_to_message(envelope, body, html, kind, cx));
         })
         .detach();
     }
@@ -1184,23 +1180,11 @@ impl Render for ClientsWindow {
             View::Directory => self.render_directory(&theme, window, cx),
             View::Board => self.render_board(&theme, window, cx),
         };
-        #[cfg(target_os = "macos")]
-        {
-            self.web_view_drawn = false;
-        }
         let profile = match (self.view, &self.selected) {
             (View::Directory, _) if self.picked.len() > 1 => Some(self.render_picked(&theme, window, cx)),
             (View::Directory, _) | (View::Board, Some(_)) => Some(self.render_profile(&theme, window, cx)),
             _ => None,
         };
-        // Off screen whenever this frame has no message in it to show.
-        #[cfg(target_os = "macos")]
-        if !self.web_view_drawn
-            && let Some(web_view) = &self.web_view
-        {
-            web_view.borrow_mut().hide();
-        }
-
         let content = div()
             .key_context("Clients")
             .track_focus(&self.focus_handle)
@@ -1243,12 +1227,13 @@ impl Render for ClientsWindow {
             .children(self.render_sheet(&theme, window, cx))
             .children(self.render_sort_menu(&theme, cx));
 
-        crate::frame::wrap(crate::frame::TitleBar::Titled("Clients".into()), content, window, cx)
+        window.set_window_title(crate::i18n::tr("Clients"));
+        content
     }
 }
 
 impl ClientsWindow {
-    fn render_toolbar(&mut self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_toolbar(&mut self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
         let searching = !self.search_text.is_empty();
         let focused = self.search.read(cx).focus_handle.is_focused(window);
         let backfill = cx.try_global::<ClientBook>().and_then(|g| g.backfill);
@@ -1272,10 +1257,10 @@ impl ClientsWindow {
                     .bg(theme.background)
                     .border_1()
                     .border_color(theme.border)
-                    .child(segment("view-directory", "Directory", "cmd-1", self.view == View::Directory, theme).on_click(
+                    .child(segment("view-directory", tr("Directory"), "cmd-1", self.view == View::Directory, theme).on_click(
                         cx.listener(|this, _, window, cx| this.set_view(View::Directory, window, cx)),
                     ))
-                    .child(segment("view-board", "Board", "cmd-2", self.view == View::Board, theme).on_click(
+                    .child(segment("view-board", tr("Board"), "cmd-2", self.view == View::Board, theme).on_click(
                         cx.listener(|this, _, window, cx| this.set_view(View::Board, window, cx)),
                     )),
             )
@@ -1326,34 +1311,29 @@ impl ClientsWindow {
                     .gap_1p5()
                     .text_size(theme.small_text_size)
                     .text_color(theme.text_faint)
-                    .tooltip(|_, cx| {
-                        cx.new(|_| Tip {
-                            text: "Reading who is on your mail, newest first. Older correspondence fills in as it goes.".into(),
-                        })
-                        .into()
-                    })
+                    .tooltip(tr("Reading who is on your mail, newest first. Older correspondence fills in as it goes."))
                     .child(
                         div().w(px(60.)).h(px(4.)).rounded_full().bg(theme.border).child(
                             div().h_full().rounded_full().bg(theme.accent).w(px(60. * b.fraction())),
                         ),
                     )
-                    .child(format!("Indexing mail {:.0}%", b.fraction() * 100.))
+                    .child(trf("Indexing mail {percent}%", &[("percent", &format!("{:.0}", b.fraction() * 100.))]))
             }))
             .child(
-                tool("clients-new", "+ New", format!("New client  {}", key_label("cmd-n")), theme)
+                tool("clients-new", tr("+ New"), format!("{}  {}", tr("New client"), key_label("cmd-n")), theme)
                     .on_click(cx.listener(|this, _, window, cx| this.open_new_client(window, cx))),
             )
             .child(
-                tool("clients-import", "Import\u{2026}", format!("Import contacts from a CSV, vCard or JSON file  {}", key_label("cmd-shift-i")), theme)
+                tool("clients-import", tr("Import\u{2026}"), format!("{}  {}", tr("Import contacts from a CSV, vCard or JSON file"), key_label("cmd-shift-i")), theme)
                     .on_click(cx.listener(|this, _, window, cx| this.open_import(window, cx))),
             )
             .child(
-                tool("clients-sources", "Sources\u{2026}", "Pull new signups from your apps on a schedule", theme)
+                tool("clients-sources", tr("Sources\u{2026}"), tr("Pull new signups from your apps on a schedule"), theme)
                     .on_click(cx.listener(|this, _, window, cx| this.open_sources(window, cx))),
             )
     }
 
-    fn render_sidebar(&mut self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(&mut self, theme: &Theme, cx: &mut Context<Self>) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
         let counts = self.counts.clone();
         let on_board = self.snapshot.clients.iter().filter(|c| c.stage.is_some() && !c.hidden).count();
 
@@ -1382,17 +1362,17 @@ impl ClientsWindow {
         };
 
         column = column
-            .child(section_row(self, "nav-everyone", "\u{25CE}", "Everyone".into(), counts.everyone, Section::Everyone, cx))
-            .child(section_row(self, "nav-clients", "\u{2605}", "Clients".into(), counts.clients, Section::Clients, cx))
-            .child(section_row(self, "nav-reply", "\u{21A9}", "Needs reply".into(), counts.needs_reply, Section::NeedsReply, cx))
-            .child(section_row(self, "nav-quiet", "\u{25CC}", "Gone quiet".into(), counts.gone_quiet, Section::GoneQuiet, cx))
+            .child(section_row(self, "nav-everyone", "\u{25CE}", tr("Everyone").into(), counts.everyone, Section::Everyone, cx))
+            .child(section_row(self, "nav-clients", "\u{2605}", tr("Clients").into(), counts.clients, Section::Clients, cx))
+            .child(section_row(self, "nav-reply", "\u{21A9}", tr("Needs reply").into(), counts.needs_reply, Section::NeedsReply, cx))
+            .child(section_row(self, "nav-quiet", "\u{25CC}", tr("Gone quiet").into(), counts.gone_quiet, Section::GoneQuiet, cx))
             .child(
-                nav_row("nav-board", "\u{25A6}", "Board".into(), Some(on_board), self.view == View::Board, theme)
+                nav_row("nav-board", "\u{25A6}", tr("Board").into(), Some(on_board), self.view == View::Board, theme)
                     .on_click(cx.listener(|this, _, window, cx| this.set_view(View::Board, window, cx))),
             );
 
         if !self.snapshot.tags.is_empty() {
-            column = column.child(nav_heading("Tags", theme));
+            column = column.child(nav_heading(tr("Tags"), theme));
             for tag in self.snapshot.tags.clone() {
                 let count = counts.tags.get(&tag.id).copied().unwrap_or(0);
                 let selected = self.view == View::Directory && self.section == Section::Tag(tag.id);
@@ -1410,9 +1390,9 @@ impl ClientsWindow {
         }
 
         if !self.accounts.is_empty() {
-            column = column.child(nav_heading("Books", theme));
+            column = column.child(nav_heading(tr("Books"), theme));
             column = column.child(
-                nav_row("nav-book-all", "", "All books".into(), None, self.book_filter.is_none(), theme).on_click(
+                nav_row("nav-book-all", "", tr("All books").into(), None, self.book_filter.is_none(), theme).on_click(
                     cx.listener(|this, _, _, cx| {
                         this.book_filter = None;
                         this.refilter(true, cx);
@@ -1425,11 +1405,10 @@ impl ClientsWindow {
                 let selected = self.book_filter.as_ref().is_some_and(|b| b.email == email);
                 let color = theme.account_color(account.color);
                 let label: SharedString = account.email.clone().into();
-                let group: SharedString = format!("book-{}", account.id.0).into();
                 let hide = email.clone();
                 column = column.child(
                     nav_row(("nav-book", account.id.0 as usize), "", label, None, selected, theme)
-                        .group(group.clone())
+                        .group()
                         .child(div().absolute().left(px(10.)).top(px(9.)).size(px(7.)).rounded_full().bg(color))
                         // Put away from where it is seen: shown only under
                         // the pointer, so the list is not a column of buttons.
@@ -1442,18 +1421,15 @@ impl ClientsWindow {
                                 .px_1()
                                 .rounded_sm()
                                 .text_size(theme.small_text_size)
-                                .text_color(gpui::transparent_black())
-                                .group_hover(group, |s| s.text_color(theme.text_faint))
+                                .text_color(transparent_black())
+                                .group_hover(|s| s.text_color(theme.text_faint))
                                 .hover(|s| s.bg(theme.hover).text_color(theme.text))
-                                .tooltip(|_, cx| {
-                                    cx.new(|_| Tip { text: "Don't use this book for clients. Its people leave the list; clients stay.".into() })
-                                        .into()
-                                })
+                                .tooltip(tr("Don't use this book for clients. Its people leave the list; clients stay."))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.hide_book(hide.clone(), cx);
                                 }))
-                                .child("Hide"),
+                                .child(tr("Hide")),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.book_filter = Some(BookFilter { email: email.clone(), account: Some(account.id) });
@@ -1463,13 +1439,13 @@ impl ClientsWindow {
             }
             if !hidden.is_empty() {
                 let label: SharedString = match hidden.len() {
-                    1 => "1 book put away".into(),
-                    n => format!("{n} books put away").into(),
+                    1 => tr("1 book put away").into(),
+                    n => trf("{n} books put away", &[("n", &n)]).into(),
                 };
                 column = column.child(
                     nav_row("nav-books-hidden", "", label, None, false, theme)
                         .text_color(theme.text_faint)
-                        .tooltip(|_, cx| cx.new(|_| Tip { text: "Bring them back in Settings \u{2192} Extensions".into() }).into())
+                        .tooltip(tr("Bring them back in Settings \u{2192} Extensions"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(workspace) = this.workspace.upgrade() {
                                 crate::settings_window::open_at(workspace, crate::settings_ui::Section::Extensions, cx);
@@ -1481,31 +1457,28 @@ impl ClientsWindow {
 
         column = column.child(div().flex_1().min_h(px(12.)));
         if counts.hidden > 0 || self.section == Section::Hidden {
-            column = column.child(section_row(self, "nav-hidden", "\u{2205}", "Hidden".into(), counts.hidden, Section::Hidden, cx));
+            column = column.child(section_row(self, "nav-hidden", "\u{2205}", tr("Hidden").into(), counts.hidden, Section::Hidden, cx));
         }
         column
     }
 
-    fn render_directory(&mut self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_directory(&mut self, theme: &Theme, _: &Window, cx: &mut Context<Self>) -> AnyElement {
         let count = self.shown.len();
-        let row_theme = theme.clone();
-        let list_focused = self.list_focus.is_focused(window);
-        let entries = self.entries.clone();
-
-        let list = uniform_list(
-            "clients",
-            count,
-            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+        let this = cx.weak_entity();
+        let keys = std::rc::Rc::new(self.shown.iter().map(|&i| i as u64).collect::<Vec<_>>());
+        let list = virtual_list(&self.list_scroll, keys, ROW_HEIGHT, move |row, app| {
+            this.update(app, |this, cx| {
                 let now = now_seconds();
-                range
-                    .map(|row| match this.shown.get(row).and_then(|&i| entries.get(i)) {
-                        Some(entry) => this.render_row(row, entry, list_focused, now, &row_theme, cx).into_any_element(),
-                        None => div().h(px(ROW_HEIGHT)).into_any_element(),
-                    })
-                    .collect()
-            }),
-        )
-        .track_scroll(self.list_scroll.clone())
+                let theme = cx.theme().clone();
+                let list_focused = this.list_focus.is_focused(&Window::drawing());
+                let entry = this.shown.get(row).and_then(|&i| this.entries.get(i)).cloned();
+                match entry {
+                    Some(entry) => this.render_row(row, &entry, list_focused, now, &theme, cx).into_any_element(),
+                    None => div().h(px(ROW_HEIGHT)).into_any_element(),
+                }
+            })
+            .unwrap_or_else(|_| div().h(px(ROW_HEIGHT)).into_any_element())
+        })
         .flex_grow();
 
         let heading = self.list_heading();
@@ -1542,17 +1515,11 @@ impl ClientsWindow {
                     .when(self.section == Section::Everyone, |this| {
                         let two_way = self.two_way;
                         this.child(
-                            chip("two-way", "Written to", two_way, theme)
-                                .tooltip(move |_, cx| {
-                                    cx.new(|_| Tip {
-                                        text: if two_way {
-                                            "Showing only people you have sent mail to. Click to include everyone who has written to you"
-                                        } else {
-                                            "Showing everyone who has written to you. Click for only people you have sent mail to"
-                                        }
-                                        .into(),
-                                    })
-                                    .into()
+                            chip("two-way", tr("Written to"), two_way, theme)
+                                .tooltip(if two_way {
+                                    tr("Showing only people you have sent mail to. Click to include everyone who has written to you")
+                                } else {
+                                    tr("Showing everyone who has written to you. Click for only people you have sent mail to")
                                 })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.two_way = !this.two_way;
@@ -1564,8 +1531,8 @@ impl ClientsWindow {
                     // three on each click made it look like one more filter.
                     .child(
                         chip("sort", format!("{} \u{25be}", self.sort.label()), false, theme)
-                            .tooltip(|_, cx| cx.new(|_| Tip { text: "Sort the list".into() }).into())
-                            .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                            .tooltip(tr("Sort the list"))
+                            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
                                 this.sort_menu = Some(event.position());
                                 cx.notify();
                             })),
@@ -1574,10 +1541,8 @@ impl ClientsWindow {
                     // is the group: narrowing the list is how one is chosen.
                     .when(count > 0, |this| {
                         this.child(
-                            chip("email-shown", "Email\u{2026}", false, theme)
-                                .tooltip(|_, cx| {
-                                    cx.new(|_| Tip { text: "Write to everyone in this list, each on their own".into() }).into()
-                                })
+                            chip("email-shown", tr("Email\u{2026}"), false, theme)
+                                .tooltip(tr("Write to everyone in this list, each on their own"))
                                 .on_click(cx.listener(|this, _, _, cx| this.email_shown(cx))),
                         )
                     }),
@@ -1589,16 +1554,12 @@ impl ClientsWindow {
                     .bg(theme.selected)
                     .text_size(theme.small_text_size)
                     .text_color(theme.text)
-                    .child("Choose the client to fold into this one \u{2014} escape to cancel")
+                    .child(tr("Choose the client to fold into this one \u{2014} escape to cancel"))
             }))
             .child(
                 div()
                     .key_context("ClientList")
                     .track_focus(&self.list_focus)
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(|this, _, window, _| window.focus(&this.list_focus)),
-                    )
                     .flex()
                     .flex_col()
                     .flex_1()
@@ -1612,11 +1573,11 @@ impl ClientsWindow {
     /// What the list is showing, as its header names it.
     fn list_heading(&self) -> SharedString {
         match self.section {
-            Section::Everyone => "Everyone".into(),
-            Section::Clients => "Clients".into(),
-            Section::NeedsReply => "Needs reply".into(),
-            Section::GoneQuiet => "Gone quiet".into(),
-            Section::Hidden => "Hidden".into(),
+            Section::Everyone => tr("Everyone").into(),
+            Section::Clients => tr("Clients").into(),
+            Section::NeedsReply => tr("Needs reply").into(),
+            Section::GoneQuiet => tr("Gone quiet").into(),
+            Section::Hidden => tr("Hidden").into(),
             Section::Tag(tag) => self
                 .snapshot
                 .tags
@@ -1633,27 +1594,32 @@ impl ClientsWindow {
         let entries: Vec<Entry> = self.shown.iter().filter_map(|&i| self.entries.get(i).cloned()).collect();
         let mut group = self.list_heading().to_string();
         if let Some(book) = &self.book_filter {
-            group.push_str(&format!(" in {}", book.email));
+            group.push(' ');
+            group.push_str(&trf("in {book}", &[("book", &book.email)]));
         }
         if !self.search_text.trim().is_empty() {
-            group.push_str(&format!(" matching \u{201c}{}\u{201d}", self.search_text.trim()));
+            group.push(' ');
+            group.push_str(&trf(
+                "matching \u{201c}{text}\u{201d}",
+                &[("text", &self.search_text.trim())],
+            ));
         }
         self.open_mail(group, entries, cx);
     }
 
-    fn render_empty_directory(&self, theme: &Theme) -> impl IntoElement {
+    fn render_empty_directory(&self, theme: &Theme) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
         let backfilling = !self.loaded_once;
         let (title, body): (&str, &str) = match (backfilling, self.section, self.search_text.is_empty()) {
-            (true, _, _) => ("Reading your mail\u{2026}", "Everyone you correspond with will be here in a moment."),
-            (_, _, false) => ("Nobody matches", "Try fewer words, or a #tag."),
+            (true, _, _) => (tr("Reading your mail\u{2026}"), tr("Everyone you correspond with will be here in a moment.")),
+            (_, _, false) => (tr("Nobody matches"), tr("Try fewer words, or a #tag.")),
             (_, Section::Clients, _) => (
-                "No clients yet",
-                "Anybody becomes a client the moment you give them a stage, a tag or a note \u{2014} or import a list.",
+                tr("No clients yet"),
+                tr("Anybody becomes a client the moment you give them a stage, a tag or a note \u{2014} or import a list."),
             ),
-            (_, Section::NeedsReply, _) => ("Nobody is waiting on you", "Mail from people you write to lands here until you answer."),
-            (_, Section::GoneQuiet, _) => ("Nothing has gone quiet", "Clients on the board with no mail either way for two weeks land here."),
-            (_, Section::Hidden, _) => ("Nobody is hidden", ""),
-            _ => ("Nobody here yet", "People appear as mail is read."),
+            (_, Section::NeedsReply, _) => (tr("Nobody is waiting on you"), tr("Mail from people you write to lands here until you answer.")),
+            (_, Section::GoneQuiet, _) => (tr("Nothing has gone quiet"), tr("Clients on the board with no mail either way for two weeks land here.")),
+            (_, Section::Hidden, _) => (tr("Nobody is hidden"), ""),
+            _ => (tr("Nobody here yet"), tr("People appear as mail is read.")),
         };
         div()
             .flex()
@@ -1676,7 +1642,7 @@ impl ClientsWindow {
         now: i64,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
+    ) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement + use<> {
         let selected = match self.picked.is_empty() {
             true => self.selected.as_ref() == Some(&entry.key),
             false => self.picked.contains(&entry.key),
@@ -1741,7 +1707,7 @@ impl ClientsWindow {
             .flex()
             .items_center()
             .gap_2p5()
-            // Definite, not flexed: gpui ellipsizes only text whose width is
+            // Definite, not flexed: text is ellipsized only where its width is
             // known when it is measured, and a row in a uniform list is as
             // wide as its contents unless told otherwise.
             .w(px(LIST_WIDTH - 1.))
@@ -1753,7 +1719,7 @@ impl ClientsWindow {
             .when(selected && list_focused, |s| s.bg(theme.selected))
             .when(selected && !list_focused, |s| s.bg(theme.selected_inactive))
             .when(!selected, |s| s.hover(|s| s.bg(theme.hover)))
-            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 window.focus(&this.list_focus);
                 this.click_row(row, event.modifiers(), cx);
             }))
@@ -1855,8 +1821,13 @@ impl ClientsWindow {
                     }),
                 )
                 .child(
-                    anchored().position(at).child(
+                    div()
+                        .absolute()
+                        .left(at.x)
+                        .top(at.y)
+                        .child(
                         div()
+                            .occlude()
                             .flex()
                             .flex_col()
                             .py_1()
@@ -1867,9 +1838,6 @@ impl ClientsWindow {
                             .border_color(theme.border)
                             .shadow_lg()
                             .text_size(theme.text_size)
-                            // Or the scrim takes the press and the item never
-                            // sees its click.
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .children(items),
                     ),
                 )
@@ -1881,10 +1849,10 @@ impl ClientsWindow {
     pub(crate) fn stage_badge(&self, stage: i64, theme: &Theme) -> Option<Div> {
         let (index, stage) = clients::stage_index(&self.snapshot, stage)?;
         let color = stage_color(stage.kind, index, theme);
-        Some(pill(stage.name.clone(), color, theme))
+        Some(pill(clients::stage_label(&stage.name).to_string(), color, theme))
     }
 
-    fn render_status(&mut self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_status(&mut self, theme: &Theme, cx: &mut Context<Self>) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
         let pulling = cx.try_global::<ClientBook>().map(|g| g.pulling.len()).unwrap_or(0);
         // A sending carries on with its sheet put away; this is where it
         // still says how far it has got, and a click brings the sheet back.
@@ -1902,7 +1870,7 @@ impl ClientsWindow {
             .text_size(theme.small_text_size)
             .text_color(theme.text_faint)
             .child(div().flex_1().overflow_hidden().line_clamp(1).text_ellipsis().child(self.status.clone()))
-            .when(pulling > 0, |s| s.child(format!("Pulling {pulling} source{}\u{2026}", if pulling == 1 { "" } else { "s" })))
+            .when(pulling > 0, |s| s.child(trn(pulling, "Pulling {n} source\u{2026}", "Pulling {n} sources\u{2026}")))
             .children(mailing.filter(|_| self.sheet.is_none()).map(|summary| {
                 div()
                     .id("clients-mailing")
@@ -1922,7 +1890,7 @@ impl ClientsWindow {
                         .cursor_pointer()
                         .hover(|s| s.text_color(theme.text))
                         .on_click(cx.listener(|this, _, window, cx| this.undo(&UndoAction, window, cx)))
-                        .child(format!("Undo {}", key_label("cmd-z"))),
+                        .child(format!("{} {}", tr("Undo"), key_label("cmd-z"))),
                 )
             })
     }
@@ -1967,8 +1935,8 @@ pub(crate) fn avatar(name: &str, seed: &str, size: f32, theme: &Theme) -> Div {
         .justify_center()
         .size(px(size))
         .rounded_full()
-        .bg(theme.avatar(hash))
-        .text_color(theme.text_on_accent)
+        .bg(theme.sender(hash).0)
+        .text_color(theme.sender(hash).1)
         .text_size(px(size * 0.38))
         .font_weight(FontWeight::SEMIBOLD)
         .child(initials(name))
@@ -1996,7 +1964,7 @@ fn segment(id: &'static str, label: &'static str, keys: &'static str, on: bool, 
         .text_size(theme.small_text_size)
         .when(on, |s| s.bg(theme.selected).text_color(theme.text))
         .when(!on, |s| s.text_color(theme.text_muted).hover(|s| s.text_color(theme.text)))
-        .tooltip(move |_, cx| cx.new(|_| Tip { text: key_label(keys).into() }).into())
+        .tooltip(key_label(keys))
         .child(label)
 }
 
@@ -2014,11 +1982,11 @@ pub(crate) fn tool(id: &'static str, label: &'static str, tip: impl Into<SharedS
         .text_size(theme.small_text_size)
         .text_color(theme.text_muted)
         .hover(|s| s.bg(theme.hover).text_color(theme.text))
-        .tooltip(move |_, cx| cx.new(|_| Tip { text: tip.clone() }).into())
+        .tooltip(tip.clone())
         .child(label)
 }
 
-pub(crate) fn chip(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, on: bool, theme: &Theme) -> Stateful<Div> {
+pub(crate) fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool, theme: &Theme) -> Stateful<Div> {
     div()
         .id(id)
         .flex_shrink_0()
@@ -2045,7 +2013,7 @@ fn nav_heading(label: &'static str, theme: &Theme) -> Div {
 }
 
 fn nav_row(
-    id: impl Into<gpui::ElementId>,
+    id: impl Into<ElementId>,
     glyph: &'static str,
     label: SharedString,
     count: Option<usize>,
@@ -2081,13 +2049,13 @@ fn nav_row(
 pub fn open(workspace: Entity<Workspace>, focus: Option<Address>, board: bool, cx: &mut App) {
     if !cx.has_global::<ClientBook>() {
         workspace.update(cx, |workspace, cx| {
-            workspace.status = "The client book could not be opened; see the log".into();
+            workspace.status = tr("The client book could not be opened; see the log").into();
             cx.notify();
         });
         return;
     }
 
-    let existing = cx.global::<ClientBook>().window;
+    let existing = cx.global::<ClientBook>().window.clone();
     if let Some(handle) = existing
         && handle
             .update(cx, |this, window, cx| {
@@ -2099,24 +2067,18 @@ pub fn open(workspace: Entity<Workspace>, focus: Option<Address>, board: bool, c
         return;
     }
 
-    let options = WindowOptions {
-        titlebar: Some(TitlebarOptions {
-            title: Some("Clients".into()),
-            appears_transparent: false,
-            traffic_light_position: None,
-        }),
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1240.), px(780.)), cx))),
-        window_min_size: Some(size(px(900.), px(520.))),
-        ..Default::default()
+    let spec = WindowSpec {
+        title: crate::i18n::tr("Clients").to_string(),
+        context: tr("Clients"),
+        size: (1240., 780.),
+        min_size: Some((900., 520.)),
+        position: None,
+        maximized: false,
+        fixed: false,
     };
 
     let weak = workspace.downgrade();
-    let opened = crate::frame::open(cx, options, move |window, cx| {
-        cx.new(|cx| {
-            window.set_rem_size(px(16.));
-            ClientsWindow::new(weak, window, cx)
-        })
-    });
+    let opened = open_window(cx, spec, move |window, cx| ClientsWindow::new(weak, window, cx));
 
     match opened {
         Ok(handle) => {
@@ -2132,7 +2094,7 @@ pub fn open(workspace: Entity<Workspace>, focus: Option<Address>, board: bool, c
             cx.update_global::<ClientBook, _>(|clients, _| clients.window = Some(handle));
         }
         Err(e) => workspace.update(cx, |workspace, cx| {
-            workspace.status = format!("Could not open Clients: {e}");
+            workspace.status = trf("Could not open Clients: {error}", &[("error", &e)]);
             cx.notify();
         }),
     }
@@ -2145,13 +2107,8 @@ fn forget_window(cx: &mut App) {
 }
 
 /// Brings the mailbox forward.
-fn activate_mailbox(cx: &mut App) {
-    for window in cx.windows() {
-        if let Some(mailbox) = window.downcast::<Workspace>() {
-            mailbox.update(cx, |_, window, _| window.activate_window()).ok();
-            return;
-        }
-    }
+fn activate_mailbox(_: &mut App) {
+    crate::ui::activate_context("Spool");
 }
 
 impl ClientsWindow {
@@ -2205,7 +2162,7 @@ impl ClientsWindow {
         let Some(key) = self.selected.clone() else { return };
         let Some(&index) = self.index_of.get(&key) else {
             if let Key::Person(addr) = &key {
-                self.status = format!("{addr} is not in the people index yet").into();
+                self.status = trf("{address} is not in the people index yet", &[("address", &addr)]).into();
             }
             return;
         };
@@ -2215,7 +2172,7 @@ impl ClientsWindow {
         }
         if let Some(row) = self.shown.iter().position(|&i| i == index) {
             self.cursor = row;
-            self.list_scroll.scroll_to_item(row, gpui::ScrollStrategy::Center);
+            self.list_scroll.scroll_to_item(row, ScrollStrategy::Center);
         }
         cx.notify();
     }
@@ -2263,12 +2220,6 @@ impl Workspace {
     /// Clients as it was left, from the toolbar's button or the sidebar's
     /// row. Neither is about a message, so it arrives on nobody: ⌘⇧C is the
     /// way in on the sender.
-    pub(crate) fn open_clients(&mut self, cx: &mut Context<Self>) {
-        let workspace = cx.entity();
-        // After this update: opening Clients reads the workspace.
-        cx.defer(move |cx| open(workspace, None, false, cx));
-    }
-
     /// Adds Clients, or takes it away again, from Settings → Extensions.
     ///
     /// At once rather than at the next launch, unlike an extension's switch:
@@ -2291,8 +2242,11 @@ impl Workspace {
         }
         crate::menus::refresh(on, cx);
         self.status = match on {
-            true => format!("Clients added \u{2014} Window \u{2192} Clients, or {} on a message", key_label("cmd-shift-c")),
-            false => "Clients removed; the book is kept for if you add it back".into(),
+            true => trf(
+                "Clients added \u{2014} Window \u{2192} Clients, or {key} on a message",
+                &[("key", &key_label("cmd-shift-c"))],
+            ),
+            false => tr("Clients removed; the book is kept for if you add it back").into(),
         };
         cx.notify();
     }
@@ -2316,16 +2270,16 @@ impl Workspace {
         let person = person_on(&envelope.from, &body.to, self.is_mine(envelope))?;
         let badge = clients::badge_for(&person.addr, cx);
         let (label, color): (Option<SharedString>, Hsla) = match badge.as_ref().map(|b| (&b.stage, b.closed)) {
-            Some((Some(stage), false)) => (Some(stage.clone()), theme.accent),
-            Some((Some(stage), true)) => (Some(stage.clone()), theme.text_faint),
-            Some((None, _)) => (Some("Client".into()), theme.text_faint),
+            Some((Some(stage), false)) => (Some(clients::stage_label(stage).to_string().into()), theme.accent),
+            Some((Some(stage), true)) => (Some(clients::stage_label(stage).to_string().into()), theme.text_faint),
+            Some((None, _)) => (Some(tr("Client").into()), theme.text_faint),
             None => (None, theme.text_faint),
         };
         let who = match person.name.trim() {
             "" => person.addr.clone(),
             name => name.to_string(),
         };
-        let tip: SharedString = format!("Open {who} in Clients").into();
+        let tip: SharedString = trf("Open {who} in Clients", &[("who", &who)]).into();
         let is_client = label.is_some();
 
         Some(
@@ -2342,14 +2296,14 @@ impl Workspace {
                 .text_size(theme.small_text_size)
                 .when(is_client, |s| s.px_1p5().bg(color.opacity(0.14)).hover(|s| s.bg(color.opacity(0.24))))
                 .when(!is_client, |s| s.hover(|s| s.bg(theme.hover).text_color(theme.text)))
-                .tooltip(move |_, cx| cx.new(|_| Tip { text: tip.clone() }).into())
+                .tooltip(tip.clone())
                 .on_click(cx.listener(move |_, _, _, cx| {
                     let workspace = cx.entity();
                     let person = person.clone();
                     // After this update: opening Clients reads the workspace.
                     cx.defer(move |cx| open(workspace, Some(person), false, cx));
                 }))
-                .child(gpui::svg().path(crate::icons::PERSON).size(px(13.)).flex_shrink_0().text_color(color))
+                .child(svg().path(crate::icons::PERSON).size(px(13.)).flex_shrink_0().text_color(color))
                 .children(label)
                 .into_any_element(),
         )

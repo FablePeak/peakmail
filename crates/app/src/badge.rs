@@ -16,6 +16,7 @@ use spool_core::{Mailbox, MailboxRole};
 ///
 /// Separated from the drawing so the rule can be tested without AppKit, which
 /// is where the judgement is: *which* unread mail counts.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn unread_label(mailboxes: &[Mailbox]) -> Option<String> {
     let unread: u32 = mailboxes
         .iter()

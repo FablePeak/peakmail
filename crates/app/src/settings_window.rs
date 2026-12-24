@@ -11,14 +11,15 @@
 //! the entity whose state they change, rather than routing a thousand lines of
 //! form handling through a second view.
 
-use gpui::{
-    App, Bounds, Context, Entity, FocusHandle, Focusable, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, div, prelude::*, px, size,
+use crate::ui::prelude::*;
+use crate::ui::{
+    App, Context, Entity, FocusHandle, Focusable, Render, Subscription, Window, WindowSpec, div,
+    open_window, px,
 };
 
 use crate::{
     actions::Cancel,
-    frame::{self, TitleBar},
+    i18n::{tr, trf},
     menus::CloseWindow,
     theme::ThemeAccess,
     workspace::Workspace,
@@ -33,7 +34,7 @@ pub struct SettingsWindow {
     /// workspace and notifies *it*, which repaints the mailbox. Without this
     /// the settings window would draw once and then never again — a section
     /// click that does nothing, a form that does not fill in.
-    _observation: gpui::Subscription,
+    _observation: Subscription,
 }
 
 impl SettingsWindow {
@@ -91,18 +92,18 @@ impl Render for SettingsWindow {
             .line_height(px(18.))
             .children(pane);
 
-        frame::wrap(TitleBar::Titled("Settings".into()), content, window, cx)
+        window.set_window_title(tr("Settings"));
+        content
     }
 }
 
 /// Opens the settings window, or brings it forward if it is already open.
 ///
 /// A free function taking the workspace rather than a method on it, and that
-/// matters: `open_window` draws the new window once before it returns, and the
-/// first thing this window draws is the workspace's own settings pane — which
-/// borrows the workspace. Opening it from inside a workspace update is a
-/// nested update, and gpui panics on those rather than aliasing. So the state
-/// is prepared in one update, and the window is opened outside of it.
+/// matters: the first thing this window draws is the workspace's own settings
+/// pane — which borrows the workspace. So the state is prepared in one update,
+/// and the window is opened outside of it.
+///
 /// Opens the window on one section — from a composer that wants the writing
 /// tools set up, say, where landing on Accounts would be a hunt.
 pub fn open_at(workspace: Entity<Workspace>, section: crate::settings_ui::Section, cx: &mut App) {
@@ -110,6 +111,7 @@ pub fn open_at(workspace: Entity<Workspace>, section: crate::settings_ui::Sectio
     workspace.update(cx, |workspace, cx| {
         if let Some(state) = workspace.settings_ui.as_mut() {
             state.section = section;
+            state.page = 0;
         }
         cx.notify();
     });
@@ -119,7 +121,7 @@ pub fn open_at(workspace: Entity<Workspace>, section: crate::settings_ui::Sectio
 }
 
 pub fn open(workspace: Entity<Workspace>, cx: &mut App) {
-    let existing = workspace.read(cx).settings_window;
+    let existing = workspace.read(cx).settings_window.clone();
     if let Some(open) = existing
         && open.update(cx, |_, window, _| window.activate_window()).is_ok()
     {
@@ -137,31 +139,22 @@ pub fn open(workspace: Entity<Workspace>, cx: &mut App) {
         workspace.refresh_default_mail(cx);
     });
 
-    let options = WindowOptions {
-        titlebar: Some(TitlebarOptions {
-            title: Some("Settings".into()),
-            // The system's title bar, like the composer: this is an ordinary
-            // window, not a sheet the mailbox is wearing.
-            appears_transparent: false,
-            traffic_light_position: None,
-        }),
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-            None,
-            size(px(760.), px(620.)),
-            cx,
-        ))),
-        window_min_size: Some(size(px(560.), px(400.))),
-        ..Default::default()
+    let spec = WindowSpec {
+        title: tr("Settings").to_string(),
+        context: "Settings",
+        size: (1000., 680.),
+        min_size: Some((820., 460.)),
+        position: None,
+        maximized: false,
+        fixed: false,
     };
 
-    let opened = frame::open(cx, options, {
+    let opened = open_window(cx, spec, {
         let workspace = workspace.clone();
-        move |_, cx| {
-            cx.new(|cx| SettingsWindow {
-                _observation: cx.observe(&workspace, |_, _, cx| cx.notify()),
-                workspace,
-                focus_handle: cx.focus_handle(),
-            })
+        move |_, cx| SettingsWindow {
+            _observation: cx.observe(&workspace, |_, _, cx| cx.notify()),
+            workspace,
+            focus_handle: cx.focus_handle(),
         }
     });
 
@@ -171,7 +164,7 @@ pub fn open(workspace: Entity<Workspace>, cx: &mut App) {
                 .update(cx, |settings, window, cx| {
                     window.focus(&settings.focus_handle);
 
-                    // Closed by the red button as well as by escape, and the
+                    // Closed by the close button as well as by escape, and the
                     // workspace has to hear about it either way.
                     let workspace = settings.workspace.clone();
                     window.on_window_should_close(cx, move |_, cx| {
@@ -185,7 +178,7 @@ pub fn open(workspace: Entity<Workspace>, cx: &mut App) {
         Err(e) => {
             workspace.update(cx, |workspace, cx| {
                 workspace.settings_ui = None;
-                workspace.status = format!("Could not open settings: {e}");
+                workspace.status = trf("Could not open settings: {error}", &[("error", &e)]);
                 cx.notify();
             });
         }

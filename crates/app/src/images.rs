@@ -15,7 +15,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use gpui::{Image, ImageFormat};
+use crate::ui::{Image, ImageFormat};
 use spool_core::{Body, MessageId, html};
 
 /// The largest remote image worth pulling down.
@@ -223,7 +223,7 @@ impl Embedded {
     }
 }
 
-/// Wraps bytes for gpui, choosing a format from the declared type and, failing
+/// Wraps bytes for the image element, choosing a format from the declared type and, failing
 /// that, from the bytes themselves.
 ///
 /// Senders label images wrongly often enough that sniffing is not paranoia —
@@ -381,7 +381,7 @@ mod tests {
         assert!(decode("", vec![0xff, 0xd8, 0xff, 0]).is_some(), "JPEG magic");
         assert!(decode("", b"GIF89a...".to_vec()).is_some());
 
-        // Nothing to go on: better to show the alt text than to hand gpui
+        // Nothing to go on: better to show the alt text than to hand the renderer
         // bytes it will fail to decode.
         assert!(decode("text/html", b"<html>".to_vec()).is_none());
         assert!(decode("image/png", Vec::new()).is_none(), "empty is not an image");

@@ -2,7 +2,7 @@
 //!
 //! An extension never gets a drawing surface. It returns a description — a
 //! badge, a banner, a tree of rows and buttons — and this is where that
-//! description becomes gpui elements, in the app's own theme, on the app's own
+//! description becomes elements, in the app's own theme, on the app's own
 //! schedule. A frame is built in about 85µs and holds that number by never
 //! letting arbitrary code run while one is being built; everything here draws
 //! from data that is already in memory.
@@ -12,10 +12,8 @@
 //! of the user. An extension that could name a colour would look right in the
 //! theme it was written against and wrong in the other three, forever.
 
-use gpui::{
-    AnyElement, Hsla, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
-    Styled, div, prelude::FluentBuilder, px,
-};
+use crate::ui::prelude::*;
+use crate::ui::{AnyElement, FontWeight, Hsla, SharedString, div, px};
 use spool_ext::api::{Badge, Banner, Emphasis, Node, NodeKind, Panel};
 
 use crate::{actions::RunExtensionCommand, theme::Theme};
@@ -39,7 +37,7 @@ pub fn tone(emphasis: Emphasis, theme: &Theme) -> Hsla {
 /// Text rather than an image, because rows are drawn twenty to a frame and an
 /// extension able to supply a bitmap per row could make the list slow — which
 /// is the one thing the list is not allowed to be.
-pub fn badge(badge: &Badge, theme: &Theme) -> impl IntoElement {
+pub fn badge(badge: &Badge, theme: &Theme) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
     let colour = tone(badge.emphasis, theme);
 
     // A one-character badge is a mark, not a label, and is drawn bare.
@@ -78,7 +76,7 @@ pub fn badges(badges: &[Badge], theme: &Theme) -> Vec<AnyElement> {
 const MAX_BADGES: usize = 2;
 
 /// A strip above a message in the reader.
-pub fn banner(banner: &Banner, extension: &str, theme: &Theme) -> impl IntoElement {
+pub fn banner(banner: &Banner, extension: &str, theme: &Theme) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
     let colour = tone(banner.emphasis, theme);
 
     div()
@@ -109,7 +107,7 @@ pub fn banner(banner: &Banner, extension: &str, theme: &Theme) -> impl IntoEleme
 
 /// A banner with no text, drawn beside the subject rather than as a strip:
 /// its badges, and its button if it has one.
-pub fn tags(banner: &Banner, extension: &str, theme: &Theme) -> impl IntoElement {
+pub fn tags(banner: &Banner, extension: &str, theme: &Theme) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
     let colour = tone(banner.emphasis, theme);
 
     div()
@@ -118,7 +116,7 @@ pub fn tags(banner: &Banner, extension: &str, theme: &Theme) -> impl IntoElement
         .items_center()
         .gap_2()
         .text_size(px(12.))
-        .font_weight(gpui::FontWeight::NORMAL)
+        .font_weight(FontWeight::NORMAL)
         .children(banner.badges.iter().map(|b| badge(b, theme).into_any_element()))
         .children(banner.action.as_ref().map(|action| {
             button(
@@ -143,9 +141,9 @@ fn button(
     enabled: bool,
     colour: Hsla,
     theme: &Theme,
-) -> impl IntoElement {
+) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
     div()
-        .id(gpui::SharedString::from(format!("ext-button-{qualified}")))
+        .id(SharedString::from(format!("ext-button-{qualified}")))
         .flex_shrink_0()
         .px_2()
         .py_0p5()
@@ -206,7 +204,7 @@ fn node(tree: &Panel, node: &Node, extension: &str, theme: &Theme) -> AnyElement
                 _ => px(12.),
             })
             .when(matches!(emphasis, Emphasis::Heading | Emphasis::Strong), |s| {
-                s.font_weight(gpui::FontWeight::SEMIBOLD)
+                s.font_weight(FontWeight::SEMIBOLD)
             })
             .child(content.clone())
             .into_any_element(),
@@ -231,10 +229,10 @@ fn node(tree: &Panel, node: &Node, extension: &str, theme: &Theme) -> AnyElement
 }
 
 /// Shortens a label to fit a row, on a character boundary.
-fn truncated(text: &str, chars: usize) -> gpui::SharedString {
+fn truncated(text: &str, chars: usize) -> SharedString {
     match text.char_indices().nth(chars) {
-        Some((cut, _)) => gpui::SharedString::from(format!("{}\u{2026}", &text[..cut])),
-        None => gpui::SharedString::from(text.to_string()),
+        Some((cut, _)) => SharedString::from(format!("{}\u{2026}", &text[..cut])),
+        None => SharedString::from(text.to_string()),
     }
 }
 

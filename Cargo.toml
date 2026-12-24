@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/store", "crates/net", "crates/ext", "crates/app", "crates/bench"]
+members = ["crates/core", "crates/store", "crates/net", "crates/ext", "crates/app"]
 
 # Extensions and the crate used to write them build for `wasm32-wasip2`, not for
 # this machine. They are excluded rather than merely never built, because a
@@ -22,7 +22,6 @@ spool-core = { path = "crates/core" }
 spool-store = { path = "crates/store" }
 spool-net = { path = "crates/net" }
 spool-ext = { path = "crates/ext" }
-spool-bench = { path = "crates/bench" }
 
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }

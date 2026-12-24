@@ -1,82 +1,45 @@
 //! The message list.
 //!
 //! This is where the performance claim is either true or it isn't. The list is
-//! a gpui `uniform_list`: rows have a known fixed height, so it can compute
-//! which slice of the mailbox is on screen and build elements for those rows
-//! only. Whether the mailbox holds forty messages or four hundred thousand,
-//! the same twenty-odd rows get built per frame.
+//! virtual: only the rows on screen exist, so whether the mailbox holds forty
+//! messages or four hundred thousand, the same twenty-odd rows are built.
 //!
 //! The consequence for this file is a rule: nothing in a row may cost more
 //! than a few string operations. No allocation of the full list, no scans, no
 //! database access. Everything a row draws is already sitting in the
-//! `Envelope` the store handed us.
+//! `Envelope` the store handed us — and the heading a row carries is worked
+//! out from that message and the one above it.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
-use gpui::{Context, Render, SharedString, Window, div, prelude::*, px, svg, uniform_list};
-use spool_core::{Envelope, MessageId, format_date_parts};
+use crate::ui::prelude::*;
+use crate::ui::{
+    AnyElement, App, ClickEvent, Context, Div, FontWeight, ListHandle, SharedString, StyleRefinement,
+    Window, div, px, svg, virtual_list,
+};
+use spool_core::Envelope;
 
 use crate::{
     clock::{local_offset, now_seconds},
-    perf::format_count,
-    scrollbar,
+    dates,
+    i18n::{grouped, tr, trf, trn},
     settings::{Column, Columns, Density, Preview},
-    theme::{Theme, ThemeAccess},
+    theme::{Theme, ThemeAccess, tokens},
     workspace::Workspace,
 };
 
 /// The things every visible row needs that are the same for all of them.
-///
-/// Read once per visible range rather than per row \u{2014} and passed as one
-/// value, because a row builder with eight parameters is one nobody can call
-/// correctly.
 struct RowContext<'a> {
     now: i64,
     list_focused: bool,
-    /// Shared by reference: a drag payload per row must not copy the marked
-    /// set per row.
-    selection: &'a Rc<Vec<MessageId>>,
     theme: &'a Theme,
 }
 
-/// What follows the cursor while messages are being dragged.
-///
-/// Its own entity because gpui renders the drag image outside the element it
-/// started from — by the time it is painted, the row may well be scrolled off
-/// the screen.
-pub struct DragGhost {
-    pub label: SharedString,
-}
-
-impl Render for DragGhost {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        div()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .bg(theme.selected)
-            .border_1()
-            .border_color(theme.focus_ring)
-            .text_size(theme.small_text_size)
-            .text_color(theme.text)
-            .child(self.label.clone())
-    }
-}
-
 /// Width available to a detail row's text column: the pane, less its border,
-/// the row's horizontal padding, and the unread dot with its gap.
-///
-/// Computed from the pane's current width rather than left to flex. gpui
-/// truncates text only when the element's width is already definite when it is
-/// measured; a width arriving from `flex_1` is not, and the measurement taken
-/// during taffy's intrinsic-sizing pass gets cached, so the ellipsis never
-/// appears and the text is merely clipped by the pane.
-///
-/// This is what makes the pane resizable: the number has to follow the pane,
-/// and a constant would ellipsize at yesterday's width.
+/// the row's padding, the unread bar and the avatar with its gap.
 fn detail_text_width(list_width: f32) -> f32 {
-    (list_width - 1. - 24. - 7. - 10.).max(40.)
+    (list_width - 1. - 24. - tokens::AVATAR - 10.).max(40.)
 }
 
 /// Width a slim row has to lay columns out in: the pane, less its border and
@@ -88,24 +51,39 @@ fn slim_row_width(list_width: f32) -> f32 {
 /// Gap between slim columns, matching the row's `gap_2p5`.
 const SLIM_GAP: f32 = 10.;
 
-/// The width the list header gives its count: enough for "000,000
-/// conversations" at the small text size, the widest it says.
-const COUNT_WIDTH: f32 = 124.;
+/// The height of a date heading over the first row under it.
+const HEADING_HEIGHT: f32 = 32.;
 
-/// Names the scrollbar's hit strip so the thumb inside it can light up when
-/// the pointer is anywhere on the bar, which is a wider target than the thumb.
-const SCROLLBAR_GROUP: &str = "message-scrollbar";
+/// The bar over the list, with its filters.
+const HEADER_HEIGHT: f32 = 40.;
+
+/// What follows the pointer while something is dragged: what it is.
+pub(crate) fn drag_pill(label: &SharedString, theme: &Theme) -> Div {
+    crate::ui::div()
+        .px_3()
+        .py_1()
+        .rounded(px(tokens::CONTROL_RADIUS))
+        .bg(theme.primary)
+        .text_color(theme.on_primary)
+        .text_size(theme.small_text_size)
+        .shadow_lg()
+        .child(label.clone())
+}
 
 /// Constrains an element to a single ellipsized line.
-///
-/// Deliberately not gpui's `truncate()`, which also sets `whitespace_nowrap`.
-/// With wrapping off, gpui has no wrap width to key its text-measurement cache
-/// on, so the size measured during taffy's intrinsic-sizing pass — taken
-/// before any width is known — is reused forever and the ellipsis never
-/// appears; the text just gets clipped by the pane. Clamping to one line keeps
-/// wrapping enabled, so the cache is invalidated once the real width arrives.
-fn one_line(element: gpui::Div) -> gpui::Div {
-    element.overflow_hidden().text_ellipsis().line_clamp(1)
+fn one_line(element: crate::ui::Div) -> crate::ui::Div {
+    element.min_w_0().truncate()
+}
+
+/// One or two letters to stand for a sender: the first of the first word and
+/// of the last.
+fn initials(name: &str) -> String {
+    let mut words = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty());
+    let first = words.next().and_then(|w| w.chars().next());
+    let last = words.last().and_then(|w| w.chars().next());
+    first.into_iter().chain(last).flat_map(char::to_uppercase).collect()
 }
 
 impl Workspace {
@@ -113,36 +91,31 @@ impl Workspace {
         &mut self,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
         let count = self.envelopes.len();
-        // Cloned into the row builder, which outlives this borrow of `theme`.
-        let row_theme = theme.clone();
-        let row_height = self.settings.messages.row_height();
+        // What a drag of a marked row carries, gathered once rather than by
+        // every row.
+        self.drag_selection = Arc::new(self.selection());
 
-        let list = uniform_list(
-            "messages",
-            count,
-            cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
-                let selection: Rc<Vec<MessageId>> = Rc::new(this.selection());
-                let row_cx = RowContext {
-                    now: now_seconds(),
-                    list_focused: this.list_focus.is_focused(window),
-                    selection: &selection,
-                    theme: &row_theme,
-                };
-
-                range
-                    .map(|ix| match this.envelopes.get(ix).cloned() {
-                        Some(envelope) => {
-                            this.render_row(ix, &envelope, &row_cx, cx).into_any_element()
-                        }
-                        None => div().h(row_height).into_any_element(),
-                    })
-                    .collect()
-            }),
-        )
-        .track_scroll(self.list_scroll.clone())
-        .flex_grow();
+        let list = (count > 0).then(|| {
+            let workspace = cx.weak_entity();
+            let keys: Rc<Vec<u64>> =
+                Rc::new(self.envelopes.iter().map(|e| e.id.0 as u64).collect());
+            let handle: ListHandle = self.list_scroll.clone();
+            virtual_list(
+                &handle,
+                keys,
+                f32::from(self.settings.messages.row_height()),
+                move |index, app: &mut App| {
+                    let Some(workspace) = workspace.upgrade() else {
+                        return div().into_any_element();
+                    };
+                    workspace.update(app, |this, cx| this.render_row_at(index, cx))
+                },
+            )
+            .flex_1()
+            .min_h_0()
+        });
 
         div()
             .flex()
@@ -150,13 +123,9 @@ impl Workspace {
             .w(px(self.list_width()))
             .flex_shrink_0()
             .h_full()
-            // No background of its own: the card it sits in already paints
-            // one, with the rounded corner the list starts in. gpui clips a
-            // child to its parent's rectangle and not to its corners, so a
-            // fill here was a square drawn over that curve — visible as a
-            // corner poking out past the border (wes/spool#1).
-            .border_r_1()
-            .border_color(theme.border)
+            .overflow_hidden()
+            .rounded(px(tokens::PANE_RADIUS))
+            .bg(theme.background)
             .child(self.render_list_header(theme, cx))
             .children(self.render_label_bar(theme, cx))
             .children(self.render_follow_ups(theme, cx))
@@ -167,7 +136,7 @@ impl Workspace {
                     // Clicking the list takes the keyboard back from the
                     // sidebar, which takes it when clicked in.
                     .on_mouse_down(
-                        gpui::MouseButton::Left,
+                        crate::ui::MouseButton::Left,
                         cx.listener(|this, _, window, _| window.focus(&this.list_focus)),
                     )
                     .flex()
@@ -175,143 +144,9 @@ impl Workspace {
                     .flex_1()
                     .min_h_0()
                     .when(count == 0, |this| this.child(self.render_empty_state(theme)))
-                    .when(count > 0, |this| {
-                        // The list and its scrollbar share a box, because the
-                        // bar is positioned against the viewport's edges and
-                        // the footer below must not count as part of it.
-                        this.child(
-                            div()
-                                .relative()
-                                .flex()
-                                .flex_col()
-                                .flex_1()
-                                .min_h_0()
-                                .child(list)
-                                .children(self.render_list_scrollbar(theme, cx)),
-                        )
-                    })
+                    .children(list)
                     .children(self.render_load_older(theme, cx)),
             )
-    }
-
-    /// The message list's scrollbar.
-    ///
-    /// An overlay on the right edge rather than a column beside the list:
-    /// that is what macOS draws, and it means the rows are the same width
-    /// whether the bar is there or not — a list that reflowed the moment it
-    /// grew past one screen would be worse than no bar at all.
-    ///
-    /// Nothing is drawn when the mailbox fits on screen, which is the other
-    /// half of what makes it read as native.
-    fn render_list_scrollbar(
-        &self,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
-        let (viewport, content, _) = self.list_viewport()?;
-        let thumb = scrollbar::thumb(viewport, content, self.list_offset())?;
-        // A thumb being dragged stays lit even when the pointer has wandered
-        // off the bar, which it does constantly during a drag.
-        let held = self.scroll_drag.is_some();
-
-        Some(
-            div()
-                .group(SCROLLBAR_GROUP)
-                .absolute()
-                .top_0()
-                .right_0()
-                .bottom_0()
-                .w(px(scrollbar::WIDTH))
-                // The press belongs to the bar, not to whichever row it is
-                // floating over.
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        this.begin_scrollbar_drag(event.position.y, cx);
-                    }),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(thumb.top))
-                        .right(px(scrollbar::THUMB_INSET))
-                        .w(px(scrollbar::THUMB_WIDTH))
-                        .h(px(thumb.height))
-                        .rounded(px(scrollbar::THUMB_WIDTH / 2.))
-                        .bg(if held { theme.scrollbar_hover } else { theme.scrollbar })
-                        .when(!held, |this| {
-                            this.group_hover(SCROLLBAR_GROUP, |s| s.bg(theme.scrollbar_hover))
-                        }),
-                ),
-        )
-    }
-
-    /// The list's viewport height, the height of everything in it, and where
-    /// the viewport starts in window coordinates.
-    ///
-    /// All three are measurements gpui took while laying the list out last
-    /// frame; before the first one there is nothing to draw a scrollbar from.
-    fn list_viewport(&self) -> Option<(f32, f32, f32)> {
-        let state = self.list_scroll.0.borrow();
-        let size = state.last_item_size?;
-        Some((
-            f32::from(size.item.height),
-            f32::from(size.contents.height),
-            f32::from(state.base_handle.bounds().origin.y),
-        ))
-    }
-
-    /// How far the list is scrolled, counted downward from the top.
-    ///
-    /// gpui stores it as the offset of the first row, which grows negative on
-    /// the way down; everything else here reads better the other way round.
-    fn list_offset(&self) -> f32 {
-        -f32::from(self.list_scroll.0.borrow().base_handle.offset().y)
-    }
-
-    /// Takes hold of the scrollbar at `y`, in window coordinates.
-    ///
-    /// A press on the thumb keeps the grip where it landed, so the thumb does
-    /// not jump under the pointer. A press on the empty track jumps there —
-    /// what macOS does by default, and the reason the bar is worth having on a
-    /// mailbox of forty thousand messages.
-    fn begin_scrollbar_drag(&mut self, y: gpui::Pixels, cx: &mut Context<Self>) {
-        let Some((viewport, content, top)) = self.list_viewport() else { return };
-        let Some(thumb) = scrollbar::thumb(viewport, content, self.list_offset()) else { return };
-
-        let within = f32::from(y) - top - thumb.top;
-        let grip = if (0. ..=thumb.height).contains(&within) {
-            within
-        } else {
-            thumb.height / 2.
-        };
-
-        self.scroll_drag = Some(grip);
-        self.drag_scrollbar_to(y, cx);
-    }
-
-    /// Applies a scrollbar drag. Called from the root, which is where the
-    /// pointer is once it has left the seven pixels it grabbed.
-    pub(crate) fn drag_scrollbar_to(&mut self, y: gpui::Pixels, cx: &mut Context<Self>) {
-        let Some(grip) = self.scroll_drag else { return };
-        let Some((viewport, content, top)) = self.list_viewport() else { return };
-
-        let offset = scrollbar::offset_for(viewport, content, f32::from(y) - top - grip);
-        let handle = self.list_scroll.0.borrow();
-        let x = handle.base_handle.offset().x;
-        handle.base_handle.set_offset(gpui::point(x, px(-offset)));
-        drop(handle);
-
-        cx.notify();
-    }
-
-    /// Lets go of the scrollbar. Nothing to save: where a list is scrolled to
-    /// is not a preference.
-    pub(crate) fn end_scrollbar_drag(&mut self, cx: &mut Context<Self>) {
-        if self.scroll_drag.take().is_some() {
-            cx.notify();
-        }
     }
 
     /// The foot of the list: how much of this folder is here, and a way to
@@ -325,7 +160,7 @@ impl Workspace {
         &self,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
+    ) -> Option<impl crate::ui::ViewChild + nsh_core::element::IntoElement> {
         let mailbox = self.open_mailbox()?;
         let missing = mailbox.not_downloaded()?;
         let here = mailbox.total;
@@ -344,7 +179,7 @@ impl Workspace {
                 .px_3()
                 .py_2()
                 .border_t_1()
-                .border_color(theme.border)
+                .border_color(theme.border_subtle)
                 .text_size(theme.small_text_size)
                 .child(
                     div()
@@ -352,10 +187,12 @@ impl Workspace {
                         .min_w_0()
                         .truncate()
                         .text_color(theme.text_faint)
-                        .child(SharedString::from(format!(
-                            "{} of {} here",
-                            format_count(here as usize),
-                            format_count((here + missing) as usize),
+                        .child(SharedString::from(trf(
+                            "{here} of {total} here",
+                            &[
+                                ("here", &grouped(here as usize)),
+                                ("total", &grouped((here + missing) as usize)),
+                            ],
                         ))),
                 )
                 .child(
@@ -364,19 +201,20 @@ impl Workspace {
                         .flex_shrink_0()
                         .px_2()
                         .py_0p5()
-                        .rounded_md()
+                        .rounded(px(tokens::CONTROL_RADIUS))
                         .when(!filling, |s| {
                             s.cursor_pointer()
-                                .text_color(theme.text_muted)
-                                .hover(|s| s.bg(theme.hover).text_color(theme.text))
+                                .text_color(theme.accent)
+                                .hover(|s| s.bg(theme.hover))
                                 .on_click(cx.listener(|this, _, _, cx| this.load_older(cx)))
                         })
                         .when(filling, |s| s.text_color(theme.text_faint))
                         .child(match filling {
-                            true => "Downloading\u{2026}".to_string(),
-                            false => format!(
-                                "Load {} older",
-                                format_count(missing.min(1_000) as usize)
+                            true => tr("Downloading\u{2026}").to_string(),
+                            false => trn(
+                                missing.min(1_000) as usize,
+                                "Load {n} older",
+                                "Load {n} older",
                             ),
                         }),
                 ),
@@ -385,106 +223,110 @@ impl Workspace {
 
     /// The bar above the list: how many messages it holds, and — above the
     /// date column it controls — which way they run.
-    fn render_list_header(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_list_header(&self, theme: &Theme, cx: &mut Context<Self>) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
         let count = self.envelopes.len();
         let filter = self.filter;
         let searching = !self.search_text.trim().is_empty();
 
+        let mut tabs = vec![
+            crate::workspace::Filter::All,
+            crate::workspace::Filter::Unread,
+            crate::workspace::Filter::Flagged,
+        ];
+        if self.settings.priority {
+            tabs.push(crate::workspace::Filter::Priority);
+        }
+
         div()
             .flex()
             .items_center()
-            .justify_between()
             .gap_2()
             .px_3()
-            .h(px(34.))
+            .h(px(HEADER_HEIGHT))
             .flex_shrink_0()
             .border_b_1()
-            .border_color(theme.border)
+            .border_color(theme.border_subtle)
             .child(
                 div()
-                    // A fixed width, so the buttons beside it stay where they
-                    // are as the number changes — which it does as soon as
-                    // one of them is clicked, and a button that moves out
-                    // from under the pointer cannot be clicked twice.
-                    .w(px(COUNT_WIDTH))
-                    .flex_shrink()
+                    .flex()
+                    .flex_shrink_0()
+                    .h_full()
+                    .gap_3()
+                    .children(tabs.into_iter().map(|tab| {
+                        let on = tab == filter;
+                        let label: SharedString = match tab {
+                            // The settings pane names the star.
+                            crate::workspace::Filter::Priority => {
+                                format!("{} {}", crate::priority::PRIORITY, tab.label()).into()
+                            }
+                            _ => tab.label().into(),
+                        };
+                        div()
+                            .id(("filter-tab", tab as usize))
+                            .flex()
+                            .items_center()
+                            .h_full()
+                            .relative()
+                            .cursor_pointer()
+                            .text_color(if on { theme.text } else { theme.text_muted })
+                            .when(on, |s| s.font_weight(FontWeight::SEMIBOLD))
+                            .hover(|s| s.text_color(theme.text))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                window.focus(&this.list_focus);
+                                this.set_filter(tab, cx)
+                            }))
+                            .child(label)
+                            .children(on.then(|| {
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .bottom_0()
+                                    .h(px(2.))
+                                    .bg(theme.accent)
+                            }))
+                    })),
+            )
+            .children(self.render_scan_switch(theme, cx))
+            .child(div().flex_1())
+            // How many rows, which are not always messages: with grouping on,
+            // "1,767 messages" over a list of 1,767 conversations covering
+            // 2,032 messages is simply the wrong number.
+            .child(
+                div()
                     .min_w_0()
                     .truncate()
                     .text_size(theme.small_text_size)
-                    .text_color(theme.text_muted)
-                    // Rows, and they are not always messages: with grouping
-                    // on, "1,767 messages" over a list of 1,767 conversations
-                    // covering 2,032 messages is simply the wrong number.
+                    .text_color(theme.text_faint)
                     .child(match (searching, self.settings.messages.conversations) {
-                        (true, _) => format!("{} results", format_count(count)),
-                        (false, true) => format!("{} conversations", format_count(count)),
-                        (false, false) => format!("{} messages", format_count(count)),
+                        (true, _) => trn(count, "{n} result", "{n} results"),
+                        (false, true) => trn(count, "{n} conversation", "{n} conversations"),
+                        (false, false) => trn(count, "{n} message", "{n} messages"),
                     }),
             )
-            // Beside the count, in this order: what narrows the list sits
-            // next to the number it changes.
-            .child(self.render_flag_toggle(theme, cx))
-            .children(self.render_priority_toggle(theme, cx))
-            .children(self.render_scan_switch(theme, cx))
-            .child(div().flex_1())
-            // An active filter shows itself here, and clicking clears it.
-            // Cycling through the three lives on `tab` and in the menu, where
-            // it cannot be hit by someone reaching for the sort control.
-            // Flagged is left to the flag button, which already says so.
-            .children((!matches!(
-                filter,
-                crate::workspace::Filter::All | crate::workspace::Filter::Flagged | crate::workspace::Filter::Priority
-            ))
-            .then(|| {
-                div()
-                    .id("filter-chip")
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .text_size(theme.small_text_size)
-                    .bg(theme.selected)
-                    .text_color(theme.accent)
-                    .hover(|s| s.bg(theme.hover))
-                    .on_click(cx.listener(|this, _, _, cx| this.clear_filter(cx)))
-                    .child(filter.label())
-            }))
             .child(
-                // Sits over the date column, and flips the direction it
-                // reads in — the only order a mailbox sorts by.
+                // Flips the direction the list reads in — the only order a
+                // mailbox sorts by.
                 div()
                     .id("sort-chip")
+                    .flex_shrink_0()
                     .px_1p5()
                     .py_0p5()
-                    .rounded_md()
+                    .rounded(px(tokens::CONTROL_RADIUS))
                     .cursor_pointer()
                     .text_size(theme.small_text_size)
-                    .text_color(theme.text_faint)
-                    .hover(|s| s.bg(theme.hover).text_color(theme.text_muted))
+                    .text_color(theme.text_muted)
+                    .hover(|s| s.bg(theme.hover).text_color(theme.text))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_sort(cx)))
                     .child(self.sort.label()),
             )
-    }
-
-    /// The flag button: shows only flagged mail while it is on.
-    fn render_flag_toggle(&self, theme: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let on = self.filter == crate::workspace::Filter::Flagged;
-        crate::chrome::toggle_button(
-            "flag-filter",
-            crate::chrome::FLAG.into(),
-            if on { "Show all mail".into() } else { "Show flagged mail".into() },
-            on,
-            theme,
-        )
-        .on_click(cx.listener(|this, _, _, cx| this.toggle_flagged_filter(cx)))
-        .into_any_element()
     }
 
     /// An extension's mailbox switch, beside the count in the header.
     ///
     /// Only in a single mailbox, because that is what the switch is for — or
     /// on the account row, which stands for its inbox.
-    fn render_scan_switch(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    fn render_scan_switch(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let mailbox = self.scanned_mailbox()?;
         let host = self.extensions.as_ref()?;
         let installed = host.scanners().into_iter().next()?;
@@ -499,8 +341,10 @@ impl Workspace {
             None => scan.title.chars().next().map(String::from).unwrap_or_default().into(),
         };
         let tip: SharedString = match on {
-            true => format!("{} is on \u{2014} click to turn it off here", scan.title).into(),
-            false => format!("Turn on {} for this mailbox", scan.title.to_lowercase()).into(),
+            true => trf("{title} is on \u{2014} click to turn it off here", &[("title", &scan.title)])
+                .into(),
+            false => trf("Turn on {title} for this mailbox", &[("title", &scan.title.to_lowercase())])
+                .into(),
         };
         Some(
             crate::chrome::toggle_button("scan-switch", glyph, tip, on, theme)
@@ -515,7 +359,7 @@ impl Workspace {
     ///
     /// A chip is shown for a kind there is at least one of, and for the one
     /// chosen even when a change has left it empty, so it can be unchosen.
-    fn render_label_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    fn render_label_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let mailbox = self.scanned_mailbox()?;
         let host = self.extensions.as_ref()?;
         let installed = host.scanners().into_iter().next()?;
@@ -528,13 +372,16 @@ impl Workspace {
             div()
                 .id(id)
                 .flex_shrink_0()
-                .px_1p5()
+                .px_2()
                 .py_0p5()
-                .rounded_md()
+                .rounded_full()
                 .cursor_pointer()
                 .text_size(theme.small_text_size)
                 .when(chosen, |s| s.bg(theme.selected).text_color(theme.accent))
-                .when(!chosen, |s| s.text_color(theme.text_muted).hover(|s| s.bg(theme.hover).text_color(theme.text)))
+                .when(!chosen, |s| {
+                    s.text_color(theme.text_muted)
+                        .hover(|s| s.bg(theme.hover).text_color(theme.text))
+                })
                 .child(label)
         };
 
@@ -544,7 +391,7 @@ impl Workspace {
             .items_center()
             .gap_1()
             .px_3()
-            .h(px(30.))
+            .h(px(32.))
             .flex_shrink_0()
             .overflow_x_scroll()
             .border_b_1()
@@ -552,7 +399,7 @@ impl Workspace {
 
         let chosen = self.label_filter.as_ref().filter(|(e, _)| *e == extension).map(|(_, f)| f.clone());
         bar = bar.child(
-            chip("label-all".into(), "All".into(), chosen.is_none())
+            chip("label-all".into(), tr("All").into(), chosen.is_none())
                 .on_click(cx.listener(|this, _, _, cx| this.set_label_filter(None, cx))),
         );
 
@@ -570,8 +417,10 @@ impl Workspace {
             };
             let wanted = (extension.clone(), filter.clone());
             bar = bar.child(
-                chip(format!("label-{filter}").into(), format!("{title} {}", format_count(*count)), is_chosen)
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_label_filter(Some(wanted.clone()), cx))),
+                chip(format!("label-{filter}").into(), format!("{title} {}", grouped(*count)), is_chosen)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_label_filter(Some(wanted.clone()), cx)
+                    })),
             );
         }
 
@@ -581,29 +430,36 @@ impl Workspace {
                     .flex_shrink_0()
                     .text_size(theme.small_text_size)
                     .text_color(theme.text_faint)
-                    .child(format!("Scanning {} of {}\u{2026}", format_count(*done), format_count(*total))),
+                    .child(trf(
+                        "Scanning {done} of {total}\u{2026}",
+                        &[("done", &grouped(*done)), ("total", &grouped(*total))],
+                    )),
             );
         }
 
         Some(bar.into_any_element())
     }
 
-    fn render_empty_state(&self, theme: &Theme) -> impl IntoElement {
+    fn render_empty_state(&self, theme: &Theme) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
         let searching = !self.search_text.trim().is_empty();
         let (title, hint) = if searching {
-            ("No matches", "Try fewer words, or narrow with an operator")
+            (tr("No matches"), tr("Try fewer words, or narrow with an operator"))
         } else if self.label_filter.is_some() {
-            ("None of these", "Nothing here is this kind of message \u{2014} choose All to see the rest")
+            (
+                tr("None of these"),
+                tr("Nothing here is this kind of message \u{2014} choose All to see the rest"),
+            )
         } else if self.is_first_run() {
-            ("No mail yet", "Your mail shows here once an account is added")
+            (tr("No mail yet"), tr("Your mail shows here once an account is added"))
         } else {
             match self.filter {
-                crate::workspace::Filter::Unread => ("All caught up", "Nothing unread here"),
-                crate::workspace::Filter::Flagged => ("Nothing flagged", "Press f to flag"),
-                crate::workspace::Filter::All => ("Empty", "No messages in this mailbox"),
-                crate::workspace::Filter::Priority => {
-                    ("Nothing needs you", "New mail that does shows here, sorted as it arrives")
-                }
+                crate::workspace::Filter::Unread => (tr("All caught up"), tr("Nothing unread here")),
+                crate::workspace::Filter::Flagged => (tr("Nothing flagged"), tr("Press f to flag")),
+                crate::workspace::Filter::All => (tr("Empty"), tr("No messages in this mailbox")),
+                crate::workspace::Filter::Priority => (
+                    tr("Nothing needs you"),
+                    tr("New mail that does shows here, sorted as it arrives"),
+                ),
             }
         };
 
@@ -614,7 +470,14 @@ impl Workspace {
             .items_center()
             .justify_center()
             .gap_1()
-            .child(div().text_color(theme.text_muted).child(title))
+            .px_4()
+            .child(
+                div()
+                    .text_size(px(tokens::HEADING))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text)
+                    .child(title),
+            )
             .child(
                 div()
                     .text_size(theme.small_text_size)
@@ -645,61 +508,87 @@ impl Workspace {
                                         .text_color(theme.text_muted)
                                         .child(*operator),
                                 )
-                                .child(div().text_color(theme.text_faint).child(*meaning))
+                                .child(div().text_color(theme.text_faint).child(tr(meaning)))
                         },
                     ))
             }))
     }
 
-    /// One row: three lines, fixed height.
-    ///
-    /// Layout mirrors how the eye reads a mailbox — who, what, and a glance at
-    /// the content.
-    ///
-    /// Unread is carried by the dot alone. Every row reads at the same size,
-    /// weight and colour whether it has been opened or not: a list where half
-    /// the lines are bolder and brighter than the other half is a list that is
-    /// hard to scan for anything *except* unread, and the dot already answers
-    /// that question without shouting it in four places at once.
+    /// The row at `index`, with the date heading over it when it is the first
+    /// under one.
+    fn render_row_at(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(envelope) = self.envelopes.get(index) else {
+            return div().h(self.settings.messages.row_height()).into_any_element();
+        };
+        let theme = cx.theme().clone();
+        let now = now_seconds();
+        let group = |date: i64| dates::group(date, now, local_offset(date));
+        let here = group(envelope.date);
+        let heading = index
+            .checked_sub(1)
+            .and_then(|above| self.envelopes.get(above))
+            .is_none_or(|above| group(above.date) != here)
+            .then_some(here);
+
+        let row_cx = RowContext {
+            now,
+            list_focused: self.list_focus.is_focused(&Window::drawing()),
+            theme: &theme,
+        };
+        let envelope = envelope.clone();
+        let row = self.render_row(index, &envelope, &row_cx, cx);
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .children(heading.map(|heading| {
+                div()
+                    .h(px(HEADING_HEIGHT))
+                    .flex()
+                    .items_center()
+                    .px_3()
+                    .bg(theme.band)
+                    .text_size(theme.small_text_size)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_muted)
+                    .child(heading)
+            }))
+            .child(row)
+            .into_any_element()
+    }
+
+    /// One row, fixed height: avatar, then who, what, and a glance at the
+    /// content. Unread is a bar at the left edge and heavier type.
     fn render_row(
         &self,
         index: usize,
         envelope: &Envelope,
         row_cx: &RowContext<'_>,
         cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        let RowContext { now, list_focused, selection, theme } = *row_cx;
+    ) -> AnyElement {
+        let RowContext { now, list_focused, theme } = *row_cx;
         let selected = self.is_selected(index);
         let settings = &self.settings.messages;
         let list_width = self.list_width();
 
         // Everything common to both shapes: the hit target, the selection
-        // background, and the fixed height the virtualized list depends on.
+        // background, and the fixed height.
         let row = div()
             .id(index)
-            // Without an explicit width the row grows to fit its content,
-            // which pushes the date column past the edge of the pane and turns
-            // the snippet's ellipsis into a hard clip.
             .w_full()
             .h(settings.row_height())
             .overflow_hidden()
+            .relative()
             .flex()
             .gap_2p5()
             .px_3()
             .border_b_1()
             .border_color(theme.border_subtle)
-            // Selection is the only thing that colours a row. A mailbox is
-            // read by running your eye down it, and a wash that follows the
-            // mouse moves a second highlight around underneath the one that
-            // means something — so the list answers "where am I" with one
-            // mark, and it only moves when you move it.
-            //
-            // No pointer cursor either, for the same reason the Finder has
-            // none over a file: a row is a thing being pointed at, not a link
-            // being followed, and the arrow is what points.
             .when(selected && list_focused, |s| s.bg(theme.selected))
             .when(selected && !list_focused, |s| s.bg(theme.selected_inactive))
-            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+            .when(!selected, |s| s.hover(|s: StyleRefinement| s.bg(theme.hover)))
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                window.focus(&this.list_focus);
                 let modifiers = event.modifiers();
                 if modifiers.shift {
                     this.extend_to(index, cx);
@@ -711,16 +600,9 @@ impl Workspace {
                 }
             }));
 
-        // Filing by dragging onto a folder is the gesture people arrive with,
-        // and the payload has to be built now: gpui takes the value at render
-        // time, not when the drag starts.
-        let row = match self.drag_payload(index, selection) {
-            Some(payload) => {
-                let label = payload.label.clone();
-                row.on_drag(payload, move |_, _, _, cx| {
-                    cx.new(|_| DragGhost { label: label.clone() })
-                })
-            }
+        // Filing by dragging onto a folder is the gesture people arrive with.
+        let row = match self.drag_payload(index, &self.drag_selection) {
+            Some(payload) => row.drag_preview(drag_pill(&payload.label, theme)).on_drag(payload),
             None => row,
         };
 
@@ -735,13 +617,30 @@ impl Workspace {
             .map(|decorations| crate::extension_ui::badges(&decorations.badges, theme))
             .unwrap_or_default();
 
+        // The bar that says unread, at the very left edge, and a mark that the
+        // keyboard is on this row.
+        let row = row
+            .children(
+                (envelope.any_unread() && (settings.density == Density::Detail
+                    || settings.columns.shows(Column::Unread)))
+                .then(|| {
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(tokens::UNREAD_BAR))
+                        .bg(theme.unread)
+                }),
+            );
+
         match settings.density {
             Density::Slim => {
                 slim_row(row, envelope, now, &settings.columns, list_width, theme, marks)
                     .into_any_element()
             }
             Density::Detail => {
-                detail_row(row, envelope, now, settings.preview, list_width, theme, marks)
+                detail_row(row, envelope, now, settings.preview, selected, list_width, theme, marks)
                     .into_any_element()
             }
         }
@@ -750,36 +649,25 @@ impl Workspace {
 
 /// One line of columns.
 fn slim_row(
-    row: gpui::Stateful<gpui::Div>,
+    row: crate::ui::Div,
     envelope: &Envelope,
     now: i64,
     columns: &Columns,
     list_width: f32,
     theme: &Theme,
-    marks: Vec<gpui::AnyElement>,
-) -> impl IntoElement {
+    marks: Vec<AnyElement>,
+) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
     let unread = envelope.any_unread();
-    let accent = theme.avatar(envelope.from.color_seed());
-    let subject: SharedString = if envelope.subject.trim().is_empty() {
-        "(no subject)".into()
-    } else {
-        envelope.subject.clone().into()
-    };
+    let weight = if unread { FontWeight::SEMIBOLD } else { FontWeight::NORMAL };
 
-    // Widths are computed rather than left to flex for the reason stated at
-    // ROW_TEXT_WIDTH: gpui only ellipsizes when the width is definite at
-    // measurement time, and a width arriving from `flex_1` is not.
+    // Widths are computed rather than left to flex, so the columns line up
+    // down the list.
     let (from_width, subject_width) = slim_widths(columns, list_width);
 
     row.items_center()
-        .py_1()
         .children(columns.shows(Column::Unread).then(|| {
-            div()
-                .flex_shrink_0()
-                .size(px(UNREAD_WIDTH))
-                .rounded_full()
-                .when(unread, |s| s.bg(accent))
-                .when(!unread, |s| s.bg(gpui::transparent_black()))
+            // The bar itself is drawn at the row's edge; this is its room.
+            div().flex_shrink_0().w(px(UNREAD_WIDTH))
         }))
         .children(columns.shows(Column::Flag).then(|| {
             div()
@@ -787,25 +675,30 @@ fn slim_row(
                 .flex_shrink_0()
                 .flex()
                 .items_center()
-                .children(envelope.flags.is_flagged().then(|| flag_icon(theme.yellow)))
+                .children(envelope.flags.is_flagged().then(|| flag_icon(theme.icon_flag)))
         }))
         .children(columns.shows(Column::From).then(|| {
             one_line(div().w(px(from_width)).flex_shrink_0())
                 .text_color(theme.text)
+                .font_weight(weight)
                 .child(senders(envelope))
         }))
         .children(columns.shows(Column::Subject).then(|| {
-            one_line(div().w(px(subject_width)).flex_shrink_0())
+            div()
+                .w(px(subject_width))
+                .flex_shrink_0()
+                .overflow_hidden()
                 .flex()
                 .items_baseline()
                 .gap_1p5()
                 .text_color(theme.text)
+                .font_weight(weight)
                 // Ahead of the subject rather than after it: the subject is
                 // what gets truncated, and a mark on the far side of the
                 // ellipsis is a mark that disappears exactly when the column
                 // is narrow enough for one to be useful.
                 .children(reply_markers(envelope, theme))
-                .child(div().min_w_0().truncate().child(subject))
+                .child(one_line(div()).child(subject(envelope)))
                 .children(conversation_count(envelope, theme))
                 // After the subject and before the fixed columns, so a badge
                 // takes room from the subject rather than pushing the date off
@@ -823,7 +716,7 @@ fn slim_row(
                 .children(envelope.has_attachments.then(|| {
                     svg()
                         .path(crate::icons::PAPERCLIP)
-                        .size(px(11.))
+                        .size(px(12.))
                         .text_color(theme.text_faint)
                 }))
         }))
@@ -832,9 +725,20 @@ fn slim_row(
         }))
 }
 
-/// The flag on a flagged row: the toolbar's glyph, in the flag colour.
-fn flag_icon(color: gpui::Hsla) -> gpui::Div {
-    div().flex_shrink_0().text_size(px(11.)).text_color(color).child(crate::chrome::FLAG)
+/// The subject as a row shows it.
+fn subject(envelope: &Envelope) -> SharedString {
+    if envelope.subject.trim().is_empty() {
+        tr("(no subject)").into()
+    } else {
+        envelope.subject.clone().into()
+    }
+}
+
+/// The flag on a flagged row: the toolbar's mark, in the flag colour.
+fn flag_icon(color: crate::ui::Hsla) -> crate::ui::Div {
+    div()
+        .flex_shrink_0()
+        .child(svg().path(crate::icons::FLAG).size(px(12.)).text_color(color))
 }
 
 /// The little arrow that says this message has been dealt with.
@@ -843,13 +747,9 @@ fn flag_icon(color: gpui::Hsla) -> gpui::Div {
 /// hooked arrows every mail client has used for thirty years, pointing back at
 /// the sender or on past them. Both when both happened, in that order, because
 /// that is the order they happened in far more often than not.
-///
-/// Glyphs rather than artwork, unlike the paperclip: these two are drawn in
-/// every system font, they carry no colour or perspective to smudge at eleven
-/// points, and a hooked arrow is already the shape everyone means.
-fn reply_markers(envelope: &Envelope, theme: &Theme) -> Option<gpui::Div> {
+fn reply_markers(envelope: &Envelope, theme: &Theme) -> Option<crate::ui::Div> {
     let mark = reply_mark(envelope.flags)?;
-    Some(div().flex_shrink_0().text_color(theme.text_faint).child(mark))
+    Some(div().flex_shrink_0().text_color(theme.preview).child(mark))
 }
 
 /// Which arrows a message has earned. Split out from the element so the
@@ -867,21 +767,19 @@ fn reply_mark(flags: spool_core::Flags) -> Option<&'static str> {
 /// against the right.
 ///
 /// Pushed apart rather than run together, because the times are the half worth
-/// comparing and a ragged column of `Today 9:50pm` / `Aug 30 12:00pm` puts
-/// them at a different place on every line. Held apart by a flexible gap, so
-/// the day stays put as the column changes width.
-///
-/// `text_muted` rather than `text_faint`: it is the third thing anyone reads
-/// on a row, after who and what, and one step down from the text is enough to
-/// say so without making it work to read.
-fn timestamp(envelope: &Envelope, now: i64, theme: &Theme) -> gpui::Div {
-    let (day, time) = format_date_parts(envelope.date, now, local_offset(envelope.date));
+/// comparing and a ragged column puts them at a different place on every line.
+fn timestamp(envelope: &Envelope, now: i64, theme: &Theme) -> crate::ui::Div {
+    let offset = local_offset(envelope.date);
+    let (day, time) = dates::parts(envelope.date, now, offset);
+    // Today's rows are under a heading that says so.
+    let today = dates::group(envelope.date, now, offset) == tr("Today");
+    let day = if today { String::new() } else { day };
 
     div()
         .flex()
         .items_baseline()
         .text_size(theme.small_text_size)
-        .text_color(theme.text_muted)
+        .text_color(if envelope.any_unread() { theme.accent } else { theme.text_muted })
         .child(div().flex_shrink_0().child(SharedString::from(day)))
         .child(div().flex_1())
         .child(div().flex_shrink_0().child(SharedString::from(time)))
@@ -899,12 +797,20 @@ fn senders(envelope: &Envelope) -> SharedString {
     }
 }
 
+/// The first name [`senders`] shows, which is whose badge the row wears.
+fn first_sender(envelope: &Envelope) -> &str {
+    match &envelope.group {
+        Some(group) if group.participants.len() > 1 => &group.participants[0],
+        _ => envelope.from.short(),
+    }
+}
+
 /// How many messages a conversation row stands for, or nothing for one.
 ///
 /// Beside the subject rather than after the sender, because it belongs to the
 /// conversation and the subject is what names it. Absent at one, which is most
 /// rows: a column of "1"s is noise.
-fn conversation_count(envelope: &Envelope, theme: &Theme) -> Option<gpui::Div> {
+fn conversation_count(envelope: &Envelope, theme: &Theme) -> Option<crate::ui::Div> {
     let count = envelope.message_count();
     if count < 2 {
         return None;
@@ -915,7 +821,7 @@ fn conversation_count(envelope: &Envelope, theme: &Theme) -> Option<gpui::Div> {
             .flex_shrink_0()
             .text_size(theme.small_text_size)
             .text_color(theme.text_faint)
-            .font_weight(gpui::FontWeight::NORMAL)
+            .font_weight(FontWeight::NORMAL)
             .child(SharedString::from(count.to_string())),
     )
 }
@@ -927,7 +833,7 @@ const ATTACHMENT_WIDTH: f32 = 14.;
 
 /// The flag column: one icon, the same slot on every row whether or not
 /// that message is flagged, so the sender's name starts in one place.
-const FLAG_WIDTH: f32 = 11.;
+const FLAG_WIDTH: f32 = 12.;
 
 /// Smallest a subject may be squeezed to before `From` starts giving way.
 const SUBJECT_MIN: f32 = 90.;
@@ -968,94 +874,115 @@ fn slim_widths(columns: &Columns, list_width: f32) -> (f32, f32) {
     }
 }
 
-/// Sender, subject, and optionally a preview of the body.
+/// Avatar, then three lines: who; what, with when; and a glance at the body.
+#[allow(clippy::too_many_arguments)]
 fn detail_row(
-    row: gpui::Stateful<gpui::Div>,
+    row: crate::ui::Div,
     envelope: &Envelope,
     now: i64,
     preview: Preview,
+    selected: bool,
     list_width: f32,
     theme: &Theme,
-    marks: Vec<gpui::AnyElement>,
-) -> impl IntoElement {
+    marks: Vec<AnyElement>,
+) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
     let text_width = detail_text_width(list_width);
     let unread = envelope.any_unread();
-    let accent = theme.avatar(envelope.from.color_seed());
-    let subject: SharedString = if envelope.subject.trim().is_empty() {
-        "(no subject)".into()
-    } else {
-        envelope.subject.clone().into()
+    let weight = if unread { FontWeight::SEMIBOLD } else { FontWeight::NORMAL };
+    let first = first_sender(envelope);
+    let (circle, letters) = theme.badge(first);
+    // Unread is said in blue on the subject and the time, and the greys step
+    // up on the selected row, where the fill behind them is lighter.
+    let marked = match (unread, selected) {
+        (true, false) => theme.accent,
+        (true, true) => theme.accent_selected,
+        (false, _) => theme.text,
     };
+    let quiet = if selected { theme.preview_selected } else { theme.preview };
 
-    row.items_start()
-        .py_2()
-            // The unread marker doubles as the sender's avatar color, so an
-            // unread row reads at a glance without a legend.
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .mt(px(4.))
-                    .size(px(7.))
-                    .rounded_full()
-                    .when(unread, |s| s.bg(accent))
-                    .when(!unread, |s| s.bg(gpui::transparent_black())),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w(px(text_width))
-                    .flex_shrink_0()
-                    .gap_px()
-                    // Line one: sender and date.
-                    .child(
-                        div()
-                            .flex()
-                            .items_baseline()
-                            .gap_2()
-                            .child(
-                                one_line(div().flex_1().min_w_0())
-                                    .text_color(theme.text)
-                                    .child(senders(envelope)),
-                            )
-                            .children(reply_markers(envelope, theme))
-                            .children(envelope.has_attachments.then(|| {
-                                svg()
-                                    .path(crate::icons::PAPERCLIP)
-                                    .size(px(11.))
-                                    .flex_shrink_0()
-                                    .text_color(theme.text_faint)
-                            }))
-                            .children(envelope.flags.is_flagged().then(|| flag_icon(theme.yellow)))
-                            .child(
-                                timestamp(envelope, now, theme)
-                                    .w(px(DATE_WIDTH))
-                                    .flex_shrink_0(),
-                            ),
-                    )
-                    // Line two: subject, and how many messages carry it.
-                    .child(
-                        one_line(div().w_full())
-                            .flex()
-                            .items_baseline()
-                            .gap_1p5()
-                            .text_color(theme.text)
-                            .child(div().min_w_0().truncate().child(subject))
-                            .children(conversation_count(envelope, theme))
-                            .children(marks),
-                    )
-                    // Line three: the preview computed once, at ingest.
-                    .children((preview.lines() > 0).then(|| {
-                        div()
-                            .w_full()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .line_clamp(preview.lines())
-                            .text_size(theme.small_text_size)
-                            .text_color(theme.text_faint)
-                            .child(SharedString::from(envelope.snippet.clone()))
-                    })),
-            )
+    row.items_center()
+        .child(
+            div()
+                .flex_shrink_0()
+                .size(px(tokens::AVATAR))
+                .rounded_full()
+                .bg(circle)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(theme.small_text_size)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(letters)
+                .child(initials(first)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .w(px(text_width))
+                .flex_shrink_0()
+                // Line one: who.
+                .child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            one_line(div().flex_1())
+                                .text_color(theme.text)
+                                .font_weight(weight)
+                                .child(senders(envelope)),
+                        )
+                        .children(reply_markers(envelope, theme))
+                        .children(envelope.has_attachments.then(|| {
+                            svg()
+                                .path(crate::icons::PAPERCLIP)
+                                .size(px(12.))
+                                .flex_shrink_0()
+                                .text_color(quiet)
+                        }))
+                        .children(
+                            envelope.flags.is_flagged().then(|| flag_icon(theme.icon_flag)),
+                        ),
+                )
+                // Line two: the subject, how many messages carry it, and when.
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_1p5()
+                        .text_color(marked)
+                        .font_weight(weight)
+                        .child(one_line(div()).flex_shrink().child(subject(envelope)))
+                        .children(conversation_count(envelope, theme))
+                        .children(marks)
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(theme.small_text_size)
+                                .text_color(if unread { marked } else { quiet })
+                                .child(SharedString::from(dates::row(
+                                    envelope.date,
+                                    now,
+                                    local_offset(envelope.date),
+                                ))),
+                        ),
+                )
+                // Line three: the preview computed once, at ingest.
+                .children((preview.lines() > 0).then(|| {
+                    div()
+                        .w_full()
+                        .overflow_hidden()
+                        .line_clamp(preview.lines() as u32)
+                        .text_size(theme.small_text_size)
+                        .text_color(quiet)
+                        .child(SharedString::from(envelope.snippet.clone()))
+                })),
+        )
 }
 
 #[cfg(test)]
@@ -1109,6 +1036,25 @@ mod tests {
         });
 
         assert_eq!(senders(&row).to_string(), "Ana, Bo, Cass");
+    }
+
+    #[test]
+    fn a_row_wears_the_badge_of_the_first_name_it_shows() {
+        let mut row = envelope("Wes Jones", "Re: The proposal");
+        assert_eq!(initials(first_sender(&row)), "WJ");
+
+        row.group = Some(spool_core::Group {
+            ids: vec![spool_core::MessageId(1), spool_core::MessageId(2)],
+            unread: 0,
+            participants: vec!["Bo".into(), "Wes".into()],
+        });
+        assert_eq!(initials(first_sender(&row)), "B");
+        assert!(senders(&row).starts_with(first_sender(&row)));
+
+        // One person, one colour: as a participant's first name alone, and
+        // by the whole name.
+        let theme = Theme::new(crate::theme::ThemeId::Dark);
+        assert_eq!(theme.badge("Bo"), theme.badge("Bo Chen"));
     }
 
     #[test]

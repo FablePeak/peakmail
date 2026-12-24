@@ -23,8 +23,10 @@ use spool_ext::{
 
 const BIG: u32 = 8 * 1024 * 1024;
 
+/// Not canonicalized: on Windows that makes a `\\?\` path, which bash cannot
+/// open, and the tests would skip themselves without failing.
 fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().to_path_buf()
 }
 
 /// The built extensions directory, building it first if it is not there.

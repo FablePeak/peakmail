@@ -1,7 +1,7 @@
 //! The extension host, as the window sees it.
 //!
 //! `spool-ext` knows how to load a component, call it under a deadline and hand
-//! back plain data. It deliberately knows nothing about gpui, which is what
+//! back plain data. It deliberately knows nothing about the UI, which is what
 //! lets the whole extension system be tested without a window. This module is
 //! the other half of that arrangement: it owns the engine, answers the calls
 //! extensions make back into the app, and keeps the results somewhere a frame
@@ -300,10 +300,12 @@ impl Host {
         // is where it is said.
         let missing = installed.unconfigured();
         if !missing.is_empty() {
-            return Err(format!(
-                "needs {} set in {}",
-                missing.join(", "),
-                installed.config_file().display(),
+            return Err(crate::i18n::trf(
+                "needs {keys} set in {file}",
+                &[
+                    ("keys", &missing.join(", ")),
+                    ("file", &installed.config_file().display()),
+                ],
             ));
         }
 
@@ -317,7 +319,7 @@ impl Host {
         // the other two wait for.
         let mut live = match self.live.lock() {
             Ok(live) => live,
-            Err(_) => return Err("the extension host is wedged".into()),
+            Err(_) => return Err(crate::i18n::tr("the extension host is wedged").into()),
         };
 
         if let Some(loaded) = live.get(&id) {
@@ -378,10 +380,10 @@ impl Host {
     /// Runs a command, named as the palette names it: `spam-scorer.file`.
     pub fn run_command(&self, qualified: &str, context: CommandContext) -> Outcome {
         let Some((id, command)) = spool_ext::manifest::split_qualified(qualified) else {
-            return Outcome::failed(qualified, "that is not a command name".into());
+            return Outcome::failed(qualified, crate::i18n::tr("that is not a command name").into());
         };
         let Some(installed) = self.get(id).filter(|e| e.enabled) else {
-            return Outcome::failed(id, "no such extension is switched on".into());
+            return Outcome::failed(id, crate::i18n::tr("no such extension is switched on").into());
         };
 
         let instance = match self.instance(&installed) {
@@ -391,7 +393,7 @@ impl Host {
 
         let mut guard = match instance.lock() {
             Ok(guard) => guard,
-            Err(_) => return Outcome::failed(id, "this extension is wedged".into()),
+            Err(_) => return Outcome::failed(id, crate::i18n::tr("this extension is wedged").into()),
         };
 
         match guard.run_command(command, &context) {
@@ -463,14 +465,14 @@ impl Host {
     /// though it had just landed. How a mailbox's backlog reaches it.
     pub fn scan(&self, id: &str, messages: &[Envelope]) -> Outcome {
         let Some(installed) = self.get(id).filter(|e| e.enabled && e.manifest.scan.is_some()) else {
-            return Outcome::failed(id, "no such extension is switched on".into());
+            return Outcome::failed(id, crate::i18n::tr("no such extension is switched on").into());
         };
         let instance = match self.instance(&installed) {
             Ok(instance) => instance,
             Err(why) => return Outcome::failed(id, why),
         };
         let Ok(mut guard) = instance.lock() else {
-            return Outcome::failed(id, "this extension is wedged".into());
+            return Outcome::failed(id, crate::i18n::tr("this extension is wedged").into());
         };
         match guard.on_messages(messages) {
             Ok(outcome) => Outcome::ran(id, outcome),
@@ -683,11 +685,11 @@ pub enum Status {
 impl Status {
     pub fn summary(&self) -> String {
         match self {
-            Status::Running => "Running".into(),
-            Status::Waiting => "Ready".into(),
-            Status::Off => "Off".into(),
-            Status::NeedsSettings(keys) => format!("Needs {}", keys.join(", ")),
-            Status::Failed(_) => "Will not start".into(),
+            Status::Running => crate::i18n::tr("Running").into(),
+            Status::Waiting => crate::i18n::tr("Ready").into(),
+            Status::Off => crate::i18n::tr("Off").into(),
+            Status::NeedsSettings(keys) => crate::i18n::trf("Needs {keys}", &[("keys", &keys.join(", "))]),
+            Status::Failed(_) => crate::i18n::tr("Will not start").into(),
         }
     }
 
@@ -825,7 +827,7 @@ impl Services for AppServices {
                 body: reply.body,
             }),
             Some(Err(e)) => Err(format!("{e:#}")),
-            None => Err(format!("no answer within {}s", timeout.as_secs())),
+            None => Err(crate::i18n::trf("no answer within {seconds}s", &[("seconds", &timeout.as_secs())])),
         }
     }
 }

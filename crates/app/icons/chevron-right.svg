@@ -4,7 +4,7 @@
   people squinting at which way it points.
 
   Drawn in the same line as the paperclip and the person, rounded at the
-  ends. gpui rasterises this to an alpha mask and tints it with the
+  ends. The app rasterises this to an alpha mask and tints it with the
   element's text colour; the stroke colour only makes the file valid.
 -->
 <svg viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">

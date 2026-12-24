@@ -181,6 +181,44 @@ fn delimiter_of(folders: &[&Mailbox]) -> char {
     }
 }
 
+/// What a folder is called on screen.
+///
+/// A folder the server names the usual way is shown in the reader's language;
+/// one somebody named themselves stays as they wrote it. The server's name is
+/// still what every command is sent with.
+pub fn display_name(role: MailboxRole, name: &str) -> String {
+    if !crate::i18n::is_vietnamese() {
+        // The one name a server shouts: IMAP spells it `INBOX`.
+        return match role {
+            MailboxRole::Inbox if name.eq_ignore_ascii_case("inbox") => "Inbox".to_owned(),
+            _ => name.to_owned(),
+        };
+    }
+    let known: &[&str] = match role {
+        MailboxRole::Inbox => &["inbox"],
+        MailboxRole::Sent => &["sent", "sent mail", "sent items", "sent messages"],
+        MailboxRole::Drafts => &["drafts", "draft"],
+        MailboxRole::Archive => &["archive", "archives"],
+        MailboxRole::Trash => &["trash", "bin", "deleted items", "deleted messages"],
+        MailboxRole::Junk => &["junk", "spam", "junk email", "junk e-mail"],
+        _ => &[],
+    };
+    let lower = name.to_lowercase();
+    if !known.contains(&lower.as_str()) {
+        return name.to_owned();
+    }
+    crate::i18n::tr(match role {
+        MailboxRole::Inbox => "Inbox",
+        MailboxRole::Sent => "Sent Items",
+        MailboxRole::Drafts => "Drafts",
+        MailboxRole::Archive => "Archive folder",
+        MailboxRole::Trash => "Deleted Items",
+        MailboxRole::Junk => "Junk",
+        _ => return name.to_owned(),
+    })
+    .to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

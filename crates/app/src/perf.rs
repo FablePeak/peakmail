@@ -2,8 +2,7 @@
 //!
 //! A development aid: query, open and frame timings in the status bar of a
 //! debug build, so a regression is visible while working on the app. A
-//! release build records none of it; the comparative numbers come from
-//! `bench/`, measured from outside the app.
+//! release build records none of it.
 
 use std::time::Duration;
 

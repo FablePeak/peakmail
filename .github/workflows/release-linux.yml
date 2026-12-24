@@ -84,8 +84,7 @@ jobs:
             tar -C /tmp -xzf /in/spool-linux-x86_64.tar.gz
             ldd /tmp/spool-linux-x86_64/spool
             ! ldd /tmp/spool-linux-x86_64/spool 2>&1 | grep "not found"
-            /tmp/spool-linux-x86_64/spool --help
-            /tmp/spool-linux-x86_64/spool --bench 1000'
+            /tmp/spool-linux-x86_64/spool --help'
 
   publish:
     needs: [build, try]

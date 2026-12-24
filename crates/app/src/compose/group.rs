@@ -10,14 +10,16 @@
 //! anybody, and the group is not something the store can keep; closing one
 //! that has been written asks first instead.
 
-use gpui::{AnyElement, App, Context, FontWeight, SharedString, Window, div, prelude::*, px};
+use crate::ui::prelude::*;
+use crate::ui::{AnyElement, App, Context, FontWeight, SharedString, Window, div, px};
 use spool_core::{
     draft::{Draft, Format},
     markup,
 };
 
-use super::{Composer, Focus, INK, PAGE};
+use super::{Composer, Focus};
 use crate::{
+    i18n::{tr, trf, trn},
     clients_mail::{self, FIELDS, MOST, Recipient, fill, fill_html, leaves_a_gap},
     clients_window::chip,
     theme::Theme,
@@ -61,29 +63,31 @@ impl Composer {
     pub(super) fn group_problem(&self, cx: &App) -> Option<String> {
         let group = self.group.as_ref()?;
         let count = group.recipients.iter().filter(|r| r.included).count();
-        let body = self.body.read(cx).text();
+        let area = self.body.read(cx);
+        let body = area.text();
         let written = &body[spool_core::assist::written_part(body)];
         match () {
-            _ if count == 0 => Some("nobody is ticked".into()),
-            _ if count > MOST => Some(format!(
-                "that is {count} people, and one sending takes {MOST} at most \u{2014} about what a mail account may send in a day"
+            _ if count == 0 => Some(tr("nobody is ticked").into()),
+            _ if count > MOST => Some(trf(
+                "that is {count} people, and one sending takes {most} at most \u{2014} about what a mail account may send in a day",
+                &[("count", &count), ("most", &MOST)],
             )),
             // Asked now rather than once it has begun, when the only thing
             // left to say is that none of it went.
             _ if !clients_mail::can_send_as(&self.from.addr) => {
-                Some(format!("{} cannot send from this copy of Spool", self.from.addr))
+                Some(trf("{address} cannot send from this copy of Spool", &[("address", &self.from.addr)]))
             }
-            _ if self.subject.read(cx).text().trim().is_empty() => Some("it needs a subject".into()),
-            _ if written.trim().is_empty() => Some("it needs something to say".into()),
+            _ if self.subject.read(cx).text().trim().is_empty() => Some(tr("it needs a subject").into()),
+            _ if written.trim().is_empty() => Some(tr("it needs something to say").into()),
             _ => None,
         }
     }
 
     /// Sends to the group: on the second press, because the first only says
     /// how many it is about to go to.
-    pub(super) fn send_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn send_group(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(problem) = self.group_problem(cx) {
-            self.error = Some(format!("Cannot send: {problem}"));
+            self.error = Some(trf("Cannot send: {problem}", &[("problem", &problem)]));
             if let Some(group) = self.group.as_mut() {
                 group.confirm = false;
             }
@@ -114,7 +118,7 @@ impl Composer {
                 self.settled.set(true);
                 self.sending = true;
                 clients_mail::show_progress(cx);
-                self.take_off(window, cx);
+                self.close_window(cx);
             }
             Err(problem) => {
                 self.error = Some(problem);
@@ -134,18 +138,13 @@ impl Composer {
             return false;
         }
         group.closing = true;
-        self.error = Some("This message is not saved anywhere \u{2014} press Escape again to throw it away".into());
+        self.error = Some(tr("This message is not saved anywhere \u{2014} press Escape again to throw it away").into());
         cx.notify();
         true
     }
 
     /// Puts a field into the message where the caret is.
     fn insert_field(&mut self, field: &'static str, window: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(target_os = "macos")]
-        if let Some(editor) = self.active_editor() {
-            editor.borrow().insert_text(field);
-            return;
-        }
         let body = self.body.clone();
         body.update(cx, |body, cx| {
             let text = body.text().to_string();
@@ -177,9 +176,10 @@ impl Composer {
                         .truncate()
                         .text_size(theme.small_text_size)
                         .text_color(theme.text_faint)
-                        .child(SharedString::from(format!(
-                            "{count} {}, each sent a copy of their own",
-                            if count == 1 { "person" } else { "people" }
+                        .child(SharedString::from(trn(
+                            count,
+                            "{n} person, each sent a copy of their own",
+                            "{n} people, each sent a copy of their own",
                         ))),
                 )
                 .into_any_element(),
@@ -202,7 +202,7 @@ impl Composer {
                     .pl_1()
                     .text_size(theme.small_text_size)
                     .text_color(theme.text_faint)
-                    .child("blank when somebody has none \u{2014} {first_name|there} says what instead"),
+                    .child(tr("blank when somebody has none \u{2014} {first_name|there} says what instead")),
             )
             .into_any_element(),
         )
@@ -284,8 +284,8 @@ impl Composer {
                         None => (recipient.addr.clone(), None),
                     };
                     let second = match (second, recipient.why_not.filter(|_| !ticked)) {
-                        (Some(addr), Some(why)) => Some(format!("{addr} \u{00b7} {why}")),
-                        (None, Some(why)) => Some(why.to_string()),
+                        (Some(addr), Some(why)) => Some(format!("{addr} \u{00b7} {}", tr(why))),
+                        (None, Some(why)) => Some(tr(why).to_string()),
                         (second, None) => second,
                     };
                     div()
@@ -331,8 +331,8 @@ impl Composer {
                         .text_size(theme.small_text_size)
                         .text_color(theme.text_muted)
                         .child(div().flex_1().min_w_0().truncate().child(SharedString::from(match recipient.included {
-                            true => format!("What {name} gets"),
-                            false => format!("What {name} would get"),
+                            true => trf("What {name} gets", &[("name", &name)]),
+                            false => trf("What {name} would get", &[("name", &name)]),
                         }))),
                 )
                 .child(
@@ -346,11 +346,11 @@ impl Composer {
                         .overflow_y_scroll()
                         .p_3()
                         .rounded_md()
-                        .bg(PAGE)
-                        .text_color(INK)
+                        .bg(theme.strip)
+                        .text_color(theme.text)
                         .text_size(theme.small_text_size)
                         .child(div().font_weight(FontWeight::SEMIBOLD).child(SharedString::from(match filled_subject.trim() {
-                            "" => "(no subject)".to_string(),
+                            "" => tr("(no subject)").to_string(),
                             s => s.to_string(),
                         })))
                         .children(filled_body.lines().map(|line| div().min_h(px(14.)).child(SharedString::from(line.to_string())))),
@@ -374,11 +374,11 @@ impl Composer {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(SharedString::from(format!(
-                            "{count} of {} get it",
-                            group.recipients.len()
+                        .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(SharedString::from(trf(
+                            "{count} of {total} get it",
+                            &[("count", &count), ("total", &group.recipients.len())],
                         ))))
-                        .child(chip("group-all", if all_on { "Untick all" } else { "Tick all" }, false, theme).on_click(
+                        .child(chip("group-all", if all_on { tr("Untick all") } else { tr("Tick all") }, false, theme).on_click(
                             cx.listener(move |this, _, _, cx| {
                                 if let Some(group) = this.group.as_mut() {
                                     for recipient in group.recipients.iter_mut().filter(|r| r.why_not != Some("No address to write to")) {
@@ -401,9 +401,10 @@ impl Composer {
                         .children(rows),
                 )
                 .children((gaps > 0).then(|| {
-                    div().text_size(theme.small_text_size).text_color(theme.yellow).child(SharedString::from(format!(
-                        "{gaps} of them {} a blank where a field has nothing to fill it",
-                        if gaps == 1 { "gets" } else { "get" }
+                    div().text_size(theme.small_text_size).text_color(theme.yellow).child(SharedString::from(trn(
+                        gaps,
+                        "{n} of them gets a blank where a field has nothing to fill it",
+                        "{n} of them get a blank where a field has nothing to fill it",
                     )))
                 }))
                 .children(preview)
@@ -415,10 +416,10 @@ impl Composer {
     pub(super) fn group_send_labels(&self) -> Option<(String, String)> {
         let group = self.group.as_ref()?;
         let count = group.recipients.iter().filter(|r| r.included).count();
-        let emails = format!("{count} email{}, one each", if count == 1 { "" } else { "s" });
+        let emails = trn(count, "{n} email, one each", "{n} emails, one each");
         let button = match group.confirm {
-            true => format!("Send all {count} now"),
-            false => format!("Send to {count}"),
+            true => trf("Send all {count} now", &[("count", &count)]),
+            false => trf("Send to {count}", &[("count", &count)]),
         };
         Some((emails, button))
     }

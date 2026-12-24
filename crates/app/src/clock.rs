@@ -48,6 +48,7 @@ pub fn local_offset(ts: i64) -> i64 {
 /// The zone offset the C library reports for `ts`, which is where the OS keeps
 /// the answer: the user's chosen zone and its DST rules, kept current by the
 /// system rather than by a table compiled into this binary.
+#[cfg(not(windows))]
 fn gmt_offset(ts: i64) -> i64 {
     // SAFETY: `localtime_r` writes the `tm` it is handed and reads only the
     // `time_t`; both live for the call. Its result is checked for null before
@@ -61,6 +62,44 @@ fn gmt_offset(ts: i64) -> i64 {
         }
         tm.tm_gmtoff as i64
     }
+}
+
+/// The same from Windows, by asking what time it was there at `ts` and seeing
+/// how far that is from UTC. It uses the rules of the year `ts` is in.
+#[cfg(windows)]
+fn gmt_offset(ts: i64) -> i64 {
+    use windows_sys::Win32::{
+        Foundation::{FILETIME, SYSTEMTIME},
+        System::Time::{
+            FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTimeEx,
+        },
+    };
+
+    /// Windows counts in tenths of a microsecond from 1601.
+    const TICKS: i64 = 10_000_000;
+    const EPOCH: i64 = 11_644_473_600;
+
+    let Some(ticks) = ts.checked_add(EPOCH).and_then(|s| s.checked_mul(TICKS)).filter(|t| *t >= 0)
+    else {
+        return 0;
+    };
+    let utc = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    let mut local = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    // SAFETY: every pointer is to a struct that lives for the call, and a null
+    // zone means the one the user chose.
+    let converted = unsafe {
+        let mut there: SYSTEMTIME = std::mem::zeroed();
+        let mut here: SYSTEMTIME = std::mem::zeroed();
+        FileTimeToSystemTime(&utc, &mut there) != 0
+            && SystemTimeToTzSpecificLocalTimeEx(std::ptr::null(), &there, &mut here) != 0
+            && SystemTimeToFileTime(&here, &mut local) != 0
+    };
+    if !converted {
+        // Nothing better to say than UTC, as above.
+        return 0;
+    }
+    let local = (i64::from(local.dwHighDateTime) << 32) | i64::from(local.dwLowDateTime);
+    (local - ticks) / TICKS
 }
 
 #[cfg(test)]

@@ -7,10 +7,16 @@
 //! client with forty notes and twelve addresses would otherwise push it off
 //! the bottom of the window.
 
+use crate::i18n::{tr, trf, trn};
 use std::collections::HashMap;
 
-use gpui::{AnyElement, Context, Div, Entity, FontWeight, SharedString, Window, div, prelude::*, px, uniform_list};
-use spool_core::{ThreadId, format_date, format_date_long};
+use crate::ui::prelude::*;
+use crate::theme::ThemeAccess;
+use crate::ui::{
+    AnyElement, Context, Div, ElementId, Entity, FontWeight, Hsla, SharedString, Stateful, Window, div, px,
+    transparent_black, virtual_list,
+};
+use spool_core::ThreadId;
 use spool_store::{
     book::{Edit, Kind},
     people::Direction,
@@ -18,7 +24,6 @@ use spool_store::{
 
 use crate::{
     actions::Confirm,
-    chrome::Tip,
     clients::{self, Entry, Signal},
     clients_window::{ClientsWindow, EditForm, Item, Peek, Tab, Undo, View, avatar, chip, pill, stage_color},
     clock::{local_offset, now_seconds},
@@ -60,12 +65,12 @@ impl ClientsWindow {
                 .items_center()
                 .justify_center()
                 .gap_1()
-                .child(div().text_color(theme.text_muted).font_weight(FontWeight::MEDIUM).child("Nobody chosen"))
+                .child(div().text_color(theme.text_muted).font_weight(FontWeight::MEDIUM).child(tr("Nobody chosen")))
                 .child(
                     div()
                         .text_size(theme.small_text_size)
                         .text_color(theme.text_faint)
-                        .child("Choose somebody to see everything you have had with them."),
+                        .child(tr("Choose somebody to see everything you have had with them.")),
                 )
                 .into_any_element();
         };
@@ -86,7 +91,7 @@ impl ClientsWindow {
             .into_any_element()
     }
 
-    fn render_header(&mut self, entry: &Entry, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_header(&mut self, entry: &Entry, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
         let now = now_seconds();
         let stats = entry.stats;
         let open = entry
@@ -97,16 +102,17 @@ impl ClientsWindow {
 
         let mut facts: Vec<String> = Vec::new();
         if stats.messages > 0 {
-            facts.push(format!(
-                "{} message{} \u{00b7} {} from them \u{00b7} {} from you",
-                stats.messages,
-                if stats.messages == 1 { "" } else { "s" },
-                stats.received,
-                stats.sent
+            facts.push(trf(
+                "{messages} \u{00b7} {received} from them \u{00b7} {sent} from you",
+                &[
+                    ("messages", &trn(stats.messages as usize, "{n} message", "{n} messages")),
+                    ("received", &stats.received),
+                    ("sent", &stats.sent),
+                ],
             ));
         }
         if let Some(first) = stats.first {
-            facts.push(format!("since {}", month_year(first)));
+            facts.push(trf("since {month}", &[("month", &month_year(first))]));
         }
         if let Some(value) = entry.client.as_ref().and_then(|c| c.value) {
             facts.push(clients::money(value));
@@ -118,8 +124,8 @@ impl ClientsWindow {
         };
 
         let banner = match signal {
-            Signal::NeedsReply(at) => Some((theme.yellow, format!("Waiting on you for {} \u{2014} their message came last", clients::ago(now - at)))),
-            Signal::GoneQuiet(at) => Some((theme.red, format!("Gone quiet: nothing either way for {}", clients::ago(now - at)))),
+            Signal::NeedsReply(at) => Some((theme.yellow, trf("Waiting on you for {time} \u{2014} their message came last", &[("time", &clients::ago(now - at))]))),
+            Signal::GoneQuiet(at) => Some((theme.red, trf("Gone quiet: nothing either way for {time}", &[("time", &clients::ago(now - at))]))),
             Signal::Nothing => None,
         };
 
@@ -160,9 +166,9 @@ impl ClientsWindow {
                                             .child(entry.name.clone()),
                                     )
                                     .when(entry.client.as_ref().is_some_and(|c| c.kind == Kind::Company), |s| {
-                                        s.child(pill("Company", theme.text_muted, theme))
+                                        s.child(pill(tr("Company"), theme.text_muted, theme))
                                     })
-                                    .when(!entry.is_client(), |s| s.child(pill("In your mail", theme.text_faint, theme))),
+                                    .when(!entry.is_client(), |s| s.child(pill(tr("In your mail"), theme.text_faint, theme))),
                             )
                             .child(
                                 div()
@@ -188,18 +194,18 @@ impl ClientsWindow {
                             .gap_1()
                             .flex_shrink_0()
                             .child(
-                                crate::clients_window::tool("profile-write", "Write", "A new message to them", theme)
+                                crate::clients_window::tool("profile-write", tr("Write"), tr("A new message to them"), theme)
                                     .on_click(cx.listener(|this, _, _, cx| this.write_to(cx))),
                             )
                             .child(
-                                crate::clients_window::tool("profile-edit", "Edit", "Name, company and the deal", theme)
+                                crate::clients_window::tool("profile-edit", tr("Edit"), tr("Name, company and the deal"), theme)
                                     .on_click(cx.listener(|this, _, window, cx| this.start_edit(window, cx))),
                             )
                             // Beside the board it is a card over the columns,
                             // and closes; a click on the board does too.
                             .when(self.view == View::Board, |s| {
                                 s.child(
-                                    crate::clients_window::tool("profile-close", "\u{00d7}", "Close \u{2014} or click the board", theme)
+                                    crate::clients_window::tool("profile-close", "\u{00d7}", tr("Close \u{2014} or click the board"), theme)
                                         .on_click(cx.listener(|this, _, _, cx| this.close_card(cx))),
                                 )
                             }),
@@ -221,7 +227,7 @@ impl ClientsWindow {
             }))
     }
 
-    fn render_edit(&self, form: &EditForm, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_edit(&self, form: &EditForm, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
         let kind = form.kind;
         div()
             .flex()
@@ -238,27 +244,27 @@ impl ClientsWindow {
                 div()
                     .flex()
                     .gap_2()
-                    .child(field("Name", &form.name, theme, window, cx))
-                    .child(field("Company", &form.company, theme, window, cx)),
+                    .child(field(tr("Name"), &form.name, theme, window, cx))
+                    .child(field(tr("Company"), &form.company, theme, window, cx)),
             )
             .child(
                 div()
                     .flex()
                     .items_end()
                     .gap_2()
-                    .child(field("Deal value", &form.value, theme, window, cx))
+                    .child(field(tr("Deal value"), &form.value, theme, window, cx))
                     .child(
                         div()
                             .flex()
                             .gap_1()
                             .pb_1()
-                            .child(chip("kind-person", "Person", kind == Kind::Person, theme).on_click(cx.listener(|this, _, _, cx| {
+                            .child(chip("kind-person", tr("Person"), kind == Kind::Person, theme).on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(form) = this.edit.as_mut() {
                                     form.kind = Kind::Person;
                                 }
                                 cx.notify();
                             })))
-                            .child(chip("kind-company", "Company", kind == Kind::Company, theme).on_click(cx.listener(|this, _, _, cx| {
+                            .child(chip("kind-company", tr("Company"), kind == Kind::Company, theme).on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(form) = this.edit.as_mut() {
                                     form.kind = Kind::Company;
                                 }
@@ -271,11 +277,11 @@ impl ClientsWindow {
                     .flex()
                     .justify_end()
                     .gap_2()
-                    .child(chip("edit-cancel", "Cancel", false, theme).on_click(cx.listener(|this, _, _, cx| {
+                    .child(chip("edit-cancel", tr("Cancel"), false, theme).on_click(cx.listener(|this, _, _, cx| {
                         this.edit = None;
                         cx.notify();
                     })))
-                    .child(chip("edit-save", "Save  \u{21a9}", true, theme).on_click(cx.listener(|this, _, _, cx| this.save_edit(cx)))),
+                    .child(chip("edit-save", tr("Save  \u{21a9}"), true, theme).on_click(cx.listener(|this, _, _, cx| this.save_edit(cx)))),
             )
     }
 
@@ -286,17 +292,17 @@ impl ClientsWindow {
         let company_text = client.map(|c| c.company.clone()).unwrap_or_default();
         let value_text = client.and_then(|c| c.value).map(clients::money).unwrap_or_default();
         let name = cx.new(|cx| {
-            let mut input = TextInput::new("Name", cx);
+            let mut input = TextInput::new(tr("Name"), cx);
             input.set_content(name_text, cx);
             input
         });
         let company = cx.new(|cx| {
-            let mut input = TextInput::new("Where they work", cx);
+            let mut input = TextInput::new(tr("Where they work"), cx);
             input.set_content(company_text, cx);
             input
         });
         let value = cx.new(|cx| {
-            let mut input = TextInput::new("$18,000 or 18k", cx);
+            let mut input = TextInput::new(tr("$18,000 or 18k"), cx);
             input.set_content(value_text, cx);
             input
         });
@@ -314,7 +320,7 @@ impl ClientsWindow {
             false => match clients::parse_money(&value_text) {
                 Some(value) => Some(Some(value)),
                 None => {
-                    self.status = format!("\u{201c}{value_text}\u{201d} is not an amount").into();
+                    self.status = trf("\u{201c}{value}\u{201d} is not an amount", &[("value", &value_text)]).into();
                     self.edit = Some(form);
                     cx.notify();
                     return;
@@ -327,7 +333,7 @@ impl ClientsWindow {
             kind: Some(form.kind),
             value,
         };
-        self.run_on_client(key, "Saved", cx, move |book, client, now| {
+        self.run_on_client(key, tr("Saved"), cx, move |book, client, now| {
             book.edit(client, &edit, now)?;
             Ok(None)
         });
@@ -359,14 +365,14 @@ impl ClientsWindow {
             let first: Vec<&str> = picked.iter().take(4).map(|e| e.name.as_ref()).collect();
             match count.saturating_sub(first.len()) {
                 0 => first.join(", "),
-                more => format!("{} and {more} more", first.join(", ")),
+                more => trf("{names} and {n} more", &[("names", &first.join(", ")), ("n", &more)]),
             }
         };
 
         let mut row = div().flex().flex_wrap().items_center().gap_1();
         let off = in_stage(None);
         row = row.child(
-            stage_chip("picked-off", count_label("Off board", off, count), off == count, theme.text_faint, theme)
+            stage_chip("picked-off", count_label(tr("Off board"), off, count), off == count, theme.text_faint, theme)
                 .on_click(cx.listener(move |this, _, _, cx| this.set_picked_stage(None, cx))),
         );
         for (index, stage) in stages.into_iter().enumerate() {
@@ -374,7 +380,7 @@ impl ClientsWindow {
             let color = stage_color(stage.kind, index, theme);
             let id = stage.id;
             row = row.child(
-                stage_chip(("picked-stage", id as usize), count_label(&stage.name, here, count), here == count, color, theme)
+                stage_chip(("picked-stage", id as usize), count_label(clients::stage_label(&stage.name), here, count), here == count, color, theme)
                     .on_click(cx.listener(move |this, _, _, cx| this.set_picked_stage(Some(id), cx))),
             );
         }
@@ -395,13 +401,13 @@ impl ClientsWindow {
                     .gap_2()
                     .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child(format!("{count} picked")))
                     .child(div().flex_1())
-                    .child(chip("picked-email", "Email\u{2026}", false, theme).on_click(cx.listener(
+                    .child(chip("picked-email", tr("Email\u{2026}"), false, theme).on_click(cx.listener(
                         move |this, _, _, cx| {
                             let picked: Vec<Entry> = this.picked.iter().filter_map(|key| this.entry(key).cloned()).collect();
                             this.open_mail(format!("{} people", picked.len()), picked, cx);
                         },
                     )))
-                    .child(chip("picked-clear", "Clear", false, theme).on_click(cx.listener(|this, _, _, cx| {
+                    .child(chip("picked-clear", tr("Clear"), false, theme).on_click(cx.listener(|this, _, _, cx| {
                         this.picked.clear();
                         cx.notify();
                     }))),
@@ -417,9 +423,9 @@ impl ClientsWindow {
                             .text_size(theme.small_text_size)
                             .text_color(theme.text_faint)
                             .child(match (mixed && self.book_filter.is_none(), book.is_empty()) {
-                                (true, _) => "Move them all to \u{2014} they are in books with different stages, so these are the shared ones".to_string(),
-                                (false, true) => "Move them all to".to_string(),
-                                (false, false) => format!("Move them all to \u{2014} {book}'s stages"),
+                                (true, _) => tr("Move them all to \u{2014} they are in books with different stages, so these are the shared ones").to_string(),
+                                (false, true) => tr("Move them all to").to_string(),
+                                (false, false) => trf("Move them all to \u{2014} {book}'s stages", &[("book", &book)]),
                             }),
                     )
                     .child(row),
@@ -428,12 +434,12 @@ impl ClientsWindow {
                 div()
                     .text_size(theme.small_text_size)
                     .text_color(theme.text_faint)
-                    .child(PICKING),
+                    .child(tr(PICKING)),
             )
             .into_any_element()
     }
 
-    fn render_stage_row(&mut self, entry: &Entry, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_stage_row(&mut self, entry: &Entry, theme: &Theme, cx: &mut Context<Self>) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
         let current = entry.stage();
         let key = entry.key.clone();
         let since = entry.client.as_ref().and_then(|c| c.stage_since);
@@ -454,14 +460,14 @@ impl ClientsWindow {
                     .flex_shrink_0()
                     .text_size(theme.small_text_size)
                     .text_color(theme.text_faint)
-                    .child("Stage"),
+                    .child(tr("Stage")),
             );
 
         let off = current.is_none();
         let key_off = key.clone();
         row = row.child(
-            stage_chip("stage-off", "Off board".into(), off, theme.text_faint, theme)
-                .tooltip(|_, cx| cx.new(|_| Tip { text: "Not in the sale. Choosing a stage puts them on the board.".into() }).into())
+            stage_chip("stage-off", tr("Off board").into(), off, theme.text_faint, theme)
+                .tooltip(tr("Not in the sale. Choosing a stage puts them on the board."))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if !off {
                         this.set_stage(key_off.clone(), None, None, cx);
@@ -477,8 +483,8 @@ impl ClientsWindow {
             let color = stage_color(stage.kind, index, theme);
             let key = key.clone();
             let label: SharedString = match (on, since) {
-                (true, Some(since)) if now - since >= 86_400 => format!("{} \u{00b7} {}", stage.name, clients::ago(now - since)).into(),
-                _ => stage.name.clone().into(),
+                (true, Some(since)) if now - since >= 86_400 => format!("{} \u{00b7} {}", clients::stage_label(&stage.name), clients::ago(now - since)).into(),
+                _ => clients::stage_label(&stage.name).to_string().into(),
             };
             row = row.child(stage_chip(("stage", stage.id as usize), label, on, color, theme).on_click(cx.listener(
                 move |this, _, _, cx| {
@@ -491,7 +497,7 @@ impl ClientsWindow {
         row
     }
 
-    fn render_tag_row(&mut self, entry: &Entry, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_tag_row(&mut self, entry: &Entry, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
         let focused = self.tag_input.read(cx).focus_handle.is_focused(window);
         let tags: Vec<(i64, String, u8)> = entry
             .client
@@ -534,7 +540,7 @@ impl ClientsWindow {
                     .flex_shrink_0()
                     .text_size(theme.small_text_size)
                     .text_color(theme.text_faint)
-                    .child("Tags"),
+                    .child(tr("Tags")),
             )
             .children(tags.into_iter().map(|(id, name, color)| {
                 let color = theme.avatar(color as u32);
@@ -559,7 +565,7 @@ impl ClientsWindow {
                             .child("\u{2715}")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(client) = client {
-                                    this.run("Tag removed", cx, move |book, now| {
+                                    this.run(tr("Tag removed"), cx, move |book, now| {
                                         book.untag(client, id, now)?;
                                         Ok(None)
                                     });
@@ -592,7 +598,7 @@ impl ClientsWindow {
             }))
     }
 
-    fn render_tabs(&mut self, entry: &Entry, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_tabs(&mut self, entry: &Entry, theme: &Theme, cx: &mut Context<Self>) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
         let profile = self.profile.as_ref().filter(|p| p.key == entry.key);
         let history = profile.map(|p| p.history.len());
         let notes = profile.map(|p| p.detail.notes.len()).unwrap_or(0);
@@ -603,9 +609,9 @@ impl ClientsWindow {
                 .px_1()
                 .pb_1p5()
                 .cursor_pointer()
-                .border_b_2()
+                .border_b(px(2.))
                 .when(on, |s| s.border_color(theme.accent).text_color(theme.text))
-                .when(!on, |s| s.border_color(gpui::transparent_black()).text_color(theme.text_muted).hover(|s| s.text_color(theme.text)))
+                .when(!on, |s| s.border_color(transparent_black()).text_color(theme.text_muted).hover(|s| s.text_color(theme.text)))
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.tab = which;
@@ -613,9 +619,9 @@ impl ClientsWindow {
                 }))
         };
         let history_label = match history {
-            Some(n) if n >= crate::clients_window::HISTORY_LIMIT => format!("History {n}+"),
-            Some(n) => format!("History {n}"),
-            None => "History".into(),
+            Some(n) if n >= crate::clients_window::HISTORY_LIMIT => trf("History {n}+", &[("n", &n)]),
+            Some(n) => trf("History {n}", &[("n", &n)]),
+            None => tr("History").into(),
         };
         div()
             .flex()
@@ -626,18 +632,18 @@ impl ClientsWindow {
             .border_color(theme.border)
             .text_size(theme.small_text_size)
             .child(tab(self, "tab-history", history_label, Tab::History, cx))
-            .child(tab(self, "tab-notes", if notes > 0 { format!("Notes {notes}") } else { "Notes".into() }, Tab::Notes, cx))
-            .child(tab(self, "tab-details", "Details".into(), Tab::Details, cx))
+            .child(tab(self, "tab-notes", if notes > 0 { trf("Notes {n}", &[("n", &notes)]) } else { tr("Notes").into() }, Tab::Notes, cx))
+            .child(tab(self, "tab-details", tr("Details").into(), Tab::Details, cx))
     }
 
     fn render_history(&mut self, entry: &Entry, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(profile) = self.profile.as_ref().filter(|p| p.key == entry.key) else {
-            return placeholder("Loading the history\u{2026}", theme).into_any_element();
+            return placeholder(tr("Loading the history\u{2026}"), theme).into_any_element();
         };
         if profile.timeline.is_empty() {
             let text = match entry.addrs.is_empty() && entry.domains.is_empty() {
-                true => "No address yet, so no mail. Add one under Details.",
-                false => "No mail with them yet.",
+                true => tr("No address yet, so no mail. Add one under Details."),
+                false => tr("No mail with them yet."),
             };
             return placeholder(text, theme).into_any_element();
         }
@@ -647,32 +653,31 @@ impl ClientsWindow {
         for exchange in &profile.history {
             *threads.entry(exchange.envelope.thread_id).or_default() += 1;
         }
-        let threads = std::sync::Arc::new(threads);
+        self.history_threads = std::sync::Arc::new(threads);
         let count = profile.timeline.len();
-        let row_theme = theme.clone();
         // The rows' width, worked out rather than flexed, for the reason the
         // directory's is: text is cut with an ellipsis only inside a width
         // that is known before it is measured.
-        let width = match self.view {
+        self.history_width = match self.view {
             View::Directory => {
-                (crate::frame::content_size(window).width / px(1.)) - crate::clients_window::SIDEBAR_WIDTH - crate::clients_window::LIST_WIDTH - 1.
+                window.window_bounds().map_or(1240., |b| b.2) - crate::clients_window::SIDEBAR_WIDTH - crate::clients_window::LIST_WIDTH - 1.
             }
             View::Board => BOARD_PROFILE_WIDTH - 1.,
         }
         .max(240.);
 
-        let list = uniform_list(
-            "client-history",
-            count,
-            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+        let this = cx.weak_entity();
+        let keys = std::rc::Rc::new((0..count as u64).collect::<Vec<_>>());
+        let list = virtual_list(&self.timeline_scroll, keys, TIMELINE_ROW, move |row, app| {
+            this.update(app, |this, cx| {
                 let now = now_seconds();
-                let offset = local_offset(now);
-                range
-                    .map(|row| this.render_timeline_row(row, width, &threads, now, offset, &row_theme, cx))
-                    .collect()
-            }),
-        )
-        .track_scroll(self.timeline_scroll.clone())
+                let theme = cx.theme().clone();
+                let threads = this.history_threads.clone();
+                let width = this.history_width;
+                this.render_timeline_row(row, width, &threads, now, local_offset(now), &theme, cx)
+            })
+            .unwrap_or_else(|_| div().h(px(TIMELINE_ROW)).into_any_element())
+        })
         .flex_grow();
 
         div()
@@ -688,7 +693,7 @@ impl ClientsWindow {
                     .py_1p5()
                     .rounded_md()
                     .bg(theme.yellow.opacity(0.10))
-                    .border_l_2()
+                    .border_l(px(2.))
                     .border_color(theme.yellow)
                     .text_size(theme.small_text_size)
                     .text_color(theme.text)
@@ -718,8 +723,8 @@ impl ClientsWindow {
             Item::Event(index) => {
                 let Some(event) = profile.detail.events.get(index) else { return div().into_any_element() };
                 let text: SharedString = match event.kind.as_str() {
-                    "created" => "Became a client".into(),
-                    "imported" => format!("Imported from {}", event.detail).into(),
+                    "created" => tr("Became a client").into(),
+                    "imported" => trf("Imported from {source}", &[("source", &event.detail)]).into(),
                     _ => event.detail.clone().into(),
                 };
                 div()
@@ -735,7 +740,7 @@ impl ClientsWindow {
                     .text_color(theme.text_muted)
                     .child(div().w(px(18.)).text_color(theme.accent).child("\u{25C6}"))
                     .child(div().flex_1().child(text))
-                    .child(div().text_color(theme.text_faint).child(format_date(event.ts, now, offset)))
+                    .child(div().text_color(theme.text_faint).child(crate::dates::short(event.ts, now, offset)))
                     .into_any_element()
             }
             Item::Mail(index) => {
@@ -743,20 +748,20 @@ impl ClientsWindow {
                 let to_open = exchange.clone();
                 let envelope = &exchange.envelope;
                 let (glyph, color, tip) = match exchange.direction {
-                    Direction::Inbound => ("\u{2190}", theme.accent, "From them"),
-                    Direction::Outbound => ("\u{2192}", theme.green, "From you"),
-                    Direction::Copied => ("\u{21C4}", theme.text_faint, "They were copied"),
+                    Direction::Inbound => ("\u{2190}", theme.accent, tr("From them")),
+                    Direction::Outbound => ("\u{2192}", theme.green, tr("From you")),
+                    Direction::Copied => ("\u{21C4}", theme.text_faint, tr("They were copied")),
                 };
                 let in_thread = threads.get(&envelope.thread_id).copied().unwrap_or(1);
                 let subject: SharedString = match envelope.subject.trim() {
-                    "" => "(no subject)".into(),
+                    "" => tr("(no subject)").into(),
                     subject => subject.to_string().into(),
                 };
                 let unread = !envelope.flags.is_seen();
                 let who: SharedString = match exchange.direction {
                     Direction::Outbound => match exchange.to.first() {
-                        Some(to) => format!("You \u{2192} {}", to.short()).into(),
-                        None => "You".into(),
+                        Some(to) => trf("You \u{2192} {name}", &[("name", &to.short())]).into(),
+                        None => tr("You").into(),
                     },
                     _ => envelope.from.short().to_string().into(),
                 };
@@ -782,7 +787,7 @@ impl ClientsWindow {
                             .w(px(18.))
                             .flex_shrink_0()
                             .text_color(color)
-                            .tooltip(move |_, cx| cx.new(|_| Tip { text: tip.into() }).into())
+                            .tooltip(tip)
                             .child(glyph),
                     )
                     .child(
@@ -839,7 +844,7 @@ impl ClientsWindow {
                             .overflow_hidden()
                             .text_size(theme.small_text_size)
                             .text_color(theme.text_faint)
-                            .child(format_date(envelope.date, now, offset))
+                            .child(crate::dates::short(envelope.date, now, offset))
                             .children(account.filter(|_| self.accounts.len() > 1).map(|a| {
                                 div().text_size(px(10.)).child(a)
                             })),
@@ -884,13 +889,13 @@ impl ClientsWindow {
                         cx.notify();
                     })))
                     .child(div().flex_1())
-                    .child(chip("peek-reply", "Reply", false, theme).on_click(cx.listener(move |this, _, _, cx| {
+                    .child(chip("peek-reply", tr("Reply"), false, theme).on_click(cx.listener(move |this, _, _, cx| {
                         this.reply(reply_exchange.clone(), false, cx)
                     })))
-                    .child(chip("peek-reply-all", "Reply all", false, theme).on_click(cx.listener(move |this, _, _, cx| {
+                    .child(chip("peek-reply-all", tr("Reply all"), false, theme).on_click(cx.listener(move |this, _, _, cx| {
                         this.reply(reply_all_exchange.clone(), true, cx)
                     })))
-                    .child(chip("peek-open", "Open in Mail", true, theme).on_click(cx.listener(move |this, _, _, cx| {
+                    .child(chip("peek-open", tr("Open in Mail"), true, theme).on_click(cx.listener(move |this, _, _, cx| {
                         this.show_in_mail(reveal.clone(), cx)
                     }))),
             )
@@ -908,7 +913,7 @@ impl ClientsWindow {
                             .line_height(px(22.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(match envelope.subject.trim() {
-                                "" => "(no subject)".to_string(),
+                                "" => tr("(no subject)").to_string(),
                                 subject => subject.to_string(),
                             }),
                     )
@@ -923,8 +928,11 @@ impl ClientsWindow {
                             .text_size(theme.small_text_size)
                             .text_color(theme.text_faint)
                             .child(match copies {
-                                1 => format_date_long(envelope.date, offset),
-                                n => format!("{} \u{00b7} in {n} folders", format_date_long(envelope.date, offset)),
+                                1 => crate::dates::long(envelope.date, offset),
+                                n => trf(
+                                    "{date} \u{00b7} in {n} folders",
+                                    &[("date", &crate::dates::long(envelope.date, offset)), ("n", &n)],
+                                ),
                             }),
                     ),
             )
@@ -935,6 +943,8 @@ impl ClientsWindow {
     /// The message itself, drawn by the reader's own means: HTML in its web
     /// view, on the white page it was written for; text as the reader sets
     /// it, in the theme's colours.
+    // The window is for the web view a Mac draws this with.
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     fn render_peek_body(
         &mut self,
         envelope: &spool_core::Envelope,
@@ -957,58 +967,14 @@ impl ClientsWindow {
                 .border_color(theme.border_subtle)
         };
         let Some(read) = read else {
-            return page().child(div().text_color(theme.text_faint).child("Loading\u{2026}")).into_any_element();
+            return page().child(div().text_color(theme.text_faint).child(tr("Loading\u{2026}"))).into_any_element();
         };
 
-        #[cfg(target_os = "macos")]
-        if read.source == spool_core::html::Source::Rich {
-            // Something drawn over the window — a sheet, a menu — would open
-            // under a native view, so while there is one the page steps aside.
-            if self.sheet.is_some() || self.sort_menu_open() {
-                return div().flex_1().into_any_element();
-            }
-            if self.web_view.is_none() {
-                self.web_view = crate::webview::WebView::new(window);
-            }
-            if let Some(web_view) = self.web_view.clone() {
-                let remote = match images {
-                    true => spool_core::sanitize::Remote::Allowed,
-                    false => spool_core::sanitize::Remote::Blocked,
-                };
-                let key = (envelope.id.0 as u64) << 1 | images as u64;
-                let loading = web_view.borrow_mut().show(key, || crate::message_view::web_document(&read.body, remote));
-                // gpui draws on events, and a page finishing loading is not
-                // one it hears about: ask for frames until it has.
-                if loading {
-                    let polled = web_view.clone();
-                    cx.spawn(async move |this, cx| {
-                        for _ in 0..128 {
-                            cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
-                            let settled = polled.borrow_mut().settled();
-                            if this.update(cx, |_, cx| cx.notify()).is_err() || settled {
-                                break;
-                            }
-                        }
-                    })
-                    .detach();
-                }
-                self.web_view_drawn = true;
-                return div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .border_t_1()
-                    .border_color(theme.border_subtle)
-                    .child(crate::webview::WebViewElement::new(web_view))
-                    .into_any_element();
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
         let _ = images;
 
-        let key = ("peek-plain", envelope.id.0 as usize);
         page()
-            .child(crate::message_view::plain_body_area(key, &read.blocks, theme, self.list_focus.clone(), window, cx))
+            .id(("peek-plain", envelope.id.0 as usize))
+            .child(crate::message_view::plain_body_area(&read.blocks, theme))
             .into_any_element()
     }
 
@@ -1051,7 +1017,7 @@ impl ClientsWindow {
                             .bg(theme.elevated)
                             .border_1()
                             .border_color(if focused { theme.focus_ring } else { theme.border })
-                            .cursor_text()
+                            .cursor(nsh_core::Cursor::Text)
                             .child(self.note_input.clone()),
                     )
                     .child(
@@ -1060,14 +1026,18 @@ impl ClientsWindow {
                             .justify_end()
                             .gap_2()
                             .when(editing, |s| {
-                                s.child(chip("note-cancel", "Cancel", false, theme).on_click(cx.listener(|this, _, _, cx| {
+                                s.child(chip("note-cancel", tr("Cancel"), false, theme).on_click(cx.listener(|this, _, _, cx| {
                                     this.editing_note = None;
                                     this.note_input.update(cx, |input, cx| input.set_text("", cx));
                                     cx.notify();
                                 })))
                             })
                             .child(
-                                chip("note-save", format!("{} note  {}", if editing { "Save" } else { "Add" }, crate::keys::label("cmd-enter")), true, theme)
+                                chip("note-save", format!(
+                                    "{}  {}",
+                                    if editing { tr("Save note") } else { tr("Add note") },
+                                    crate::keys::label("cmd-enter"),
+                                ), true, theme)
                                     .on_click(cx.listener(|this, _, _, cx| this.save_note(cx))),
                             ),
                     ),
@@ -1077,7 +1047,7 @@ impl ClientsWindow {
                     div()
                         .text_size(theme.small_text_size)
                         .text_color(theme.text_faint)
-                        .child("Nothing written down yet. What they want, who decides, when to follow up \u{2014} it lives here, not in your head."),
+                        .child(tr("Nothing written down yet. What they want, who decides, when to follow up \u{2014} it lives here, not in your head.")),
                 )
             })
             .children(notes.into_iter().map(|note| {
@@ -1103,25 +1073,25 @@ impl ClientsWindow {
                             .gap_3()
                             .text_size(theme.small_text_size)
                             .text_color(theme.text_faint)
-                            .child(div().flex_1().child(format_date(note.created, now, offset)))
-                            .child(link(("note-pin", id as usize), if pinned { "Unpin" } else { "Pin" }, theme).on_click(cx.listener(
+                            .child(div().flex_1().child(crate::dates::short(note.created, now, offset)))
+                            .child(link(("note-pin", id as usize), if pinned { tr("Unpin") } else { tr("Pin") }, theme).on_click(cx.listener(
                                 move |this, _, _, cx| {
-                                    this.run(if pinned { "Unpinned" } else { "Pinned to the top of the history" }, cx, move |book, _| {
+                                    this.run(if pinned { tr("Unpinned") } else { tr("Pinned to the top of the history") }, cx, move |book, _| {
                                         book.pin_note(id, !pinned)?;
                                         Ok(None)
                                     })
                                 },
                             )))
-                            .child(link(("note-edit", id as usize), "Edit", theme).on_click(cx.listener(move |this, _, window, cx| {
+                            .child(link(("note-edit", id as usize), tr("Edit"), theme).on_click(cx.listener(move |this, _, window, cx| {
                                 this.editing_note = Some(id);
                                 this.note_input.update(cx, |input, cx| input.set_text(body.clone(), cx));
                                 let focus = this.note_input.read(cx).focus_handle.clone();
                                 window.focus(&focus);
                                 cx.notify();
                             })))
-                            .child(link(("note-delete", id as usize), "Delete", theme).on_click(cx.listener(move |this, _, _, cx| {
+                            .child(link(("note-delete", id as usize), tr("Delete"), theme).on_click(cx.listener(move |this, _, _, cx| {
                                 let deleted = deleted.clone();
-                                this.run(format!("Note deleted \u{2014} {} to bring it back", crate::keys::label("cmd-z")), cx, move |book, _| {
+                                this.run(trf("Note deleted \u{2014} {key} to bring it back", &[("key", &crate::keys::label("cmd-z"))]), cx, move |book, _| {
                                     book.delete_note(deleted.id)?;
                                     Ok(Some(Undo::Note(deleted)))
                                 })
@@ -1155,7 +1125,7 @@ impl ClientsWindow {
             .gap_4();
 
         // Addresses and domains.
-        let mut addresses = section("Addresses", theme);
+        let mut addresses = section(tr("Addresses"), theme);
         let identities: Vec<String> = match &client {
             Some(client) => client.addrs.iter().cloned().chain(client.domains.iter().map(|d| format!("@{d}"))).collect(),
             None => entry.addrs.clone(),
@@ -1169,12 +1139,12 @@ impl ClientsWindow {
                     .items_center()
                     .gap_2()
                     .child(div().flex_1().child(value.clone()))
-                    .when(primary, |s| s.child(div().text_size(theme.small_text_size).text_color(theme.text_faint).child("writes to")))
+                    .when(primary, |s| s.child(div().text_size(theme.small_text_size).text_color(theme.text_faint).child(tr("writes to"))))
                     .children(removable.map(|client| {
                         let value = value.clone();
-                        link(("remove-identity", i), "Remove", theme).on_click(cx.listener(move |this, _, _, cx| {
+                        link(("remove-identity", i), tr("Remove"), theme).on_click(cx.listener(move |this, _, _, cx| {
                             let value = value.clone();
-                            this.run("Removed", cx, move |book, now| {
+                            this.run(tr("Removed"), cx, move |book, now| {
                                 book.remove_identity(client, &value, now)?;
                                 Ok(None)
                             })
@@ -1192,7 +1162,7 @@ impl ClientsWindow {
                         return;
                     }
                     this.identity_input.update(cx, |input, cx| input.clear(cx));
-                    this.run_on_client(key.clone(), format!("Added {text}"), cx, move |book, client, now| {
+                    this.run_on_client(key.clone(), trf("Added {name}", &[("name", &text)]), cx, move |book, client, now| {
                         book.add_identity(client, &text, now)?;
                         Ok(None)
                     });
@@ -1208,11 +1178,11 @@ impl ClientsWindow {
 
         // Books.
         if !self.accounts.is_empty() {
-            let mut books = section("Books", theme).child(
+            let mut books = section(tr("Books"), theme).child(
                 div()
                     .text_size(theme.small_text_size)
                     .text_color(theme.text_faint)
-                    .child("Which accounts they belong to. Mail with them in an account counts on its own."),
+                    .child(tr("Which accounts they belong to. Mail with them in an account counts on its own.")),
             );
             let mut chips = div().flex().flex_wrap().gap_1();
             for account in self.accounts.clone() {
@@ -1227,7 +1197,7 @@ impl ClientsWindow {
                 chips = chips.child(chip(("book", account.id.0 as usize), label, listed, theme).on_click(cx.listener(
                     move |this, _, _, cx| {
                         let email = email.clone();
-                        this.run_on_client(key.clone(), if listed { "Removed from the book" } else { "Added to the book" }, cx, move |book, client, _| {
+                        this.run_on_client(key.clone(), if listed { tr("Removed from the book") } else { tr("Added to the book") }, cx, move |book, client, _| {
                             match listed {
                                 true => book.remove_from_book(client, &email)?,
                                 false => book.add_to_book(client, &email)?,
@@ -1242,7 +1212,7 @@ impl ClientsWindow {
         }
 
         // Fields.
-        let mut fields_section = section("Fields", theme);
+        let mut fields_section = section(tr("Fields"), theme);
         for (i, (name, value)) in fields.into_iter().enumerate() {
             let client_id = client.as_ref().map(|c| c.id);
             let name_for_remove = name.clone();
@@ -1255,9 +1225,9 @@ impl ClientsWindow {
                     .child(div().flex_1().min_w_0().child(value))
                     .children(client_id.map(|client| {
                         let name = name_for_remove.clone();
-                        link(("remove-field", i), "Remove", theme).on_click(cx.listener(move |this, _, _, cx| {
+                        link(("remove-field", i), tr("Remove"), theme).on_click(cx.listener(move |this, _, _, cx| {
                             let name = name.clone();
-                            this.run("Removed", cx, move |book, now| {
+                            this.run(tr("Removed"), cx, move |book, now| {
                                 book.set_field(client, &name, "", now)?;
                                 Ok(None)
                             })
@@ -1284,7 +1254,7 @@ impl ClientsWindow {
                     }
                     this.field_key.update(cx, |input, cx| input.clear(cx));
                     this.field_value.update(cx, |input, cx| input.clear(cx));
-                    this.run_on_client(key.clone(), format!("Saved {name}"), cx, move |book, client, now| {
+                    this.run_on_client(key.clone(), trf("Saved {name}", &[("name", &name)]), cx, move |book, client, now| {
                         book.set_field(client, &name, &value, now)?;
                         Ok(None)
                     });
@@ -1315,26 +1285,26 @@ impl ClientsWindow {
         column = column.child(fields_section);
 
         // What can be done to them as a whole.
-        let mut actions = section("Manage", theme);
+        let mut actions = section(tr("Manage"), theme);
         let mut row = div().flex().flex_wrap().gap_2();
         match &client {
             Some(client) => {
                 let id = client.id;
                 let hidden = client.hidden;
                 row = row
-                    .child(chip("merge", "Merge another client in\u{2026}", false, theme).on_click(cx.listener(move |this, _, window, cx| {
+                    .child(chip("merge", tr("Merge another client in\u{2026}"), false, theme).on_click(cx.listener(move |this, _, window, cx| {
                         this.merge_into = Some(id);
-                        this.status = "Choose the client to fold into this one".into();
+                        this.status = tr("Choose the client to fold into this one").into();
                         this.set_view(View::Directory, window, cx);
                     })))
-                    .child(chip("hide", if hidden { "Show again" } else { "Hide" }, false, theme).on_click(cx.listener(move |this, _, _, cx| {
-                        this.run(if hidden { "Shown again" } else { "Hidden" }, cx, move |book, now| {
+                    .child(chip("hide", if hidden { tr("Show again") } else { tr("Hide") }, false, theme).on_click(cx.listener(move |this, _, _, cx| {
+                        this.run(if hidden { tr("Shown again") } else { tr("Hidden") }, cx, move |book, now| {
                             book.set_hidden(id, !hidden, now)?;
                             Ok(None)
                         })
                     })))
                     .child(
-                        chip("delete", if self.confirm_delete { "Press again to delete" } else { "Delete client" }, self.confirm_delete, theme)
+                        chip("delete", if self.confirm_delete { tr("Press again to delete") } else { tr("Delete client") }, self.confirm_delete, theme)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if !this.confirm_delete {
                                     this.confirm_delete = true;
@@ -1344,7 +1314,7 @@ impl ClientsWindow {
                                 this.confirm_delete = false;
                                 this.selected = None;
                                 this.profile = None;
-                                this.run("Client deleted. Their mail is untouched.", cx, move |book, _| {
+                                this.run(tr("Client deleted. Their mail is untouched."), cx, move |book, _| {
                                     book.delete(id)?;
                                     Ok(None)
                                 })
@@ -1356,12 +1326,12 @@ impl ClientsWindow {
                 let addr = entry.addrs.first().cloned().unwrap_or_default();
                 let hidden = entry.hidden;
                 row = row
-                    .child(chip("make-client", "Make a client", true, theme).on_click(cx.listener(move |this, _, _, cx| {
-                        this.run_on_client(key.clone(), "Now a client", cx, |_, _, _| Ok(None))
+                    .child(chip("make-client", tr("Make a client"), true, theme).on_click(cx.listener(move |this, _, _, cx| {
+                        this.run_on_client(key.clone(), tr("Now a client"), cx, |_, _, _| Ok(None))
                     })))
-                    .child(chip("hide-person", if hidden { "Show again" } else { "Hide" }, false, theme).on_click(cx.listener(move |this, _, _, cx| {
+                    .child(chip("hide-person", if hidden { tr("Show again") } else { tr("Hide") }, false, theme).on_click(cx.listener(move |this, _, _, cx| {
                         let addr = addr.clone();
-                        this.run(if hidden { "Shown again" } else { "Hidden \u{2014} find them under Hidden" }, cx, move |book, _| {
+                        this.run(if hidden { tr("Shown again") } else { tr("Hidden \u{2014} find them under Hidden") }, cx, move |book, _| {
                             match hidden {
                                 true => book.unhide_addr(&addr)?,
                                 false => book.hide_addr(&addr)?,
@@ -1373,11 +1343,11 @@ impl ClientsWindow {
                     && !clients::is_freemail(&domain)
                 {
                     let name = entry.company.to_string();
-                    row = row.child(chip("make-company", format!("Make @{domain} a company"), false, theme).on_click(cx.listener(
+                    row = row.child(chip("make-company", trf("Make @{domain} a company", &[("domain", &domain)]), false, theme).on_click(cx.listener(
                         move |this, _, _, cx| {
                             let domain = domain.clone();
                             let name = name.clone();
-                            this.run(format!("@{domain} is now a company"), cx, move |book, now| {
+                            this.run(trf("@{domain} is now a company", &[("domain", &domain)]), cx, move |book, now| {
                                 book.ensure_company(&domain, &name, now)?;
                                 Ok(None)
                             })
@@ -1401,7 +1371,7 @@ fn count_label(name: &str, here: usize, of: usize) -> SharedString {
     }
 }
 
-fn stage_chip(id: impl Into<gpui::ElementId>, label: SharedString, on: bool, color: gpui::Hsla, theme: &Theme) -> gpui::Stateful<Div> {
+fn stage_chip(id: impl Into<ElementId>, label: SharedString, on: bool, color: Hsla, theme: &Theme) -> Stateful<Div> {
     div()
         .id(id)
         .flex_shrink_0()
@@ -1426,7 +1396,7 @@ fn section(title: &'static str, theme: &Theme) -> Div {
     )
 }
 
-pub(crate) fn link(id: impl Into<gpui::ElementId>, label: &'static str, theme: &Theme) -> gpui::Stateful<Div> {
+pub(crate) fn link(id: impl Into<ElementId>, label: &'static str, theme: &Theme) -> Stateful<Div> {
     div().id(id).cursor_pointer().text_color(theme.text_faint).hover(|s| s.text_color(theme.text)).child(label)
 }
 
@@ -1468,7 +1438,12 @@ fn field(label: &'static str, input: &Entity<TextInput>, theme: &Theme, window: 
 fn month_year(ts: i64) -> String {
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let (y, mo, _, _, _) = spool_core::civil_from_unix(ts + local_offset(ts));
-    format!("{} {y}", MONTHS[(mo - 1).clamp(0, 11) as usize])
+    let month = (mo - 1).clamp(0, 11) as usize;
+    if crate::i18n::is_vietnamese() {
+        format!("thg {} {y}", month + 1)
+    } else {
+        format!("{} {y}", MONTHS[month])
+    }
 }
 
 fn first_lines(text: &str, lines: usize) -> String {

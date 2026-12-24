@@ -84,32 +84,9 @@ mail as it lands.
 [Where agents plug in](#where-agents-plug-in) — and changes made on another
 device arriving here (see [Caveats](#caveats)).
 
-## Measured
+## The status bar
 
-On an M-series MacBook, from `spool --bench 250000` and the app's own
-status bar:
-
-| | 100,000 messages | 250,000 messages |
-|---|---|---|
-| Frame build time (mean / worst) | 76µs / 117µs | **85µs / 223µs** |
-| Open a message | 95µs | 120µs |
-| Full-text search | 5.4ms | 15.2ms |
-| Load the whole mailbox list | 100ms | 290ms |
-| Ingest | 31,500 msg/s | 29,000 msg/s |
-| On disk | 111 MB | 274 MB |
-
-The numbers that matter for feel are the first two. A 120Hz frame budget is
-8,333µs; building a frame with a quarter-million messages loaded takes about
-**1% of it**. Frame time scales with the size of the *window* — a taller one
-shows more rows — not with the size of the mailbox, which is the whole point.
-Scrolling, selecting and typing in the search box do not get slower as mail
-accumulates, because the work per frame does not depend on how much there is.
-
-Search *does* grow with corpus size — it is doing real work over more data —
-but 15ms across a quarter-million messages still lands inside a single frame
-at 60Hz, so results update as you type.
-
-The app can show these numbers in its own status bar while you use it —
+The app can show its own timings in a status bar while you use it —
 `cmd-alt-b`, or **View → Toggle Status Bar**, remembered between launches. It is off by default,
 because a readout nobody asked for is a strip of numbers along the bottom of
 every window forever; a client that claims to be fast should be willing to be
@@ -123,30 +100,6 @@ anybody wanted to watch it. In the status bar it costs nothing when the bar is
 off, and is there when it is on. What the sidebar still says about a sync is
 the pulsing dot on the folder being fetched, which takes exactly the space the
 folder's count did.
-
-### Keeping them
-
-```
-cargo perf                   # measure this commit and record it
-cargo perf --report --open   # the whole history, as charts
-```
-
-Builds a deterministic 100,000-message corpus, measures about thirty things,
-compares them against the last run on this machine, and appends a record to
-`bench/history/<machine>.jsonl` — committed, so the question "did this change
-make it slower?" is answered against history rather than memory. A run takes
-about a minute, and `--report` turns the accumulated history into a page of
-sparklines — one per benchmark, hover a point for the commit that produced it.
-See [crates/bench](crates/bench/README.md).
-
-It reports a median rather than a mean, a pessimistic tail beside it, and a
-delta only where the delta means something: a row that moved past the threshold
-but no further than its own noise is marked `(noise)` rather than reported as a
-regression, because a tool that cries wolf is one nobody reads.
-
-Separately, [bench/](bench/README.md) measures Spool *against other clients*
-from the outside — synthetic clicks and screen capture, in milliseconds. Both
-are honest; they do not belong in the same table.
 
 ## How the speed is actually achieved
 
@@ -817,7 +770,7 @@ than when the extension knows something new.
 **Two rules shape the whole design.**
 
 *The host renders; the extension describes.* Nothing in the API hands an
-extension a drawing surface. A frame here is built in about 85µs, and it holds
+extension a drawing surface. A frame here is built in microseconds, and it holds
 that number by never letting arbitrary code run while one is being built — so an
 extension returns a description of what it wants shown and the host draws it,
 on its own schedule, from data already in memory. Decorations are computed in

@@ -1,21 +1,20 @@
 //! The system menu bar.
 //!
-//! Almost nothing here is new behaviour. Every operation is already a gpui
-//! [`Action`](gpui::Action), so a menu item is a label pointing at one — which
-//! is the same thing the keymap and the command palette do. Adding an
+//! Almost nothing here is new behaviour. Every operation is already an
+//! [`Action`](crate::ui::Action), so a menu item is a label pointing at one —
+//! which is the same thing the keymap and the command palette do. Adding an
 //! operation in `actions.rs` makes it reachable four ways, and this file is
 //! where the fourth is spelled out.
 //!
-//! The exceptions are the window-management items. macOS expects ⌘W, ⌘M and
-//! Zoom to exist in every app, and they have no equivalent anywhere else in
-//! Spool, so they are defined here rather than in `actions.rs` — nothing but
-//! a menu would ever dispatch them.
+//! Only a Mac shows it. Windows and Linux windows have no menu bar: the same
+//! commands are on the command bar, the palette and the keys.
 
-use gpui::{App, Menu, MenuItem, OsAction, SystemMenuType, actions};
+use crate::i18n::tr;
+use crate::ui::{Action, App, SharedString};
 
-use crate::{actions::*, text_input};
+use crate::actions::*;
 
-actions!(
+crate::actions!(
     window,
     [
         /// Closes the focused window.
@@ -27,55 +26,118 @@ actions!(
         Hide,
         HideOthers,
         ShowAll,
+        /// The editing commands a Mac's Edit menu lists; the focused field
+        /// does them itself.
+        Cut,
+        CopyText,
+        Paste,
+        SelectAllText,
+        ShowCharacterPalette,
     ]
 );
+
+/// An editing command the system knows how to do by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OsAction {
+    Undo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+}
+
+// Submenus and the system's editing commands are what a Mac's menu bar uses.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub enum MenuItem {
+    Separator,
+    Submenu(Menu),
+    /// The system's Services menu, on a Mac.
+    Services,
+    Action { name: SharedString, action: Box<dyn Action>, os_action: Option<OsAction> },
+}
+
+impl MenuItem {
+    fn separator() -> Self {
+        Self::Separator
+    }
+
+    fn action(name: &'static str, action: impl Action) -> Self {
+        Self::Action { name: tr(name).into(), action: Box::new(action), os_action: None }
+    }
+
+    fn os_action(name: &'static str, action: impl Action, os_action: OsAction) -> Self {
+        Self::Action { name: tr(name).into(), action: Box::new(action), os_action: Some(os_action) }
+    }
+}
+
+pub struct Menu {
+    pub name: SharedString,
+    pub items: Vec<MenuItem>,
+}
 
 /// Registers the handlers for the window items, then installs the menu bar.
 ///
 /// Called once at startup, after the keymap is bound. `clients` is whether
 /// Clients has been added, which is whether the Window menu offers it.
 pub fn init(clients: bool, cx: &mut App) {
-    cx.on_action(|_: &CloseWindow, cx: &mut App| {
+    crate::ui::on_action(|_: &CloseWindow, cx: &mut App| {
         // The fallback, for a window with nothing to do on the way out. The
         // mailbox, a composer and the settings sheet each handle `CloseWindow`
         // themselves, and an element's handler wins over this one.
-        //
-        // Closing the last window quits — that is `on_window_closed` in
-        // `main`, which catches the red button too, not something to repeat
-        // here.
-        if let Some(window) = cx.active_window() {
-            window.update(cx, |_, window, _| window.remove_window()).ok();
+        if let Some(mut window) = cx.active_window() {
+            window.remove_window();
         }
     });
 
-    cx.on_action(|_: &Minimize, cx: &mut App| {
-        if let Some(window) = cx.active_window() {
-            window.update(cx, |_, window, _| window.minimize_window()).ok();
+    crate::ui::on_action(|_: &Minimize, cx: &mut App| {
+        if let Some(mut window) = cx.active_window() {
+            window.minimize_window();
         }
     });
 
-    cx.on_action(|_: &Zoom, cx: &mut App| {
-        if let Some(window) = cx.active_window() {
-            window.update(cx, |_, window, _| window.zoom_window()).ok();
+    crate::ui::on_action(|_: &Zoom, cx: &mut App| {
+        if let Some(mut window) = cx.active_window() {
+            window.zoom_window();
         }
     });
 
-    cx.on_action(|_: &ToggleFullScreen, cx: &mut App| {
-        if let Some(window) = cx.active_window() {
-            window.update(cx, |_, window, _| window.toggle_fullscreen()).ok();
+    crate::ui::on_action(|_: &ToggleFullScreen, cx: &mut App| {
+        if let Some(mut window) = cx.active_window() {
+            window.toggle_fullscreen();
         }
     });
-
-    cx.on_action(|_: &Hide, cx: &mut App| cx.hide());
-    cx.on_action(|_: &HideOthers, cx: &mut App| cx.hide_other_apps());
-    cx.on_action(|_: &ShowAll, cx: &mut App| cx.unhide_other_apps());
 
     refresh(clients, cx);
 }
 
 /// Installs the menu bar again, for when Clients has been added or removed.
 pub fn refresh(clients: bool, cx: &mut App) {
-    cx.set_menus(menus(clients));
+    if cfg!(target_os = "macos") {
+        install(menus(clients), cx);
+    }
+}
+
+/// Hands the menus to the system.
+pub(crate) fn install(menus: Vec<Menu>, cx: &mut App) {
+    let _ = cx;
+    let native: Vec<_> = menus.into_iter().map(native_menu).collect();
+    nsh_core::element::desktop::set_application_menu(native);
+}
+
+fn native_menu(menu: Menu) -> nsh_core::element::desktop::MenuItem {
+    use nsh_core::element::desktop::MenuItem as Native;
+    let items = menu.items.into_iter().filter_map(|item| match item {
+        MenuItem::Separator => Some(Native::separator()),
+        MenuItem::Submenu(menu) => Some(native_menu(menu)),
+        MenuItem::Services => None,
+        MenuItem::Action { name, action, .. } => Some(Native::new(name.to_string()).on_select(
+            move || {
+                let action = action.boxed_clone();
+                crate::ui::with_app_soon(move |cx| cx.dispatch_action(action.as_ref()));
+            },
+        )),
+    });
+    Native::submenu(menu.name.to_string(), items.collect::<Vec<_>>())
 }
 
 /// The menu bar, top level left to right.
@@ -96,7 +158,7 @@ fn app_menu() -> Menu {
             MenuItem::separator(),
             MenuItem::action("Settings\u{2026}", OpenSettings),
             MenuItem::separator(),
-            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::Services,
             MenuItem::separator(),
             MenuItem::action("Hide Spool", Hide),
             MenuItem::action("Hide Others", HideOthers),
@@ -109,7 +171,7 @@ fn app_menu() -> Menu {
 
 fn file_menu() -> Menu {
     Menu {
-        name: "File".into(),
+        name: tr("File").into(),
         items: vec![
             MenuItem::action("New Message", Compose),
             MenuItem::action("Resume Draft", ResumeDraft),
@@ -144,7 +206,7 @@ fn file_menu() -> Menu {
 /// it the items would appear but the system would not know what they mean.
 fn edit_menu() -> Menu {
     Menu {
-        name: "Edit".into(),
+        name: tr("Edit").into(),
         items: vec![
             // Undo files a message back where it came from. It carries the
             // OS action so macOS treats it as the real Undo item, and the
@@ -152,22 +214,22 @@ fn edit_menu() -> Menu {
             // cmd-z for the text being written.
             MenuItem::os_action("Undo", Undo, OsAction::Undo),
             MenuItem::separator(),
-            MenuItem::os_action("Cut", text_input::Cut, OsAction::Cut),
-            MenuItem::os_action("Copy", text_input::Copy, OsAction::Copy),
-            MenuItem::os_action("Paste", text_input::Paste, OsAction::Paste),
+            MenuItem::os_action("Cut", Cut, OsAction::Cut),
+            MenuItem::os_action("Copy", CopyText, OsAction::Copy),
+            MenuItem::os_action("Paste", Paste, OsAction::Paste),
             MenuItem::separator(),
-            MenuItem::os_action("Select All", text_input::SelectAll, OsAction::SelectAll),
+            MenuItem::os_action("Select All", SelectAllText, OsAction::SelectAll),
             MenuItem::separator(),
             MenuItem::action("Find\u{2026}", FocusSearch),
             MenuItem::separator(),
-            MenuItem::action("Emoji & Symbols", text_input::ShowCharacterPalette),
+            MenuItem::action("Emoji & Symbols", ShowCharacterPalette),
         ],
     }
 }
 
 fn view_menu() -> Menu {
     Menu {
-        name: "View".into(),
+        name: tr("View").into(),
         items: vec![
             MenuItem::action("Toggle Sidebar", ToggleSidebar),
             MenuItem::action("Toggle Status Bar", ToggleStatusBar),
@@ -199,7 +261,7 @@ const PREVIEW_ATTACHMENT: &str = "Save First Attachment";
 
 fn message_menu() -> Menu {
     Menu {
-        name: "Message".into(),
+        name: tr("Message").into(),
         items: vec![
             MenuItem::action("Open", OpenSelected),
             MenuItem::separator(),
@@ -239,15 +301,12 @@ fn window_menu(clients: bool) -> Menu {
             MenuItem::action("Clients Board", OpenClientBoard),
         ]);
     }
-    Menu { name: "Window".into(), items }
+    Menu { name: tr("Window").into(), items }
 }
 
 /// The keystrokes macOS expects on menu items.
 ///
-/// Bound separately from the menu because gpui reads a menu item's shortcut
-/// out of the keymap: an item shows a shortcut only when its action has one,
-/// so these have to exist for ⌘W and ⌘M to appear next to their items rather
-/// than the items looking unbound.
+/// Bound separately from the menu, so they work where there is no menu bar.
 pub fn bind_keys(cx: &mut App) {
     use crate::keys::KeyBinding as K;
 

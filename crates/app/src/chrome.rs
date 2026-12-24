@@ -1,257 +1,288 @@
-//! The title bar and the status bar.
+//! The window's chrome: the search bar across the top, the navigation rail,
+//! the command bar, and the status bar.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use gpui::{
-    AnyElement, Animation, AnimationExt, Context, Div, Hsla, Pixels, Render, SharedString,
-    Stateful, Window, div, ease_in_out, prelude::*, px, relative, svg,
+use crate::ui::prelude::*;
+use crate::ui::{
+    Action, AnyElement, Context, Div, FontWeight, Hsla, SharedString, Window, div, px, relative, svg,
 };
 
 use crate::{
-    actions::{Archive, Compose, DeleteMessage, Forward, Reply, ReplyAll, ToggleFlag, ToggleSidebar},
+    actions::{
+        Archive, Compose, DeleteMessage, Forward, MarkAsSpam, OpenClients,
+        OpenSettings,
+        Reply, ReplyAll, ToggleCommandPalette, ToggleFlag, ToggleRead, ToggleSidebar,
+    },
     activity::ActivityKind,
-    frame, icons,
+    i18n::{grouped, is_vietnamese, tr, trf},
+    icons,
     perf::{format_count, format_duration},
     sync_flow::Flow,
-    theme::{Theme, ThemeAccess},
+    theme::{Theme, tokens},
     workspace::{FRAME_BUDGET, Workspace},
 };
 
-/// Left inset for the macOS traffic lights, which are drawn over our own
-/// chrome because the system title bar is transparent.
-///
-/// It applies to whichever pane is against the left edge: the sidebar's own
-/// top strip normally, and the header bar when the sidebar is hidden.
-#[cfg(target_os = "macos")]
-pub(crate) const TRAFFIC_LIGHT_INSET: f32 = 78.;
-#[cfg(not(target_os = "macos"))]
-pub(crate) const TRAFFIC_LIGHT_INSET: f32 = 12.;
-
-/// The toolbar's mark for Move to Trash.
-const BACKSPACE: &str = "\u{232B}";
-
-/// Height of the top strip, shared by the sidebar's header and the content's
-/// so the two line up across the divider.
-pub(crate) const HEADER_HEIGHT: f32 = 38.;
-
 impl Workspace {
-    pub(crate) fn render_title_bar(
+    /// The strip across the top: the app's name and the search field.
+    pub(crate) fn render_top_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
+        let search = self.search.clone();
+        let searching = !self.search_text.is_empty();
+
+        div()
+            .id("top-bar")
+            .flex()
+            .items_center()
+            .gap_3()
+            .h(px(tokens::TOP_BAR_HEIGHT))
+            .flex_shrink_0()
+            .px_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .w(px(188.))
+                    .flex_shrink()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(crate::ui::img(icons::app_icon()).size(px(24.)).flex_shrink_0())
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(tokens::HEADING))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text)
+                            .child("Spool"),
+                    ),
+            )
+            .child(
+                div().flex_1().min_w_0().flex().justify_center().child(
+                    div()
+                        .id("search-field")
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .w_full()
+                        .max_w(px(tokens::SEARCH_WIDTH))
+                        .h(px(tokens::CONTROL_HEIGHT + 2.))
+                        .min_w(px(120.))
+                        .overflow_hidden()
+                        .px_3()
+                        .rounded(px(tokens::CONTROL_RADIUS))
+                        .bg(theme.background)
+                        .border_1()
+                        .border_color(if searching { theme.focus_ring } else { theme.border })
+                        .child(
+                            svg()
+                                .path(icons::SEARCH)
+                                .size(px(15.))
+                                .flex_shrink_0()
+                                .text_color(theme.text_muted),
+                        )
+                        .child(div().flex_1().min_w_0().child(search))
+                        .children(searching.then(|| {
+                            div()
+                                .id("clear-search")
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .text_color(theme.text_faint)
+                                .hover(|s| s.text_color(theme.text))
+                                .tooltip(tr("Clear search"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.clear_search(window, cx)
+                                }))
+                                .child("\u{2715}")
+                        })),
+                ),
+            )
+            .child(
+                div()
+                    .w(px(188.))
+                    .flex_shrink()
+                    .min_w_0()
+                    .flex()
+                    .justify_end()
+                    .children(self.showing_thread().then(|| {
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(theme.selected)
+                            .text_size(theme.small_text_size)
+                            .text_color(theme.accent)
+                            .truncate()
+                            .child(tr("Conversation"))
+                    })),
+            )
+    }
+
+    /// The slim rail at the far left: where you are in the app.
+    pub(crate) fn render_rail(&self, theme: &Theme, cx: &mut Context<Self>) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
+        let clients = self.settings.clients;
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_1()
+            .w(px(tokens::RAIL_WIDTH))
+            .flex_shrink_0()
+            .py_1()
+            .bg(theme.rail)
+            .child(rail_button("rail-mail", icons::MAIL, tr("Mail"), true, None, theme, cx))
+            .children(clients.then(|| {
+                rail_button(
+                    "rail-clients",
+                    icons::PEOPLE,
+                    tr("Clients"),
+                    false,
+                    Some(Box::new(OpenClients)),
+                    theme,
+                    cx,
+                )
+            }))
+            .child(div().flex_1())
+            .child(rail_button(
+                "rail-settings",
+                icons::SETTINGS,
+                tr("Settings"),
+                false,
+                Some(Box::new(OpenSettings)),
+                theme,
+                cx,
+            ))
+    }
+
+    /// The common actions, under the search bar. Every button dispatches the
+    /// command its keystroke does.
+    pub(crate) fn render_command_bar(
         &self,
         theme: &Theme,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        // Below this there is not room for the buttons, the chips and a
-        // search box at once, and the search box is the one worth keeping:
-        // the chips report state the sidebar and the reader also carry, and a
-        // toolbar with no way to search is missing a feature rather than a
-        // label. The window's own minimum is 760, so this is the narrowest
-        // the app can be plus the width of a field worth having.
-        const ROOM_FOR_CHIPS: Pixels = px(940.);
-        let chips = frame::content_size(window).width >= ROOM_FOR_CHIPS;
+    ) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
+        // Labels where there is room for them; the icons alone, with their
+        // names on hover, where there is not. Vietnamese needs more.
+        let needed = if is_vietnamese() { 1200. } else { 1080. };
+        let labels = window.width().is_none_or(|width| width >= needed);
 
-        let search = self.search.clone();
-        let searching = !self.search_text.is_empty();
-
-        // Everything but the sidebar toggle acts on a message, and there is
-        // not always one.
+        // Everything but New mail and the sidebar acts on a message, and there
+        // is not always one.
         let selected = self.selected_envelope();
-        let has_message = selected.is_some();
+        let has = selected.is_some();
         let flagged = selected.is_some_and(|envelope| envelope.flags.is_flagged());
+        let unread = selected.is_some_and(|envelope| envelope.any_unread());
 
-        let (top_left, top_right) = frame::corners(window);
+        let button = |id, icon, label: &'static str, enabled, active, tint, action: Box<dyn Action>| {
+            command_button(id, icon, label, labels, enabled, active, tint, action, theme, cx)
+        };
 
-        // The whole bar is the window's drag handle, since there is no system
-        // titlebar behind it. The Mac sees to that itself.
-        frame::handle(div(), window)
-            .id("title-bar")
+        div()
             .flex()
             .items_center()
-            .gap_1()
-            .h(px(HEADER_HEIGHT))
+            .gap_0p5()
+            .h(px(tokens::COMMAND_BAR_HEIGHT))
             .flex_shrink_0()
-            // The traffic lights sit over the sidebar when there is one; this
-            // bar only has to make room for them when it is against the left
-            // edge itself.
-            .pl(px(if self.sidebar_visible { 8. } else { TRAFFIC_LIGHT_INSET }))
-            .pr_3()
-            .when(!self.sidebar_visible, |bar| bar.rounded_tl(top_left))
-            .rounded_tr(top_right)
-            // The last line of defence for a narrow window: the buttons are a
-            // fixed width and the row can run out of room, and a toolbar whose
-            // contents paint past the window edge looks like a broken window
-            // rather than a full one.
+            .px_2()
+            .rounded(px(tokens::PANE_RADIUS))
+            .bg(theme.background)
             .overflow_hidden()
-            // The same panel as the sidebar it continues from. No rule under
-            // it either: the content card below draws its own top edge, and a
-            // second line above that reads as a seam.
-            .bg(theme.panel)
-            .child(tool_button(
+            .child(button(
                 "toolbar-sidebar",
-                "\u{25E7}",
-                "Show or hide the sidebar",
+                icons::FOLDER_ALL,
+                "",
                 true,
                 false,
+                None,
                 Box::new(ToggleSidebar),
-                theme,
-                cx,
             ))
             .child(separator(theme))
-            .child(tool_button(
-                "toolbar-delete",
-                // The keystroke for this is backspace, and this is the glyph
-                // for backspace. The sidebar's own Trash mark reads as "no
-                // entry" out of that context.
-                BACKSPACE,
-                "Move to Trash",
-                has_message,
-                false,
-                Box::new(DeleteMessage),
-                theme,
-                cx,
-            ))
-            .child(tool_button(
-                "toolbar-archive",
-                // A downward arrow into a bar: put this away. The sidebar's
-                // own Archive mark is a striped box, which says "a box" and
-                // not much else once it is out of a list of folder names.
-                "\u{2913}",
-                "Archive",
-                has_message,
-                false,
-                Box::new(Archive),
-                theme,
-                cx,
-            ))
-            .child(separator(theme))
-            .child(tool_button(
-                "toolbar-new",
-                "\u{270E}",
-                "New message",
-                true,
-                false,
-                Box::new(Compose),
-                theme,
-                cx,
-            ))
-            .child(separator(theme))
-            .child(tool_button(
-                "toolbar-reply",
-                "\u{21A9}",
-                "Reply",
-                has_message,
-                false,
-                Box::new(Reply),
-                theme,
-                cx,
-            ))
-            .child(tool_button(
-                "toolbar-reply-all",
-                // A doubled arrow. Two of the reply glyph side by side reads
-                // as a rendering accident rather than as a button, and every
-                // "several people" glyph in Unicode is an emoji that would
-                // arrive in colour.
-                "\u{21D0}",
-                "Reply all",
-                has_message,
-                false,
-                Box::new(ReplyAll),
-                theme,
-                cx,
-            ))
-            .child(tool_button(
-                "toolbar-forward",
-                "\u{21AA}",
-                "Forward",
-                has_message,
-                false,
-                Box::new(Forward),
-                theme,
-                cx,
-            ))
-            .child(separator(theme))
-            .child(tool_button(
-                "toolbar-flag",
-                FLAG,
-                "Flag",
-                has_message,
-                // The one button that reports state as well as offering an
-                // action: whether this message is flagged is worth seeing
-                // without going to look at the row.
-                flagged,
-                Box::new(ToggleFlag),
-                theme,
-                cx,
-            ))
-            // No "syncing" chip here. A sync already announces itself in
-            // three places — the bar at the foot of the sidebar, the dot on
-            // each folder being fetched, and the folder counts moving — and a
-            // fourth, in a row of buttons that are all things you can press,
-            // reads as a control that does nothing.
-            .children((self.showing_thread() && chips).then(|| {
-                div()
-                    .ml_2()
-                    .px_1p5()
-                    .rounded_sm()
-                    .bg(theme.selected)
-                    .text_size(theme.small_text_size)
-                    .text_color(theme.accent)
-                    .child("conversation")
-            }))
-            // The free space, with the field pinned to its right. The field
-            // is sized *from* this rather than negotiating with the flex line:
-            // it is exactly as wide as there is room for, up to the width it
-            // wants — which is the whole of what stops it running off the edge
-            // of a narrow window.
             .child(
-                div().flex_1().min_w_0().flex().justify_end().child(
-                frame::not_a_handle(div())
-                    .id("search-field")
+                div()
+                    .id("toolbar-new")
                     .flex()
                     .items_center()
                     .gap_2()
-                    .w_full()
-                    .max_w(px(280.))
-                    // The floor is what still reads as a field: the glyph,
-                    // and room for a word.
-                    .min_w(px(84.))
-                    // What is inside it is a line that can be longer than it
-                    // is; the field is the window onto that line.
-                    .overflow_hidden()
-                    .px_2p5()
-                    .py_1()
-                    .rounded_md()
-                    // Recessed against the panel it sits in.
-                    .bg(theme.background)
-                    .border_1()
-                    .border_color(if searching { theme.focus_ring } else { theme.border })
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            // `⌕` sits small in its em, so it is set well
-                            // above the text it labels; the pinned line height
-                            // keeps it from making the field taller.
-                            .text_size(px(17.))
-                            .line_height(px(16.))
-                            .text_color(theme.text_faint)
-                            .child("\u{2315}"),
-                    )
-                    .child(search)
-                    .children(searching.then(|| {
-                        div()
-                            .id("clear-search")
-                            .flex_shrink_0()
-                            .cursor_pointer()
-                            .text_color(theme.text_faint)
-                            .hover(|s| s.text_color(theme.text))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.clear_search(window, cx)
-                            }))
-                            .child("\u{2715}")
-                    })),
-                ),
+                    .h(px(tokens::CONTROL_HEIGHT))
+                    .px_3()
+                    .mr_1()
+                    .flex_shrink_0()
+                    .rounded(px(tokens::CONTROL_RADIUS))
+                    .bg(theme.primary)
+                    .text_color(theme.on_primary)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.primary_hover))
+                    .tooltip(tr("New message"))
+                    .on_click(cx.listener(|_, _, window, cx| {
+                        window.dispatch_action(Box::new(Compose), cx);
+                    }))
+                    .child(svg().path(icons::COMPOSE).size(px(15.)).text_color(theme.on_primary))
+                    .child(tr("New mail")),
             )
-            .children(frame::controls(theme, window).map(|buttons| buttons.ml_2()))
+            .child(separator(theme))
+            .child(button("toolbar-delete", icons::DELETE, tr("Delete"), has, false, None, Box::new(DeleteMessage)))
+            .child(button(
+                "toolbar-archive",
+                icons::ARCHIVE,
+                tr("Archive"),
+                has,
+                false,
+                Some(theme.icon_archive),
+                Box::new(Archive),
+            ))
+            .child(button(
+                "toolbar-junk",
+                icons::FOLDER_JUNK,
+                tr("Report junk"),
+                has,
+                false,
+                Some(theme.icon_junk),
+                Box::new(MarkAsSpam),
+            ))
+            .child(separator(theme))
+            .child(button("toolbar-reply", icons::REPLY, tr("Reply"), has, false, Some(theme.icon_reply), Box::new(Reply)))
+            .child(button("toolbar-reply-all", icons::REPLY_ALL, tr("Reply all"), has, false, Some(theme.icon_reply), Box::new(ReplyAll)))
+            .child(button("toolbar-forward", icons::FORWARD, tr("Forward"), has, false, Some(theme.icon_forward), Box::new(Forward)))
+            .child(separator(theme))
+            .child(button(
+                "toolbar-read",
+                icons::READ,
+                if unread { tr("Read") } else { tr("Unread") },
+                has,
+                false,
+                None,
+                Box::new(ToggleRead),
+            ))
+            .child(button(
+                "toolbar-flag",
+                icons::FLAG,
+                tr("Flag"),
+                has,
+                flagged,
+                Some(theme.icon_flag),
+                Box::new(ToggleFlag),
+            ))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("toolbar-commands")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(tokens::CONTROL_HEIGHT))
+                    .w(px(36.))
+                    .flex_shrink_0()
+                    .rounded(px(tokens::CONTROL_RADIUS))
+                    .cursor_pointer()
+                    .text_color(theme.text_muted)
+                    .hover(|s| s.bg(theme.hover))
+                    .tooltip(tr("All commands"))
+                    .on_click(cx.listener(|_, _, window, cx| {
+                        window.dispatch_action(Box::new(ToggleCommandPalette), cx);
+                    }))
+                    .child("\u{22EF}"),
+            )
     }
 
     /// The status bar: position, activity, transient status, undo — and, in a
@@ -261,7 +292,7 @@ impl Workspace {
         &self,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> impl crate::ui::ViewChild + nsh_core::element::IntoElement {
         let perf = &self.perf;
 
         let worst = perf.worst_frame();
@@ -278,16 +309,14 @@ impl Workspace {
         } else if self.marked.len() > 1 {
             // With a multi-selection, how many are selected is the thing you
             // are about to act on — the cursor's position is not.
-            format!(
-                "{} of {} selected",
-                format_count(self.marked.len()),
-                format_count(self.envelopes.len())
+            trf(
+                "{selected} of {total} selected",
+                &[("selected", &grouped(self.marked.len())), ("total", &grouped(self.envelopes.len()))],
             )
         } else {
-            format!(
-                "{} of {}",
-                format_count(self.selected + 1),
-                format_count(self.envelopes.len())
+            trf(
+                "{at} of {total}",
+                &[("at", &grouped(self.selected + 1)), ("total", &grouped(self.envelopes.len()))],
             )
         };
 
@@ -298,9 +327,7 @@ impl Workspace {
             .h(px(24.))
             .flex_shrink_0()
             .px_3()
-            .bg(theme.panel)
-            .border_t_1()
-            .border_color(theme.border)
+            .bg(theme.canvas)
             .text_size(theme.small_text_size)
             .text_color(theme.text_faint)
             .child(div().flex_shrink_0().child(position))
@@ -326,7 +353,7 @@ impl Workspace {
                     .text_color(theme.accent)
                     .hover(|s| s.text_color(theme.text))
                     .on_click(cx.listener(|this, _, _, cx| this.undo_last_move(cx)))
-                    .child("Undo")
+                    .child(tr("Undo"))
             }))
             .when(cfg!(debug_assertions), |bar| bar.child(
                 div()
@@ -416,8 +443,7 @@ impl Workspace {
                 // sideways every time the segments move.
                 .w(px(96.))
                 .when(!others.is_empty(), |this| {
-                    let tip = SharedString::from(others.join("\n"));
-                    this.tooltip(move |_, cx| cx.new(|_| Tip { text: tip.clone() }).into())
+                    this.tooltip(others.join("\n"))
                 })
                 .child(div().flex_1().child(match flow {
                     Some(flow) => render_flow_bar(theme, flow),
@@ -483,22 +509,11 @@ fn render_progress_bar(theme: &Theme, fraction: Option<f32>) -> AnyElement {
                 div()
                     .absolute()
                     .top_0()
+                    .left_0()
                     .h_full()
                     .w(relative(SWEEP_WIDTH))
                     .rounded_full()
-                    .bg(theme.accent)
-                    .with_animation(
-                        "activity-sweep",
-                        Animation::new(Duration::from_millis(1400))
-                            .repeat()
-                            .with_easing(ease_in_out),
-                        |bar, delta| {
-                            // Travels from fully off the left edge to fully
-                            // off the right, so the segment enters and leaves
-                            // rather than appearing and vanishing.
-                            bar.left(relative(delta * (1. + SWEEP_WIDTH) - SWEEP_WIDTH))
-                        },
-                    ),
+                    .bg(theme.accent),
             )
             .into_any_element(),
     }
@@ -554,77 +569,14 @@ fn render_flow_bar(theme: &Theme, flow: Flow) -> AnyElement {
                         .bg(fade(theme.text, flow.freshness * 0.85)),
                 ),
         )
-        .child(
-            // Being fetched. The pulse is the one piece of motion: a bar of
-            // three still colours cannot distinguish work in progress from
-            // work that has stopped, and telling those apart is most of what
-            // this is for.
-            div()
-                .h_full()
-                .w(relative(loading))
-                .bg(theme.accent_muted)
-                .with_animation(
-                    "sync-flow-loading",
-                    Animation::new(Duration::from_millis(1100)).repeat().with_easing(ease_in_out),
-                    |segment, delta| {
-                        segment.opacity(0.5 + 0.5 * (delta * std::f32::consts::TAU).sin().abs())
-                    },
-                ),
-        )
+        // Being fetched, in the paler accent.
+        .child(div().h_full().w(relative(loading)).bg(theme.accent_muted))
         // Waiting. Drawn rather than left as bare track so that a queue of
         // nothing and a queue of six hundred do not look the same at the
         // moment the other two segments happen to be small.
         .child(div().h_full().w(relative(pending)).bg(theme.border))
-        .child(sheen(theme))
         .into_any_element()
 }
-
-/// A light travelling the length of the bar, over and over.
-///
-/// The segments only move when a folder starts or finishes, which during a
-/// large folder is a bar that has not changed for two minutes — and a bar
-/// sitting still looks exactly like a sync that has died. The sheen is what
-/// says the thing is running: it is the only part that moves on its own, and
-/// it costs the bar no width to say it.
-///
-/// Soft on both edges rather than a bar sliding past, because a hard edge
-/// reads as an object crossing the track and this should read as light on it.
-/// Two halves, since a gradient here takes one pair of stops.
-fn sheen(theme: &Theme) -> impl IntoElement {
-    let glow = fade(theme.text, 0.30);
-    let clear = fade(theme.text, 0.);
-
-    div()
-        .absolute()
-        .top_0()
-        .h_full()
-        .w(relative(SHEEN_WIDTH))
-        .flex()
-        .child(div().h_full().w(relative(0.5)).bg(gpui::linear_gradient(
-            90.,
-            gpui::linear_color_stop(clear, 0.),
-            gpui::linear_color_stop(glow, 1.),
-        )))
-        .child(div().h_full().w(relative(0.5)).bg(gpui::linear_gradient(
-            90.,
-            gpui::linear_color_stop(glow, 0.),
-            gpui::linear_color_stop(clear, 1.),
-        )))
-        .with_animation(
-            "sync-flow-sheen",
-            // Unhurried, and linear: an eased sweep slows at both ends, which
-            // on a repeat looks like a pause rather than a rhythm.
-            Animation::new(Duration::from_millis(1800)).repeat(),
-            |light, delta| {
-                // Fully off one end to fully off the other, so it enters and
-                // leaves rather than appearing and vanishing mid-bar.
-                light.left(relative(delta * (1. + SHEEN_WIDTH) - SHEEN_WIDTH))
-            },
-        )
-}
-
-/// How much of the bar the travelling light covers.
-const SHEEN_WIDTH: f32 = 0.38;
 
 /// A colour at a different alpha.
 fn fade(color: Hsla, alpha: f32) -> Hsla {
@@ -632,127 +584,129 @@ fn fade(color: Hsla, alpha: f32) -> Hsla {
 }
 
 
-/// One toolbar button.
+/// One button of the command bar: an icon and, where there is room, its name.
 ///
 /// It dispatches the action rather than calling anything, so a button, its
 /// keystroke and its menu item are three ways into one path — the same rule
 /// the command palette follows.
-///
-/// Icon-only, so every one of them carries a tooltip. A row of glyphs nobody
-/// can name is a row of glyphs nobody presses.
 #[allow(clippy::too_many_arguments)]
-fn tool_button(
+fn command_button(
     id: &'static str,
-    glyph: &'static str,
-    tip: &'static str,
+    icon: &'static str,
+    label: &'static str,
+    labels: bool,
     enabled: bool,
     active: bool,
-    action: Box<dyn gpui::Action>,
+    // The mark's own colour; its label stays the colour of the others.
+    tint: Option<Hsla>,
+    action: Box<dyn Action>,
     theme: &Theme,
-    cx: &mut Context<Workspace>,
-) -> Stateful<Div> {
-    let color = match (enabled, active) {
-        (false, _) => theme.text_faint.opacity(0.4),
-        (true, true) => theme.accent,
-        (true, false) => theme.text_muted,
+    cx: &Context<Workspace>,
+) -> Div {
+    let color = match enabled {
+        false => theme.text_faint.opacity(0.45),
+        true => theme.text,
     };
+    let mark = match (enabled, tint) {
+        (true, Some(tint)) => tint,
+        _ => color,
+    };
+    let tip = if label.is_empty() { tr("Show or hide the folders") } else { label };
 
-    frame::not_a_handle(div())
+    div()
         .id(id)
-        .group(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap_1p5()
+        .h(px(tokens::CONTROL_HEIGHT))
+        .px_2()
+        .flex_shrink_0()
+        .rounded(px(tokens::CONTROL_RADIUS))
+        .text_color(color)
+        .tooltip(tip)
+        .when(enabled && active, |this| this.bg(theme.selected))
+        .when(enabled, |this| {
+            this.cursor_pointer()
+                .hover(|s| s.bg(theme.hover))
+                .on_click(cx.listener(move |_, _, window, cx| {
+                    window.dispatch_action(action.boxed_clone(), cx);
+                }))
+        })
+        .child(svg().path(icon).size(px(16.)).flex_shrink_0().text_color(mark))
+        .children((labels && !label.is_empty()).then(|| div().flex_shrink_0().child(label)))
+}
+
+/// One place on the navigation rail.
+fn rail_button(
+    id: &'static str,
+    icon: &'static str,
+    tip: &'static str,
+    here: bool,
+    action: Option<Box<dyn Action>>,
+    theme: &Theme,
+    cx: &Context<Workspace>,
+) -> Div {
+    let color = if here { theme.accent } else { theme.text_muted };
+    div()
+        .id(id)
+        .relative()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(tokens::RAIL_BUTTON))
+        .rounded(px(tokens::CONTROL_RADIUS))
+        .when(here, |this| {
+            this.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(8.))
+                    .bottom(px(8.))
+                    .w(px(3.))
+                    .rounded_full()
+                    .bg(theme.accent),
+            )
+        })
+        .when(!here, |this| this.hover(|s| s.bg(theme.hover)))
+        .tooltip(tip)
+        .when_some(action, |this, action| {
+            this.cursor_pointer().on_click(cx.listener(move |_, _, window, cx| {
+                window.dispatch_action(action.boxed_clone(), cx);
+            }))
+        })
+        .child(svg().path(icon).size(px(20.)).text_color(color))
+}
+
+/// A small button that turns a way of looking at the list on and off, filled
+/// while it is on.
+pub(crate) fn toggle_button(
+    id: impl Into<crate::ui::ElementId>,
+    glyph: SharedString,
+    tip: SharedString,
+    on: bool,
+    theme: &Theme,
+) -> Div {
+    div()
+        .id(id)
         .flex()
         .items_center()
         .justify_center()
         .w(px(28.))
         .h(px(24.))
         .flex_shrink_0()
-        .rounded_md()
-        // A shade larger than body text: these carry their meaning in their
-        // shape, and at reading size the shapes are not distinct.
-        .text_size(px(14.))
-        .text_color(color)
-        .when(enabled, |this| {
-            this.cursor_pointer()
-                .hover(|s| s.bg(theme.hover).text_color(theme.text))
-                .tooltip(move |_, cx| cx.new(|_| Tip { text: tip.into() }).into())
-                .on_click(cx.listener(move |_, _, window, cx| {
-                    window.dispatch_action(action.boxed_clone(), cx);
-                }))
-        })
-        .child(match glyph {
-            // Drawn rather than typed off the Mac; see `icons/delete.svg`.
-            BACKSPACE if cfg!(not(target_os = "macos")) => svg()
-                .path(icons::DELETE)
-                .size(px(14.))
-                .text_color(color)
-                .when(enabled, |this| {
-                    let hover = theme.text;
-                    this.group_hover(id, move |s| s.text_color(hover))
-                })
-                .into_any_element(),
-            _ => glyph.into_any_element(),
-        })
-}
-
-/// The flag, wherever one is drawn: the toolbar, a flagged row, and the
-/// button that shows only flagged mail.
-///
-/// U+2690 rather than the filled U+2691: the system draws the filled one from
-/// the emoji font, in blue, whatever the variation selector asks for — the
-/// only colour in a row of monochrome glyphs, and unable to show state.
-pub(crate) const FLAG: &str = "\u{2690}";
-
-/// A small button that turns a way of looking at the list on and off: the
-/// same glyph-in-a-square as the toolbar's, a size down to sit in the bar
-/// above the list, and filled while it is on.
-pub(crate) fn toggle_button(
-    id: impl Into<gpui::ElementId>,
-    glyph: SharedString,
-    tip: SharedString,
-    on: bool,
-    theme: &Theme,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .justify_center()
-        .w(px(24.))
-        .h(px(20.))
-        .flex_shrink_0()
-        .rounded_md()
+        .rounded(px(tokens::CONTROL_RADIUS))
         .cursor_pointer()
-        .text_size(px(13.))
+        .text_size(px(14.))
         .when(on, |s| s.bg(theme.selected).text_color(theme.accent))
         .when(!on, |s| s.text_color(theme.text_muted).hover(|s| s.bg(theme.hover).text_color(theme.text)))
-        .tooltip(move |_, cx| cx.new(|_| Tip { text: tip.clone() }).into())
+        .tooltip(tip)
         .child(glyph)
 }
 
-/// A hairline between groups of buttons, so eight glyphs read as four things.
+/// A hairline between groups of buttons.
 fn separator(theme: &Theme) -> Div {
-    div().w(px(1.)).h(px(14.)).mx_1().flex_shrink_0().bg(theme.border)
-}
-
-/// The label shown on hovering a toolbar button.
-pub(crate) struct Tip {
-    pub(crate) text: SharedString,
-}
-
-impl Render for Tip {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        div()
-            .px_2()
-            .py_0p5()
-            .rounded_md()
-            .bg(theme.elevated)
-            .border_1()
-            .border_color(theme.border)
-            .text_size(theme.small_text_size)
-            .text_color(theme.text)
-            .child(self.text.clone())
-    }
+    div().w(px(1.)).h(px(20.)).mx_1().flex_shrink_0().bg(theme.border)
 }
 
 #[cfg(test)]
