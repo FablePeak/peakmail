@@ -5,6 +5,18 @@ A section here for a version, if there is one, is its release notes;
 notes are the commit subjects since the last tag. Write for someone who has the
 app and not the source: what changed for them, not which files moved.
 
+## 0.4.1
+
+**Gmail keeps up within seconds.** Mail that arrives, and what you read, archive, move,
+star or delete in Gmail or on your phone, shows in PeakMail a few seconds later, in
+every folder. It used to take up to half a minute in the inbox and two minutes
+elsewhere.
+
+PeakMail now asks Google every two seconds whether anything has changed, and every ten
+when no window of it is showing. There is nothing to set up: the sign-in you have is enough. If
+Google cannot be asked, or you use an app password, mail arrives the way it did before.
+Outlook and other accounts work as they did.
+
 ## 0.4.0
 
 **Letters look the way they were sent.** Newsletters, receipts and notices keep their
