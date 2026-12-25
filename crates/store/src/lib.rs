@@ -2007,6 +2007,25 @@ impl Store {
         Ok(changed)
     }
 
+    /// The folders any of these messages are in, by Gmail's ids for them.
+    pub fn mailboxes_with(
+        &self,
+        account: AccountId,
+        gm_msgids: &std::collections::HashSet<u64>,
+    ) -> Result<std::collections::HashSet<MailboxId>> {
+        let this = self.lock();
+        let mut stmt = this.conn.prepare_cached(
+            "SELECT DISTINCT mailbox_id FROM messages WHERE account_id = ?1 AND gm_msgid = ?2",
+        )?;
+        let mut found = std::collections::HashSet::new();
+        for &id in gm_msgids {
+            for mailbox in stmt.query_map(params![account.0, id as i64], |r| r.get(0))? {
+                found.insert(MailboxId(mailbox?));
+            }
+        }
+        Ok(found)
+    }
+
     /// The last of the server's numbered changes (`HIGHESTMODSEQ`, RFC 7162)
     /// this copy of a folder has, or `None` when it has to be compared whole.
     pub fn followed_to(&self, mailbox: MailboxId) -> Result<Option<u64>> {

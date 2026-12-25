@@ -32,7 +32,7 @@ pub use list::{ListHandle, ScrollStrategy, VirtualList, virtual_list, virtual_li
 pub use scrollbar::set_scrollbar_color;
 pub use window::{
     Place, Render, Window, WindowHandle, WindowId, WindowSpec, activate_context, open_window, pane, region,
-    Surroundings, on_surroundings, repaint_title_bars,
+    Surroundings, any_showing, on_surroundings, repaint_title_bars,
 };
 
 pub use nsh_core::color::{Hsla, Rgba, rgb, rgba, transparent_black};

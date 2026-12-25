@@ -5038,6 +5038,7 @@ impl Workspace {
                             // is gone — which is the app shutting down.
                             let _ = tx.try_send(event);
                         },
+                        crate::ui::any_showing,
                         move |after| {
                             let executor = executor.clone();
                             Box::pin(async move { executor.timer(after).await })

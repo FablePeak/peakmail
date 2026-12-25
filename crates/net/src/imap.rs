@@ -29,7 +29,7 @@ use async_imap::types::{Fetch, Flag};
 use futures::Stream;
 use peakmail_store::{Copied, IncomingMessage, MessageOrigin, Store};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::config::{AccountConfig, Auth, Credentials, MAX_SYNC_CONNECTIONS, Security};
@@ -871,10 +871,14 @@ impl Follower {
     /// Only the inbox is waited on. What was sent, filed or thrown away on
     /// another device was not here until the next full sync, which is when the
     /// app is next started.
-    pub async fn look_around(&mut self, session: &mut Session) -> Result<Around> {
+    ///
+    /// `starred`: the messages, by Gmail's ids, whose star changed. That is in
+    /// no count, so the folders they are in are looked into all the same.
+    pub async fn look_around(&mut self, session: &mut Session, starred: &HashSet<u64>) -> Result<Around> {
         let mut around = Around { news: News::default(), moved: false, folders_changed: false };
         let Some(account_id) = self.account() else { return Ok(around) };
         let counts = folder_counts(session).await?;
+        let with_starred = self.store.mailboxes_with(account_id, starred)?;
         let here: HashMap<String, peakmail_core::Mailbox> = self
             .store
             .mailboxes()?
@@ -901,7 +905,7 @@ impl Follower {
                 Some(before) => !now.differ(before),
                 None => now.messages == mailbox.total && now.unseen == mailbox.unread,
             };
-            if !same {
+            if !same || with_starred.contains(&mailbox.id) {
                 let folder = Folder { path: path.clone(), role: mailbox.role };
                 around.moved = true;
                 self.visit(session, account_id, &folder, &mut around.news, &mut |_, _| {}).await?;
@@ -1643,6 +1647,11 @@ async fn sync_folder(
             }
             Err(e) => log::warn!("could not empty {}: {e:#}", folder.path),
         }
+        // Nothing is all there is to compare, so this counts as compared: the
+        // first message to be put here is then looked for as any other is.
+        if let Some(now) = status.highest_modseq.filter(|&now| now > 0) {
+            store.set_followed_to(mailbox_id, now)?;
+        }
         *reconciled += settle_moves(store, folder, &moved_here);
         settle_drafts(store, mailbox_id, folder, status.uid_next);
         return Ok(0);
@@ -2186,7 +2195,7 @@ async fn collect_gmail_ids(
 
 /// Whether an account is on Gmail, whose folders are labels: see
 /// [`Store::copy_gmail`].
-fn is_gmail(config: &AccountConfig) -> bool {
+pub(crate) fn is_gmail(config: &AccountConfig) -> bool {
     let host = config.imap_host.to_ascii_lowercase();
     host == "imap.gmail.com" || host == "imap.googlemail.com"
 }

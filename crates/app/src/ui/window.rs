@@ -792,6 +792,43 @@ fn content(id: WindowId, changed: Signal<u64>) -> AnyElement {
     })
 }
 
+/// Whether any of the app's windows can be on the screen: open, and not
+/// minimized. From any thread.
+#[cfg(windows)]
+pub fn any_showing() -> bool {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    };
+
+    unsafe extern "system" fn look(window: HWND, found: LPARAM) -> i32 {
+        // SAFETY: plain calls on a window the enumeration just named, and
+        // `found` is the bool below, which outlives the enumeration.
+        unsafe {
+            let mut owner = 0;
+            GetWindowThreadProcessId(window, &mut owner);
+            let showing =
+                owner == GetCurrentProcessId() && IsWindowVisible(window) != 0 && IsIconic(window) == 0;
+            if showing {
+                *(found as *mut bool) = true;
+            }
+            i32::from(!showing)
+        }
+    }
+    let mut found = false;
+    // SAFETY: see above.
+    unsafe {
+        EnumWindows(Some(look), &raw mut found as LPARAM);
+    }
+    found
+}
+
+#[cfg(not(windows))]
+pub fn any_showing() -> bool {
+    true
+}
+
 /// Has the title bars of the app's windows painted again.
 ///
 /// Windows 10 takes a change between a light and a dark caption but leaves

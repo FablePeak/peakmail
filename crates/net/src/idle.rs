@@ -16,16 +16,20 @@
 //!   watcher that gives up the first time the socket drops is a watcher that
 //!   works until you close the lid.
 //!
+//! Gmail is late to speak, and there its API is asked as well; see
+//! [`crate::gmail`].
+//!
 //! So this is a loop that reconnects, backs off when it cannot, and says what
 //! it is doing rather than failing silently.
 
-use std::{pin::pin, time::Duration};
+use std::{collections::HashSet, pin::pin, time::Duration};
 
 use anyhow::Result;
 use futures::future::{Either, select};
 use peakmail_store::Store;
 
 use crate::config::AccountConfig;
+use crate::gmail::{Bell, Touched};
 use crate::imap::{Arrival, Follower, News, Session, connect_idle_session};
 use crate::stream::within;
 
@@ -123,10 +127,28 @@ pub fn backoff(previous: Option<Duration>) -> Duration {
 ///
 /// Never returns. Every failure becomes a pause and another attempt, because
 /// the alternative is a watcher that quietly stops watching.
+///
+/// `showing` says whether a window of the app can be seen, and with that
+/// whether anybody is waiting.
 pub async fn watch(
     config: AccountConfig,
     store: Store,
+    on_event: impl FnMut(WatchEvent),
+    showing: impl Fn() -> bool,
+    sleep: impl Fn(Duration) -> futures::future::BoxFuture<'static, ()>,
+) {
+    let bell = Bell::of(&config);
+    watch_with(config, store, bell, on_event, showing, sleep).await;
+}
+
+/// The same with a bell of the caller's, for the tests.
+#[doc(hidden)]
+pub async fn watch_with(
+    config: AccountConfig,
+    store: Store,
+    mut bell: Option<Bell>,
     mut on_event: impl FnMut(WatchEvent),
+    showing: impl Fn() -> bool,
     sleep: impl Fn(Duration) -> futures::future::BoxFuture<'static, ()>,
 ) {
     let mut waited: Option<Duration> = None;
@@ -136,7 +158,7 @@ pub async fn watch(
 
     loop {
         let began = std::time::Instant::now();
-        match watch_once(&config, &mut follower, missed, &mut on_event, &sleep).await {
+        match watch_once(&config, &mut follower, &mut bell, missed, &mut on_event, &showing, &sleep).await {
             // A clean return means the loop inside stopped for a reason it
             // has already reported; go straight back to connecting.
             Ok(()) => waited = None,
@@ -179,12 +201,18 @@ fn after_failure(error: &anyhow::Error, waited: &mut Option<Duration>) -> WatchE
 async fn watch_once(
     config: &AccountConfig,
     follower: &mut Follower,
+    bell: &mut Option<Bell>,
     missed: bool,
     on_event: &mut impl FnMut(WatchEvent),
+    showing: &impl Fn() -> bool,
     sleep: &impl Fn(Duration) -> futures::future::BoxFuture<'static, ()>,
 ) -> Result<()> {
     let credentials = config.credentials().await?;
-    let mut session = connect_idle_session(config, &credentials, IDLE_SILENCE).await?;
+    let connecting = connect_idle_session(config, &credentials, IDLE_SILENCE);
+    let mut session = match bell {
+        Some(bell) => futures::join!(connecting, bell.begin()).0?,
+        None => connecting.await?,
+    };
 
     // A server that will not say is a server to treat as the lesser of the
     // two: polling works everywhere, and `IDLE` against a server that does
@@ -213,6 +241,9 @@ async fn watch_once(
 
     // Whether the other folders are to be asked about once the inbox is quiet.
     let mut around = missed && lists;
+    // Whether the server spoke of what its API did not. Looked into later: it
+    // is all but always what was told of, and brought here, half a minute ago.
+    let mut doubted = false;
 
     loop {
         let mut handle = session.idle();
@@ -221,14 +252,25 @@ async fn watch_once(
 
         // Said between two waits, and so not to be waited for.
         let mut changed = says_of_mail(std::iter::from_fn(|| beside.try_recv().ok()));
+        let mut touched = None;
         if !changed {
-            let limit = if around { SETTLED } else { IDLE_INTERVAL };
+            let limit = if around || doubted { SETTLED } else { IDLE_INTERVAL };
             // By a clock of its own: the client's starts over whenever the
             // server says that it is still there.
             let (wait, _interrupt) = handle.wait_with_timeout(IDLE_SILENCE);
-            changed = match select(pin!(wait), sleep(limit)).await {
+            let rung = async {
+                match bell {
+                    Some(bell) => bell.rings(showing, sleep).await,
+                    None => std::future::pending().await,
+                }
+            };
+            changed = match select(pin!(wait), select(sleep(limit), pin!(rung))).await {
                 // The re-issue RFC 2177 asks for.
-                Either::Right(_) => false,
+                Either::Right((Either::Left(_), _)) => false,
+                Either::Right((Either::Right((what, _)), _)) => {
+                    touched = Some(what);
+                    false
+                }
                 Either::Left((outcome, _)) => match outcome? {
                     async_imap::extensions::idle::IdleResponse::NewData(_) => true,
                     async_imap::extensions::idle::IdleResponse::Timeout => false,
@@ -243,26 +285,63 @@ async fn watch_once(
         }
         session = within(DONE_TIMEOUT, config.imap_host.trim(), async { Ok(handle.done().await?) }).await?;
 
-        if changed {
+        if changed && let Some(bell) = bell {
+            touched = bell.ask().await;
+            if touched.is_none() && bell.answers() {
+                while beside.try_recv().is_ok() {}
+                doubted = true;
+                continue;
+            }
+        }
+
+        if let Some(Touched { inbox, starred }) = touched {
+            while beside.try_recv().is_ok() {}
+            if inbox || !lists {
+                catch_up(follower, &mut session, true, on_event).await?;
+            }
+            around = false;
+            if lists {
+                look_around(follower, &mut session, &starred, on_event).await?;
+            }
+        } else if changed {
             // All that was said so far is in the answer to come.
             while beside.try_recv().is_ok() {}
             catch_up(follower, &mut session, true, on_event).await?;
             around = lists;
-        } else if lists {
-            around = false;
-            let found = follower.look_around(&mut session).await?;
-            // Nothing new as well: it says that the server no longer keeps
-            // its answers back.
-            on_event(WatchEvent::Caught(found.news));
-            if found.folders_changed {
-                on_event(WatchEvent::FoldersChanged);
-            }
-            if found.moved {
+        } else {
+            if std::mem::take(&mut doubted) {
                 while beside.try_recv().is_ok() {}
                 catch_up(follower, &mut session, false, on_event).await?;
             }
+            around = false;
+            if lists {
+                look_around(follower, &mut session, &HashSet::new(), on_event).await?;
+            }
         }
     }
+}
+
+/// Asks after every other folder, and looks into those that changed and those
+/// with one of the `starred` messages in them. The inbox is selected after.
+async fn look_around(
+    follower: &mut Follower,
+    session: &mut Session,
+    starred: &HashSet<u64>,
+    on_event: &mut impl FnMut(WatchEvent),
+) -> Result<()> {
+    let found = follower.look_around(session, starred).await?;
+    // Nothing new as well: it says that the server no longer keeps its answers
+    // back.
+    on_event(WatchEvent::Caught(found.news));
+    if found.folders_changed {
+        on_event(WatchEvent::FoldersChanged);
+    }
+    if found.moved {
+        let beside = session.unsolicited_responses.clone();
+        while beside.try_recv().is_ok() {}
+        catch_up(follower, session, false, on_event).await?;
+    }
+    Ok(())
 }
 
 /// Selects the inbox and brings what is new in it. `changed`: the server spoke

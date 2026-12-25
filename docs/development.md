@@ -401,6 +401,14 @@ now, so nothing stands in front of it but the agent itself.
 
 - **An HTML message is written as text**, with the same marks for bold, lists
   and links.
+- **Gmail is asked, not only waited for.** `IDLE` on Gmail speaks twenty to
+  thirty seconds late, and only of the inbox. So `crates/net/src/gmail.rs` also
+  asks the Gmail API what has changed since a point it remembers: every 2
+  seconds while a window is showing, every 10 while none is, over one
+  connection that stays open. That is only the signal; the watcher in `idle.rs`
+  fetches over IMAP as before. An account that signed in with an app password,
+  or whose Google Cloud project has the Gmail API off, is left with `IDLE` and
+  a look at the other folders every two minutes, as is any other server.
 - **Changes made elsewhere arrive with a sync.** Each sync of a folder asks for
   the flags of the messages already here, so one read, archived or deleted on
   your phone is marked or removed here too. A change made here that has not

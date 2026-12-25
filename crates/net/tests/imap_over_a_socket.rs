@@ -130,12 +130,13 @@ impl FakeServer {
                              {tag} OK done\r\n"
                         ),
                         "SELECT" => format!(
-                            "* 3 EXISTS\r\n\
+                            "* {held} EXISTS\r\n\
                              * 0 RECENT\r\n\
                              * FLAGS (\\Seen \\Deleted)\r\n\
                              * OK [UIDVALIDITY 1] ok\r\n\
                              * OK [UIDNEXT {next}] ok\r\n\
                              {numbered}{tag} OK [READ-WRITE] selected{slowly}\r\n",
+                            held = if capabilities.contains("X-EMPTY") { 0 } else { 3 },
                             next = if capabilities.contains("X-NOTHING-NEW") { 12 } else { 100 },
                             // What Gmail adds to every answer it holds back.
                             slowly = if capabilities.contains("X-SLOWLY") { " [THROTTLED]" } else { "" },
@@ -957,6 +958,7 @@ fn a_watcher_idles_and_reports_what_the_server_pushes() {
             account,
             Store::in_memory().unwrap(),
             move |event| recorder.lock().unwrap().push(format!("{event:?}")),
+            || true,
             |_| Box::pin(async { smol::Timer::after(TICK).await; }),
         );
 
@@ -997,6 +999,7 @@ fn watched(server: &FakeServer, store: &Store) -> Vec<peakmail_net::WatchEvent> 
             account,
             store,
             move |event| recorder.lock().unwrap().push(event),
+            || true,
             |_| Box::pin(async { smol::Timer::after(TICK).await; }),
         );
         futures::future::select(Box::pin(watching), smol::Timer::after(std::time::Duration::from_secs(1))).await;
@@ -1045,6 +1048,140 @@ fn what_another_device_filed_is_fetched_while_the_inbox_is_quiet() {
     assert_eq!(commands[last], "SELECT \"INBOX\"");
 }
 
+/// A Gmail API that says where the account is, gives each of `changes` as the
+/// answer to one question, and after that has nothing new. How often it was
+/// asked for changes.
+fn gmail_api(changes: Vec<&'static str>) -> (u16, Arc<Mutex<usize>>) {
+    use futures::StreamExt;
+
+    let listener = smol::block_on(smol::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let asked = Arc::new(Mutex::new(0));
+    let count = asked.clone();
+    std::thread::spawn(move || {
+        smol::block_on(async move {
+            let mut changes = changes.into_iter();
+            while let Ok((socket, _)) = listener.accept().await {
+                let mut writer = socket.clone();
+                let mut lines = BufReader::new(socket).lines();
+                while let Some(Ok(line)) = lines.next().await {
+                    if !line.starts_with("GET ") {
+                        continue;
+                    }
+                    let body = match line.contains("/history?") {
+                        true => {
+                            *count.lock().unwrap() += 1;
+                            changes.next().map_or("{}".into(), |change| {
+                                format!("{{\"historyId\":\"8\",\"history\":[{change}]}}")
+                            })
+                        }
+                        false => "{\"historyId\":\"7\"}".to_string(),
+                    };
+                    let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                    if writer.write_all(reply.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+    });
+    (port, asked)
+}
+
+/// Watches an account with that API, two hundred times as fast as in life.
+fn watched_with_api(server: &FakeServer, store: &Store, api: u16) -> Vec<peakmail_net::WatchEvent> {
+    let (account, store) = (account_at(server.port), store.clone());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorder = seen.clone();
+    smol::block_on(async move {
+        let watching = peakmail_net::watch_with(
+            account,
+            store,
+            Some(peakmail_net::gmail::Bell::at_loopback(api)),
+            move |event| recorder.lock().unwrap().push(event),
+            || true,
+            |after| Box::pin(async move { smol::Timer::after(after / 200).await; }),
+        );
+        futures::future::select(Box::pin(watching), smol::Timer::after(std::time::Duration::from_millis(450))).await;
+    });
+    seen.lock().unwrap().clone()
+}
+
+#[test]
+fn what_gmails_api_tells_of_is_fetched_though_the_mailbox_says_nothing() {
+    // The first look, before anything is told of, finds the message in the
+    // inbox as well: this is about the other folder.
+    let server = FakeServer::start(" IDLE X-QUIET LIST-STATUS NEWMAIL CONDSTORE X-AT-700");
+    let (store, account, inbox, _) = store();
+    let archive = store.upsert_mailbox(account, "Archive", MailboxRole::Archive).unwrap();
+    store.set_followed_to(inbox, 700).unwrap();
+    store.set_followed_to(archive, 700).unwrap();
+
+    // Filed, and so nothing of the inbox's.
+    let (api, asked) = gmail_api(vec![r#"{"messagesAdded":[{"message":{"labelIds":["Label_1"]}}]}"#]);
+    let events = watched_with_api(&server, &store, api);
+    assert_eq!(store.max_uid(archive).unwrap(), 12, "sooner than the look every two minutes: {events:?}");
+    assert!(*asked.lock().unwrap() > 3, "and it goes on asking");
+    let commands = server.commands();
+    assert_eq!(commands.iter().filter(|c| c.starts_with("LIST")).count(), 1, "once for one change: {commands:?}");
+}
+
+#[test]
+fn an_empty_folder_counts_as_compared_so_that_its_first_message_is_noticed() {
+    let server = FakeServer::start(" X-EMPTY CONDSTORE X-AT-700");
+    let (store, account, _, _) = store();
+    let archive = store.upsert_mailbox(account, "Archive", MailboxRole::Archive).unwrap();
+    assert_eq!(store.followed_to(archive).unwrap(), None);
+    smol::block_on(peakmail_net::sync_account(
+        store.clone(),
+        account_at(server.port),
+        peakmail_net::SyncMode::Everything,
+        |_| {},
+    ))
+    .expect("a sync");
+    assert_eq!(store.followed_to(archive).unwrap(), Some(700), "{:?}", server.commands());
+}
+
+#[test]
+fn a_star_set_elsewhere_reaches_every_folder_the_message_is_in() {
+    let server = FakeServer::start(" IDLE X-QUIET LIST-STATUS CONDSTORE X-AT-900");
+    let (store, account, _, _) = store();
+    let archive = store.upsert_mailbox(account, "Archive", MailboxRole::Archive).unwrap();
+    let mail = IncomingMessage {
+        account_id: account,
+        mailbox_id: archive,
+        uid: Some(10),
+        flags: Flags(Flags::SEEN),
+        gm_msgid: Some(0x1a),
+        rfc_message_id: "<star@example.com>".into(),
+        ..Default::default()
+    };
+    let id = store.ingest(&[mail]).unwrap()[0].id;
+    store.set_followed_to(archive, 700).unwrap();
+
+    let (api, _) = gmail_api(vec![
+        r#"{"labelsAdded":[{"labelIds":["STARRED"],"message":{"id":"1a","labelIds":["STARRED"]}}]}"#,
+    ]);
+    watched_with_api(&server, &store, api);
+    let commands = server.commands();
+    assert!(commands.iter().any(|c| c.contains("CHANGEDSINCE 700")), "{commands:?}");
+    assert!(store.envelope(id).unwrap().unwrap().flags.is_flagged(), "{commands:?}");
+}
+
+#[test]
+fn what_the_mailbox_says_late_is_not_looked_into_twice() {
+    // This server speaks every time it is asked to wait, about nothing the API
+    // knows of.
+    let server = FakeServer::start(" IDLE LIST-STATUS X-NOTHING-NEW CONDSTORE X-AT-700");
+    let (store, _, inbox, _) = store();
+    store.set_followed_to(inbox, 700).unwrap();
+    let (api, asked) = gmail_api(Vec::new());
+    watched_with_api(&server, &store, api);
+    let commands = server.commands();
+    assert!(*asked.lock().unwrap() > 1, "it was asked instead");
+    assert_eq!(commands.iter().filter(|c| c.starts_with("SELECT")).count(), 1, "{commands:?}");
+}
+
 #[test]
 fn a_server_without_idle_is_polled_instead_of_being_asked_to_idle() {
     // Issuing IDLE at a server that never offered it fails every twenty-five
@@ -1065,6 +1202,7 @@ fn a_server_without_idle_is_polled_instead_of_being_asked_to_idle() {
             // yield: a sleep that is ready immediately never gives the
             // executor a chance to fire the deadline below, and the test
             // spins for ever instead of failing.
+            || true,
             |_| Box::pin(async { smol::Timer::after(TICK).await; }),
         );
         let deadline = smol::Timer::after(std::time::Duration::from_secs(5));

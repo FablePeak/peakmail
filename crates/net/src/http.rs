@@ -5,7 +5,9 @@
 //! second TLS stack and a second async runtime into a crate that already has
 //! one of each, so this does the small specific thing instead.
 //!
-//! It is deliberately not a web client: no keep-alive, no cookies, no cache.
+//! It is deliberately not a web client: no cookies, no cache, and no
+//! keep-alive outside of [`Line`], for the one server that is asked something
+//! every few seconds.
 //! It does decode chunked transfer, because asking for `Connection: close`
 //! does not stop a server from chunking — Google's token endpoint sends
 //! `Transfer-Encoding: chunked` regardless, and reading its body as-is leaves
@@ -328,6 +330,7 @@ fn build_head(
     url: &Url,
     headers: &[(String, String)],
     body_len: usize,
+    connection: &str,
 ) -> Result<String> {
     let method = method.trim().to_ascii_uppercase();
     if method.is_empty() || !method.bytes().all(|b| b.is_ascii_alphabetic()) {
@@ -339,7 +342,7 @@ fn build_head(
          Host: {host}\r\n\
          User-Agent: peakmail/{version}\r\n\
          Accept-Encoding: identity\r\n\
-         Connection: close\r\n",
+         Connection: {connection}\r\n",
         target = url.target,
         host = url.host,
         version = env!("CARGO_PKG_VERSION"),
@@ -384,7 +387,7 @@ pub async fn request(
 ) -> Result<Reply> {
     let url = Url::parse(url)?;
     let body = body.unwrap_or_default();
-    let head = build_head(method, &url, headers, body.len())?;
+    let head = build_head(method, &url, headers, body.len(), "close")?;
 
     let security = if url.secure { Security::Tls } else { Security::Plaintext };
     let mut stream = Stream::connect(&url.host, url.port, security).await?;
@@ -421,6 +424,103 @@ pub async fn request(
     let (head, _) = split_head(&raw).context("the response had no header/body separator")?;
 
     Ok(Reply { status: parsed.status, headers: headers_of(&String::from_utf8_lossy(head)), body: parsed.body })
+}
+
+/// A connection that stays open from one question to the next.
+///
+/// For a server that is asked something small every few seconds, where a new
+/// connection each time would be nearly all of the work.
+pub struct Line {
+    stream: Stream,
+    url: Url,
+    open: bool,
+}
+
+impl Line {
+    pub async fn open(host: &str, port: u16, security: Security) -> Result<Self> {
+        let url = Url { host: host.into(), port, target: String::new(), secure: security == Security::Tls };
+        Ok(Self { stream: Stream::connect(host, port, security).await?, url, open: true })
+    }
+
+    /// Whether another question can go over it.
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Asks for `target`, a path and query. Redirects are not followed.
+    pub async fn get(
+        &mut self,
+        target: &str,
+        headers: &[(String, String)],
+        max_bytes: usize,
+    ) -> Result<Reply> {
+        self.url.target = target.into();
+        let head = build_head("GET", &self.url, headers, 0, "keep-alive")?;
+        let host = &self.url.host;
+        // Until the answer has been read to its end.
+        self.open = false;
+        self.stream.write_all(head.as_bytes()).await.with_context(|| format!("requesting {host}"))?;
+        self.stream.flush().await.with_context(|| format!("requesting {host}"))?;
+
+        let mut raw = Vec::new();
+        let mut buffer = [0u8; 16 * 1024];
+        let whole = loop {
+            if whole_answer(&raw)? {
+                break true;
+            }
+            let read = self.stream.read(&mut buffer).await.with_context(|| format!("reading from {host}"))?;
+            if read == 0 {
+                break false;
+            }
+            raw.extend_from_slice(&buffer[..read]);
+            if raw.len() > max_bytes + MAX_HEADER_BYTES {
+                bail!("the response is larger than {max_bytes} bytes");
+            }
+        };
+
+        let (head, _) = split_head(&raw).context("the connection closed before an answer")?;
+        let head = String::from_utf8_lossy(head);
+        let measured = header(&head, "content-length").is_some() || header(&head, "transfer-encoding").is_some();
+        if !whole && measured {
+            bail!("the connection closed in the middle of an answer");
+        }
+        let closes = header(&head, "connection").is_some_and(|value| value.eq_ignore_ascii_case("close"));
+        self.open = whole && !closes;
+
+        let parsed = parse_binary(&raw, max_bytes)?;
+        Ok(Reply { status: parsed.status, headers: headers_of(&head), body: parsed.body })
+    }
+}
+
+/// Whether all of an answer has arrived, going by what it says of its length.
+/// One that says nothing ends where the connection does.
+fn whole_answer(raw: &[u8]) -> Result<bool> {
+    let Some((head, body)) = split_head(raw) else { return Ok(false) };
+    let head = String::from_utf8_lossy(head);
+
+    if header(&head, "transfer-encoding").is_some_and(|value| value.to_ascii_lowercase().contains("chunked")) {
+        let mut rest = body;
+        loop {
+            let Some(end) = find(rest, b"\r\n") else { return Ok(false) };
+            let length = std::str::from_utf8(&rest[..end]).unwrap_or_default();
+            let length = length.split(';').next().unwrap_or_default().trim();
+            let length = usize::from_str_radix(length, 16)
+                .with_context(|| format!("unreadable chunk length: {length:?}"))?;
+            rest = &rest[end + 2..];
+            if length == 0 {
+                // Whatever trails it, up to an empty line.
+                return Ok(rest.starts_with(b"\r\n") || find(rest, b"\r\n\r\n").is_some());
+            }
+            match length.checked_add(2).and_then(|all| rest.get(all..)) {
+                Some(after) => rest = after,
+                None => return Ok(false),
+            }
+        }
+    }
+    Ok(match header(&head, "content-length") {
+        Some(length) => body.len() >= length.parse::<usize>().context("unreadable content length")?,
+        None => false,
+    })
 }
 
 /// Every header on a response, in the order they arrived.
@@ -844,7 +944,7 @@ mod tests {
             ("content-type".to_string(), "application/json".to_string()),
         ];
 
-        let head = build_head("post", &url, &headers, 17).unwrap();
+        let head = build_head("post", &url, &headers, 17, "close").unwrap();
 
         assert!(head.starts_with("POST /v1/thing HTTP/1.1\r\n"), "{head:?}");
         assert!(head.contains("\r\nHost: api.example.com\r\n"), "{head:?}");
@@ -862,13 +962,13 @@ mod tests {
             "x-thing".to_string(),
             "fine\r\nX-Injected: not fine".to_string(),
         )];
-        assert!(build_head("POST", &url, &smuggled, 0).is_err());
+        assert!(build_head("POST", &url, &smuggled, 0, "close").is_err());
 
         let in_the_name = vec![("bad\r\nname".to_string(), "value".to_string())];
-        assert!(build_head("POST", &url, &in_the_name, 0).is_err());
+        assert!(build_head("POST", &url, &in_the_name, 0, "close").is_err());
 
         let with_a_colon = vec![("x:thing".to_string(), "value".to_string())];
-        assert!(build_head("POST", &url, &with_a_colon, 0).is_err());
+        assert!(build_head("POST", &url, &with_a_colon, 0, "close").is_err());
     }
 
     #[test]
@@ -880,18 +980,39 @@ mod tests {
 
         for reserved in ["Host", "content-length", "Connection", "Transfer-Encoding"] {
             let headers = vec![(reserved.to_string(), "something".to_string())];
-            let why = build_head("POST", &url, &headers, 0).unwrap_err().to_string();
+            let why = build_head("POST", &url, &headers, 0, "close").unwrap_err().to_string();
             assert!(why.contains(reserved), "{reserved} was allowed through: {why}");
         }
+    }
+
+    /// Read too short and the rest is taken for the next answer; too long, and
+    /// it waits for something that never comes.
+    #[test]
+    fn an_answer_on_an_open_connection_ends_where_it_says() {
+        for answer in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhe\r\n3;x=1\r\nllo\r\n0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Trail: 1\r\n\r\n",
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+        ] {
+            for cut in 0..answer.len() {
+                assert!(!whole_answer(&answer.as_bytes()[..cut]).unwrap(), "{:?}", &answer[..cut]);
+            }
+            assert!(whole_answer(answer.as_bytes()).unwrap(), "{answer:?}");
+        }
+        let odd = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n";
+        assert!(whole_answer(odd.as_bytes()).is_err());
+        let huge = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n";
+        assert!(!whole_answer(huge.as_bytes()).unwrap());
     }
 
     #[test]
     fn a_method_that_is_not_one_is_refused() {
         let url = Url::parse("https://api.example.com/").unwrap();
-        assert!(build_head("GET /other HTTP/1.1", &url, &[], 0).is_err());
-        assert!(build_head("", &url, &[], 0).is_err());
+        assert!(build_head("GET /other HTTP/1.1", &url, &[], 0, "close").is_err());
+        assert!(build_head("", &url, &[], 0, "close").is_err());
         // And an ordinary one, spelled however it arrived.
-        assert!(build_head("  get ", &url, &[], 0).unwrap().starts_with("GET /"));
+        assert!(build_head("  get ", &url, &[], 0, "close").unwrap().starts_with("GET /"));
     }
 
     #[test]

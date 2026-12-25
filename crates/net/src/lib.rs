@@ -11,6 +11,7 @@ pub mod compose;
 pub mod config;
 pub mod drafts;
 pub mod encoding;
+pub mod gmail;
 pub mod http;
 pub mod idle;
 pub mod imap;
@@ -30,6 +31,8 @@ pub use imap::{News,
     append_to_folder, backfill, fetch_attachment, fetch_list_unsubscribe, folder_op,
     hierarchy_delimiter, is_login_refused, push_account, sync_account,
 };
+#[doc(hidden)]
+pub use idle::watch_with;
 pub use idle::{WatchEvent, watch};
 pub use oauth::{ClientCredentials, Issuer};
 pub use outbox::PushReport;
