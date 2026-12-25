@@ -13,7 +13,7 @@
 use crate::ui::prelude::*;
 use crate::ui::{
     AnyElement, App, ClickEvent, Context, Div, FontWeight, Hsla, ListHandle, MouseButton,
-    MouseDownEvent, SharedString, StyleRefinement, WeakEntity, Window, div, px, region, svg,
+    MouseDownEvent, SharedString, StyleRefinement, WeakEntity, Window, boxed_words, div, px, region, svg,
     virtual_list_by_key,
 };
 use crate::ui::{pane, panes};
@@ -1246,6 +1246,32 @@ fn slim_widths(columns: &Columns, list_width: f32) -> (f32, f32) {
     }
 }
 
+/// The gap between a detail row's subject and what follows it.
+const SUBJECT_GAP: f32 = 6.;
+/// Room for one arrow of [`reply_mark`].
+const MARK_WIDTH: f32 = 14.;
+
+/// Room for a date as [`dates::row`] writes it, in type of `size`.
+///
+/// By the shape of the date and not by its digits, so that the rows of one
+/// stretch of the list agree and a cell keeps its width while they go by. Each
+/// is a little more than the widest date of that shape takes in semibold.
+fn date_width(date: &str, size: f32) -> f32 {
+    let (letters, words) = (date.contains(char::is_alphabetic), date.split(' ').count());
+    let ems = match (letters, date.contains(':'), words) {
+        // "12:28 PM"
+        (_, true, ..=2) => 5.,
+        // "Wed 12:28 PM"
+        (_, true, _) => 7.4,
+        // "Wed Nov 26", and "T2 26/10"
+        (true, false, 3..) => 6.4,
+        (true, false, _) => 5.,
+        // "12/16/25"
+        (false, ..) => 4.8,
+    };
+    (ems * size).ceil()
+}
+
 /// Avatar, then three lines: who; what, with when; and a glance at the body.
 #[allow(clippy::too_many_arguments)]
 fn detail_row(
@@ -1273,6 +1299,31 @@ fn detail_row(
     };
     let quiet = if selected { theme.preview_selected } else { theme.preview };
 
+    // Every width is worked out here instead of left to the words, so that a
+    // cell taking another message is not measured and laid out again: that
+    // was most of what dragging the scroll bar cost.
+    let mark = reply_mark(envelope.flags);
+    let beside: f32 = [
+        mark.map_or(0., |m| m.chars().count() as f32 * MARK_WIDTH),
+        if envelope.has_attachments { 12. } else { 0. },
+        if envelope.flags.is_flagged() { 12. } else { 0. },
+    ]
+    .iter()
+    .filter(|width| **width > 0.)
+    .map(|width| width + 8.)
+    .sum();
+    let date = dates::row(envelope.date, now, local_offset(envelope.date));
+    let date_width = date_width(&date, theme.small_text_size.0);
+    let subject_width = (text_width - date_width - 2. * SUBJECT_GAP).max(0.);
+    let count = conversation_count(envelope, theme);
+    // What follows the subject stands right after its last word, which only
+    // measuring it can place.
+    let subject = if count.is_none() && marks.is_empty() {
+        boxed_words(subject(envelope), px(subject_width), 1).into_any_element()
+    } else {
+        one_line(div()).flex_shrink().child(subject(envelope)).into_any_element()
+    };
+
     row.items_center()
         .children(ticked.then(|| {
             lead().child(tick_box(true, theme.accent, theme.text_on_accent, theme.text_muted))
@@ -1289,7 +1340,9 @@ fn detail_row(
                 .text_size(theme.small_text_size)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(letters)
-                .child(initials(first))
+                .child(
+                    boxed_words(initials(first), px(tokens::AVATAR), 1).text_center(),
+                )
         }))
         .child(
             div()
@@ -1305,12 +1358,18 @@ fn detail_row(
                         .items_center()
                         .gap_2()
                         .child(
-                            one_line(div().flex_1())
-                                .text_color(theme.text)
-                                .font_weight(weight)
-                                .child(senders(envelope)),
+                            boxed_words(
+                                senders(envelope),
+                                px((text_width - beside).max(0.)),
+                                1,
+                            )
+                            .text_color(theme.text)
+                            .font_weight(weight),
                         )
-                        .children(reply_markers(envelope, theme))
+                        .children(mark.map(|mark| {
+                            let width = mark.chars().count() as f32 * MARK_WIDTH;
+                            boxed_words(mark, px(width), 1).text_color(theme.preview)
+                        }))
                         .children(envelope.has_attachments.then(|| {
                             svg()
                                 .path(crate::icons::PAPERCLIP)
@@ -1330,31 +1389,26 @@ fn detail_row(
                         .gap_1p5()
                         .text_color(marked)
                         .font_weight(weight)
-                        .child(one_line(div()).flex_shrink().child(subject(envelope)))
-                        .children(conversation_count(envelope, theme))
+                        .child(subject)
+                        .children(count)
                         .children(marks)
                         .child(div().flex_1())
                         .child(
-                            div()
-                                .flex_shrink_0()
+                            boxed_words(date, px(date_width), 1)
+                                .text_right()
                                 .text_size(theme.small_text_size)
-                                .text_color(if unread { marked } else { quiet })
-                                .child(SharedString::from(dates::row(
-                                    envelope.date,
-                                    now,
-                                    local_offset(envelope.date),
-                                ))),
+                                .text_color(if unread { marked } else { quiet }),
                         ),
                 )
                 // Line three: the preview computed once, at ingest.
                 .children((preview.lines() > 0).then(|| {
-                    div()
-                        .w_full()
-                        .overflow_hidden()
-                        .line_clamp(preview.lines() as u32)
-                        .text_size(theme.small_text_size)
-                        .text_color(quiet)
-                        .child(SharedString::from(envelope.snippet.clone()))
+                    boxed_words(
+                        envelope.snippet.clone(),
+                        px(text_width),
+                        preview.lines() as u32,
+                    )
+                    .text_size(theme.small_text_size)
+                    .text_color(quiet)
                 })),
         )
 }

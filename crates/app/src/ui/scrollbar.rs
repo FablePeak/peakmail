@@ -10,6 +10,8 @@
 //! This one asks for the scroll from where the rows are made, and the place
 //! and its rows reach the screen together.
 
+use std::cell::Cell;
+
 use nsh_base::{ScrollbarLook, ScrollbarMode, ScrollbarMotion, ScrollbarTheme, set_scrollbar_theme};
 use nsh_core::element::{Style, StyleRefinement, Styled as _};
 use nsh_core::geometry::px;
@@ -19,20 +21,34 @@ use super::Hsla;
 /// Wide enough to catch with the pointer; the thumb in it is thinner.
 const TRACK: f32 = 14.;
 /// Short enough to say where it is in a long list, long enough to take hold of.
-const SHORTEST: f32 = 36.;
+pub(super) const SHORTEST: f32 = 36.;
 /// How long it stays after the last scroll, and how long it then takes to go,
 /// in milliseconds.
-const STAYS: f64 = 700.;
-const FADES: f64 = 300.;
+pub(super) const STAYS: f64 = 700.;
+pub(super) const FADES: f64 = 300.;
+
+thread_local! {
+    static INK: Cell<Option<Hsla>> = const { Cell::new(None) };
+}
+
+/// The colour of a thumb.
+pub(super) fn ink() -> Hsla {
+    INK.get().unwrap_or_else(nsh_core::color::transparent_black)
+}
+
+/// Where a bar lies over what it scrolls.
+pub(super) fn track_style<S: nsh_core::element::Styled>(bar: S) -> S {
+    bar.absolute().top_0().bottom_0().right_0().w(px(TRACK)).p(px(2.))
+}
 
 /// Draws every scroll bar in `ink`, a theme's text color.
 pub fn set_scrollbar_color(ink: Hsla) {
     let mut look = ScrollbarLook::default();
-    look.style = Style::from(
-        StyleRefinement::default().absolute().top_0().bottom_0().right_0().w(px(TRACK)).p(px(2.)),
-    );
+    let ink = ink.opacity(0.45);
+    INK.set(Some(ink));
+    look.style = Style::from(track_style(StyleRefinement::default()));
     look.thumb_class = Some("self-end w-1 rounded-full group-hover:w-2 active:w-2".into());
-    look.thumb_style = Style::from(StyleRefinement::default().bg(ink.opacity(0.45)));
+    look.thumb_style = Style::from(StyleRefinement::default().bg(ink));
 
     let mut motion = ScrollbarMotion::default();
     motion.idle = STAYS;

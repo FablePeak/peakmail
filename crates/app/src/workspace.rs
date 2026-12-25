@@ -125,14 +125,30 @@ pub struct DraggedAccount {
 /// Only moves are recorded. Deleting out of the Trash removes the row and its
 /// body from the store, and no stack can put those back \u{2014} an undo that
 /// silently restores nothing would be worse than no undo at all.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Undoable {
     /// What was moved, phrased for the status bar: a quoted subject, or
     /// `3 messages`.
     pub summary: String,
     /// Each message with the mailbox it came from.
     pub moves: Vec<(MessageId, MailboxId)>,
+    /// What it did to the counts, to be done the other way round.
+    counted: Vec<Counted>,
+    /// The rows it took off the list and which list that was, so that they are
+    /// back at once and not when the folder has been read again.
+    taken: Option<(Listing, Vec<Envelope>)>,
 }
+
+/// One message counted out of a folder and into another.
+#[derive(Debug, Clone, Copy)]
+struct Counted {
+    from: MailboxId,
+    to: MailboxId,
+    unread: bool,
+}
+
+/// What a list is of: where, which messages, and whether by conversation.
+type Listing = (Scope, Query, bool);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Filter {
@@ -340,10 +356,9 @@ pub struct Workspace {
     pub(crate) list_header_lookups: HashSet<MessageId>,
     /// The recount of the folder list that is on its way, if any.
     folder_counts_task: Option<Task<()>>,
-    /// Whether one is already coming, so a burst asks for one rather than one
-    /// each. Counting every message in a quarter-million-message store is not
-    /// something to do per keystroke.
-    folder_counts_pending: bool,
+    /// Whether the folders are being counted; see
+    /// [`Workspace::refresh_folders_async`].
+    folder_counts: FolderCounts,
     /// Drains the five-second window while a sync runs.
     ///
     /// Held rather than detached so that dropping it stops the ticking: the
@@ -519,7 +534,17 @@ pub struct Workspace {
     /// What the list on screen was asked for: scope, query, grouping. A reload
     /// asking for something else is a new list, which `reload` shows a first
     /// page of before the rest.
-    landed_query: Option<(Scope, Query, bool)>,
+    landed_query: Option<Listing>,
+    /// Where the rows on screen are from. Another folder's stay up until those
+    /// of the one just opened are read, and nothing may be done to them then.
+    rows_of: Option<Scope>,
+    /// Changes made here that the store has not finished writing. What is read
+    /// from it meanwhile is how things were.
+    writing: usize,
+    /// Goes up when such a write begins and when it ends.
+    written: u64,
+    /// The list was read across one, and is to be read again after it.
+    reload_owed: bool,
     /// The newest reload's generation, where the query thread can see it. An
     /// interrupt stops the statement a superseded reload is running, not the
     /// reload: without this, one stopped during its first page went straight
@@ -702,7 +727,7 @@ impl Workspace {
             list_header_lookups: HashSet::new(),
             sync_flow_tick: None,
             folder_counts_task: None,
-            folder_counts_pending: false,
+            folder_counts: FolderCounts::Settled,
             filter: Filter::All,
             label_filter: None,
             label_counts: Vec::new(),
@@ -772,6 +797,10 @@ impl Workspace {
             list_queries: QueryWorker::new(),
             list_reader,
             landed_query: None,
+            rows_of: None,
+            writing: 0,
+            written: 0,
+            reload_owed: false,
             newest_reload: Arc::new(AtomicU64::new(0)),
             last_arrival_reload: Instant::now(),
             reload_task: None,
@@ -976,6 +1005,61 @@ impl Workspace {
         }));
     }
 
+    /// Something shown as done is about to be written. [`Self::write_ended`]
+    /// follows, whatever became of it.
+    fn write_begins(&mut self) {
+        self.writing += 1;
+        self.written += 1;
+    }
+
+    fn write_ended(&mut self, cx: &mut Context<Self>) {
+        self.writing = self.writing.saturating_sub(1);
+        self.written += 1;
+        if self.writing == 0 && self.reload_owed {
+            self.reload(cx);
+        }
+        self.refresh_folders_async(cx);
+    }
+
+    /// To be compared with itself once the store has been read: whether what
+    /// was read has everything done here in it. `None` never has.
+    fn as_written(&self) -> Option<u64> {
+        (self.writing == 0).then_some(self.written)
+    }
+
+    fn holds_all(&self, since: Option<u64>) -> bool {
+        since.is_some() && since == self.as_written()
+    }
+
+    fn reload_when_written(&mut self, cx: &mut Context<Self>) {
+        match self.writing {
+            0 => self.reload(cx),
+            _ => self.reload_owed = true,
+        }
+    }
+
+    /// Moves messages between the counts beside the folders, on this frame.
+    /// They are counted properly once the store has them where they are going.
+    fn count(&mut self, moved: &[Counted], cx: &mut Context<Self>) {
+        for &Counted { from, to, unread } in moved {
+            let unread = unread as u32;
+            if let Some(from) = self.mailboxes.iter_mut().find(|m| m.id == from) {
+                from.total = from.total.saturating_sub(1);
+                from.unread = from.unread.saturating_sub(unread);
+            }
+            if let Some(to) = self.mailboxes.iter_mut().find(|m| m.id == to) {
+                to.total += 1;
+                to.unread += unread;
+            }
+        }
+        self.counts_changed(cx);
+    }
+
+    fn counts_changed(&self, cx: &mut Context<Self>) {
+        crate::badge::set(&self.mailboxes);
+        cx.notify_panes(FOLDER_COUNTS);
+    }
+
     /// Reloads the folder list off the UI thread.
     ///
     /// The synchronous [`Workspace::refresh_folders`] is fine in response to a
@@ -996,20 +1080,43 @@ impl Workspace {
         // each time would never fire at all while one was running: the folder
         // list would sit frozen for the whole sync, which is the thing that
         // asking on every event was for.
-        if self.folder_counts_pending {
-            return;
+        //
+        // One asked for while the store is already being read is not answered
+        // by what that reads: a message deleted in that moment would stay in
+        // the count until something else asked. It is counted again after.
+        match self.folder_counts {
+            FolderCounts::Settled => self.folder_counts = FolderCounts::Waiting,
+            FolderCounts::Waiting => return,
+            FolderCounts::Reading { .. } => {
+                self.folder_counts = FolderCounts::Reading { again: true };
+                return;
+            }
         }
-        self.folder_counts_pending = true;
 
         self.folder_counts_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(COUNTS_SETTLE).await;
+            let reading = this.update(cx, |this, _| {
+                this.folder_counts = FolderCounts::Reading { again: false };
+                this.as_written()
+            });
+            let Ok(since) = reading else { return };
             let loaded = cx
                 .background_executor()
                 .spawn(async move { (store.accounts(), store.mailboxes()) })
                 .await;
 
             this.update(cx, |this, cx| {
-                this.folder_counts_pending = false;
+                let again = this.folder_counts == FolderCounts::Reading { again: true };
+                this.folder_counts = FolderCounts::Settled;
+                // What is shown already has the changes this was read without,
+                // and would go back to how it was for a moment.
+                let whole = this.holds_all(since);
+                if again || !whole {
+                    this.refresh_folders_async(cx);
+                }
+                if !whole {
+                    return;
+                }
                 if let (Ok(accounts), Ok(mailboxes)) = loaded {
                     // Counts only, or folders that came or went: the list and
                     // the reader care about the second.
@@ -1034,6 +1141,8 @@ impl Workspace {
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
+        self.reload_owed = false;
+        let since = self.as_written();
 
         let store = self.store.clone();
         let scope = self.listed_scope();
@@ -1139,6 +1248,7 @@ impl Workspace {
                         return false;
                     }
                     this.list_landed = true;
+                    this.rows_of = Some(scope);
                     this.replace_rows(page.into(), cx);
                     this.selected = this.chosen
                         .and_then(|id| row_for(&this.envelopes, id))
@@ -1162,7 +1272,18 @@ impl Workspace {
                 if this.generation != generation {
                     return;
                 }
+                // Read before something done here was written, it would bring
+                // back a message just deleted. The same list is better as it
+                // is until it can be read whole; another is shown meanwhile.
+                if !this.holds_all(since) {
+                    this.reload_owed = true;
+                    if this.landed_query.as_ref() == Some(&asked) {
+                        this.reload_when_written(cx);
+                        return;
+                    }
+                }
                 this.list_landed = true;
+                this.rows_of = Some(scope);
 
                 match result {
                     Ok((envelopes, counts, later)) => {
@@ -1208,6 +1329,9 @@ impl Workspace {
                 match asked_is_search {
                     true => cx.notify_panes(OPEN_MESSAGE | panes::LIST),
                     false => cx.notify(),
+                }
+                if this.reload_owed {
+                    this.reload_when_written(cx);
                 }
             })
             .ok();
@@ -1256,7 +1380,14 @@ impl Workspace {
     ///
     /// With nothing marked this is just the cursor's message, which is why
     /// every single-message action works unchanged.
+    ///
+    /// Nothing, while the rows are still those of the folder that was left:
+    /// Delete pressed on the way into the Trash would have deleted the first
+    /// message of the inbox, and for good.
     pub fn selection(&self) -> Vec<MessageId> {
+        if self.rows_of != Some(self.listed_scope()) {
+            return Vec::new();
+        }
         if self.marked.is_empty() {
             return self.selected_envelope().map(|e| e.id).into_iter().collect();
         }
@@ -1671,6 +1802,7 @@ impl Workspace {
         let change = |flags: Flags| Flags((flags.0 | set) & !clear);
         let seen_changes = (set | clear) & Flags::SEEN != 0;
         if let Some(envelope) = self.envelopes.by_id_mut(id) {
+            let was = unread_in(envelope);
             let flags = change(envelope.flags);
             envelope.flags = flags;
             // The row's own summary of the conversation has to move with it,
@@ -1680,6 +1812,11 @@ impl Workspace {
                     true => 0,
                     false => group.ids.len() as u32,
                 };
+            }
+            let now = unread_in(envelope);
+            let folder = envelope.mailbox_id;
+            if now != was && let Some(folder) = self.mailboxes.iter_mut().find(|m| m.id == folder) {
+                folder.unread = (folder.unread + now).saturating_sub(was);
             }
         }
         if let Some(open) = self.open.as_mut().filter(|o| o.envelope.id == id) {
@@ -1716,6 +1853,8 @@ impl Workspace {
     }
 
     fn persist_flags(&mut self, ids: Vec<MessageId>, set: u32, clear: u32, cx: &mut Context<Self>) {
+        self.write_begins();
+        self.counts_changed(cx);
         let store = self.store.clone();
         // After the write, so the unread count in the sidebar agrees with the
         // row that just changed rather than lagging one action behind.
@@ -1731,7 +1870,7 @@ impl Workspace {
                 })
                 .await;
 
-            this.update(cx, |this, cx| this.refresh_folders_async(cx)).ok();
+            this.update(cx, |this, cx| this.write_ended(cx)).ok();
         })
         .detach();
 
@@ -1745,9 +1884,17 @@ impl Workspace {
     /// The cursor is placed by *position* rather than kept on its message:
     /// after archiving what you were looking at, the next message is where
     /// attention already is.
-    fn remove_messages(&mut self, ids: &[MessageId], land: Landing, cx: &mut Context<Self>) {
+    ///
+    /// Returns the rows, unless there are more than a page of them: what puts
+    /// those back is reading the list again.
+    fn remove_messages(
+        &mut self,
+        ids: &[MessageId],
+        land: Landing,
+        cx: &mut Context<Self>,
+    ) -> Vec<Envelope> {
         if ids.is_empty() {
-            return;
+            return Vec::new();
         }
         // A full selection shares the row index. Release that reference
         // before compacting so a delete does not copy the whole map.
@@ -1760,9 +1907,10 @@ impl Workspace {
         if all {
             self.marked = self.envelopes.all_marks();
         }
-        let Some((first_removed, removed)) = removed else { return };
+        let Some((first_removed, mut removed)) = removed else { return Vec::new() };
         if removed.len() > FIRST_PAGE {
-            cx.background_executor().spawn(async move { drop(removed) }).detach();
+            let many = std::mem::take(&mut removed);
+            cx.background_executor().spawn(async move { drop(many) }).detach();
         }
         self.rows_changed();
         if !all {
@@ -1778,7 +1926,7 @@ impl Workspace {
         if let Some(index) = reading.and_then(|id| self.envelopes.position_of(id)) {
             self.selected = index;
             cx.notify();
-            return;
+            return removed;
         }
 
         self.selected = cursor_after_removal(first_removed, self.envelopes.len(), land);
@@ -1794,6 +1942,7 @@ impl Workspace {
         // which is a message the filing chose rather than the reader did.
         self.sync_open_message(Showing::Landed, cx);
         cx.notify();
+        removed
     }
 
     // ---- action handlers ----
@@ -2234,6 +2383,7 @@ impl Workspace {
         let mut writes: Vec<(MessageId, MailboxId)> = Vec::with_capacity(moves.len());
         // Where each message came from, so the move can be taken back.
         let mut origins: Vec<(MessageId, MailboxId)> = Vec::with_capacity(moves.len());
+        let mut counted: Vec<Counted> = Vec::with_capacity(moves.len());
         // Rows this view no longer holds.
         let mut leaving: Vec<MessageId> = Vec::new();
         let mut staying: Vec<(usize, MailboxId)> = Vec::new();
@@ -2251,10 +2401,17 @@ impl Workspace {
                 continue;
             }
             let before = writes.len();
+            // Which of a conversation's messages are the unread ones is not
+            // known here, and makes a difference only if some stay behind.
+            let mut unread = unread_in(envelope);
+            // Asked of the store only where they can be in several folders.
+            // Mail being synced holds it, and this is the thread that draws.
+            let together = members.len() == 1
+                || search.is_none() && matches!(listed, Scope::Mailbox(_));
             for member in &members {
-                let home = match members.len() {
-                    1 => envelope.mailbox_id,
-                    _ => match self.store.mailbox_of(*member) {
+                let home = match together {
+                    true => envelope.mailbox_id,
+                    false => match self.home_of(*member) {
                         Ok(Some(home)) => home,
                         Ok(None) => continue,
                         Err(e) => {
@@ -2266,6 +2423,8 @@ impl Workspace {
                 if home != target
                     && (members.len() == 1 || goes_along(&self.mailboxes, home, target))
                 {
+                    counted.push(Counted { from: home, to: target, unread: unread > 0 });
+                    unread = unread.saturating_sub(1);
                     origins.push((*member, home));
                     writes.push((*member, target));
                 }
@@ -2298,7 +2457,11 @@ impl Workspace {
         for (index, target) in staying {
             self.envelopes.set_mailbox(index, target);
         }
-        self.remove_messages(&leaving, land, cx);
+        let listing = self.landed_query.clone();
+        let rows = self.remove_messages(&leaving, land, cx);
+        let taken = listing.filter(|_| !rows.is_empty()).map(|listing| (listing, rows));
+        self.count(&counted, cx);
+        self.write_begins();
 
         let store = self.store.clone();
         // The counts are refreshed *after* the writes, not alongside them.
@@ -2316,20 +2479,23 @@ impl Workspace {
                 })
                 .await;
 
-            this.update(cx, |this, cx| {
-                this.refresh_folders_async(cx);
-                cx.notify();
-            })
-            .ok();
+            this.update(cx, |this, cx| this.write_ended(cx)).ok();
         })
         .detach();
 
         self.schedule_push(cx);
         let summary = summarize(&last_subject, moved);
         self.status = format!("{verb} {summary}");
-        self.push_undo(Undoable { summary, moves: origins });
+        self.push_undo(Undoable { summary, moves: origins, counted, taken });
         self.raise_toast(self.status.clone(), true, cx);
         cx.notify();
+    }
+
+    fn home_of(&self, message: MessageId) -> anyhow::Result<Option<MailboxId>> {
+        self.list_reader
+            .as_ref()
+            .and_then(|reader| reader.mailbox_of(message))
+            .unwrap_or_else(|| self.store.mailbox_of(message))
     }
 
     /// The drop half of drag and drop: messages onto a folder in the sidebar.
@@ -2433,6 +2599,14 @@ impl Workspace {
         let said = trf("Put {what} back", &[("what", &entry.summary)]);
         self.set_sticky_status(said.clone());
         self.raise_toast(said, false, cx);
+        self.show_undone(&entry.moves, entry.taken, cx);
+        let back: Vec<Counted> = entry
+            .counted
+            .iter()
+            .map(|&Counted { from, to, unread }| Counted { from: to, to: from, unread })
+            .collect();
+        self.count(&back, cx);
+        self.write_begins();
         cx.notify();
 
         let store = self.store.clone();
@@ -2451,14 +2625,47 @@ impl Workspace {
 
             this.update(cx, |this, cx| {
                 // Where the messages belong now depends on which folder you
-                // are standing in, so re-query rather than guess.
-                this.reload(cx);
-                this.refresh_folders_async(cx);
+                // are standing in: what was shown is a good guess, and this is
+                // the answer.
+                this.reload_owed = true;
+                this.write_ended(cx);
                 this.schedule_push(cx);
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Shows a move as taken back before it is: rows this list lost return to
+    /// it, and those that only came to it with the move go.
+    fn show_undone(
+        &mut self,
+        moves: &[(MessageId, MailboxId)],
+        taken: Option<(Listing, Vec<Envelope>)>,
+        cx: &mut Context<Self>,
+    ) {
+        let search = self.search();
+        let listed = self.listed_scope();
+        let mut leaving = Vec::new();
+        for &(id, home) in moves {
+            if let Some(row) = self.envelopes.by_id_mut(id) {
+                row.mailbox_id = home;
+                if !scope_holds(listed, search.as_ref(), &self.mailboxes, home) {
+                    leaving.push(id);
+                }
+            }
+        }
+        self.remove_messages(&leaving, Landing::Replacement, cx);
+
+        let now = (listed, self.query(), self.settings.messages.conversations);
+        let Some((listing, rows)) = taken else { return };
+        if listing != now || self.landed_query.as_ref() != Some(&now) {
+            return;
+        }
+        self.envelopes.put_back(rows);
+        self.rows_changed();
+        self.selected = self.chosen.and_then(|id| row_for(&self.envelopes, id)).unwrap_or(0);
+        self.sync_open_message(Showing::Landed, cx);
     }
 
     fn delete_message(&mut self, _: &DeleteMessage, _: &mut Window, cx: &mut Context<Self>) {
@@ -2505,7 +2712,17 @@ impl Workspace {
             })
             .collect();
 
+        for id in &selection {
+            let Some(row) = self.envelopes.by_id(*id) else { continue };
+            let (folder, total, unread) = (row.mailbox_id, row.message_ids().len() as u32, unread_in(row));
+            if let Some(folder) = self.mailboxes.iter_mut().find(|m| m.id == folder) {
+                folder.total = folder.total.saturating_sub(total);
+                folder.unread = folder.unread.saturating_sub(unread);
+            }
+        }
+        self.counts_changed(cx);
         self.remove_messages(&selection, Landing::Previous, cx);
+        self.write_begins();
         // Nothing brings these back, so any undo entry that mentions them is
         // now a promise the store cannot keep.
         prune_undo(&mut self.undo_stack, &doomed);
@@ -2522,11 +2739,7 @@ impl Workspace {
                 })
                 .await;
 
-            this.update(cx, |this, cx| {
-                this.refresh_folders_async(cx);
-                cx.notify();
-            })
-            .ok();
+            this.update(cx, |this, cx| this.write_ended(cx)).ok();
         })
         .detach();
 
@@ -2543,6 +2756,13 @@ impl Workspace {
         let mailboxes = &self.mailboxes;
         self.envelopes.mark_read(|e| scope_holds(scope, None, mailboxes, e.mailbox_id));
         self.row_revision += 1;
+        let read: Vec<bool> =
+            mailboxes.iter().map(|m| scope_holds(scope, None, mailboxes, m.id)).collect();
+        for (folder, read) in self.mailboxes.iter_mut().zip(read) {
+            folder.unread = if read { 0 } else { folder.unread };
+        }
+        self.counts_changed(cx);
+        self.write_begins();
 
         cx.spawn(async move |this, cx| {
             let changed = cx
@@ -2555,7 +2775,7 @@ impl Workspace {
                     Ok(n) => trn(n, "Marked {n} message read", "Marked {n} messages read"),
                     Err(e) => trf("Could not mark read: {e}", &[("e", &e)]),
                 };
-                this.refresh_folders_async(cx);
+                this.write_ended(cx);
                 this.schedule_push(cx);
                 cx.notify();
             })
@@ -5411,6 +5631,16 @@ const SETTLE: Duration = Duration::from_millis(90);
 /// short enough that the sidebar is not visibly stale after a single one.
 const COUNTS_SETTLE: Duration = Duration::from_millis(200);
 
+/// Where a recount of the folders is; see [`Workspace::refresh_folders_async`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FolderCounts {
+    Settled,
+    /// One is coming, and will have whatever changes until it begins.
+    Waiting,
+    /// The store is being read. `again`: something has changed since.
+    Reading { again: bool },
+}
+
 /// How often a running download's byte count is read.
 ///
 /// Fast enough that the bar moves rather than steps, slow enough that it is
@@ -6028,6 +6258,11 @@ fn arrange_accounts<'a>(accounts: &'a [Account], order: &[String]) -> Vec<&'a Ac
     arranged
 }
 
+/// How many of the messages a row stands for are unread.
+fn unread_in(row: &Envelope) -> u32 {
+    row.group.as_ref().map_or(!row.flags.is_seen() as u32, |group| group.unread)
+}
+
 /// Whether a message in `home` moves when its conversation is filed into
 /// `target`.
 ///
@@ -6229,7 +6464,7 @@ impl Render for Workspace {
             .font_family(move || look.get().font)
             .text_size(move || look.get().size)
             .text_color(move || look.get().text)
-            .line_height(px(18.))
+            .line_height(px(crate::settings::LINE))
             .child(pane(self, window, cx, panes::TOP, Self::top_pane))
             .child(body)
             .child(pane(self, window, cx, panes::STATUS, Self::status_pane))
@@ -6504,6 +6739,30 @@ mod tests {
             has_attachments: false,
             size: 0,
             group: None,
+        }
+    }
+
+    #[test]
+    fn what_is_undone_is_back_where_it_was_whichever_way_the_list_runs() {
+        let dated = |id: i64| Envelope { date: 100 - id, ..envelope(id, 1, 1) };
+        for reversed in [false, true] {
+            let mut rows = super::MessageRows::from((1..=6).map(dated).collect::<Vec<_>>());
+            if reversed {
+                rows.reverse();
+            }
+            let before: Vec<_> = rows.iter().map(|e| e.id).collect();
+
+            let ids = [MessageId(1), MessageId(4), MessageId(6)];
+            let (_, taken) = rows.remove(&ids).unwrap();
+            assert_eq!(rows.len(), 3);
+            rows.put_back(taken.clone());
+            // A reload that was quicker has them already.
+            rows.put_back(taken);
+
+            assert_eq!(rows.iter().map(|e| e.id).collect::<Vec<_>>(), before);
+            for (index, id) in before.iter().enumerate() {
+                assert_eq!(rows.position_of(*id), Some(index));
+            }
         }
     }
 
@@ -6870,6 +7129,8 @@ mod tests {
         Undoable {
             summary: summary.into(),
             moves: ids.iter().map(|id| (MessageId(*id as i64), MailboxId(1))).collect(),
+            counted: Vec::new(),
+            taken: None,
         }
     }
 
@@ -6885,7 +7146,8 @@ mod tests {
     fn a_permanent_delete_drops_the_undo_entries_that_mention_it() {
         let mut stack = vec![entry("a", &[1, 2]), entry("b", &[3]), entry("c", &[4, 5])];
         prune_undo(&mut stack, &[MessageId(3)]);
-        assert_eq!(stack, vec![entry("a", &[1, 2]), entry("c", &[4, 5])]);
+        let left: Vec<_> = stack.iter().map(|entry| entry.summary.as_str()).collect();
+        assert_eq!(left, ["a", "c"]);
     }
 
     #[test]

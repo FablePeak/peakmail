@@ -312,7 +312,7 @@ fn clamp(value: f32, (low, high): (f32, f32)) -> f32 {
 
 /// Height of one line of row text. Matches the theme's line height; stated
 /// here because the row height is arithmetic on it.
-const LINE: f32 = 18.;
+pub(crate) const LINE: f32 = 18.;
 
 /// How the message list draws its rows.
 ///

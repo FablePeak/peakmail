@@ -13,6 +13,7 @@ mod focus;
 mod global_actions;
 mod keys;
 mod list;
+mod list_bar;
 mod scrollbar;
 mod window;
 

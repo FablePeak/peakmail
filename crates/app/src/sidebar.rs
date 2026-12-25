@@ -13,7 +13,7 @@ use crate::update::Stage;
 use peakmail_store::Scope;
 
 use crate::{
-    i18n::{grouped, tr},
+    i18n::{grouped, tr, trf},
     theme::{Theme, tokens},
     workspace::{DraggedMessages, Workspace},
 };
@@ -516,7 +516,7 @@ impl Workspace {
                 ) {
                     Corner::Syncing => Some(spinner(theme).into_any_element()),
                     Corner::Failing(reason) => Some(failing(reason, theme).into_any_element()),
-                    Corner::Count => (hidden_unread > 0).then(|| {
+                    Corner::Count | Corner::Total => (hidden_unread > 0).then(|| {
                         div()
                             .flex_shrink_0()
                             .text_size(theme.small_text_size)
@@ -623,6 +623,10 @@ impl Workspace {
                 .clone()
                 .filter(|_| node.role() == MailboxRole::Inbox),
         );
+        let corner = match (corner, node.role()) {
+            (Corner::Count, MailboxRole::Trash | MailboxRole::Junk) => Corner::Total,
+            (corner, _) => corner,
+        };
 
         let mut row = folder_row(
             SharedString::from(format!("folder-{}-{}", context.email, node.path)),
@@ -801,6 +805,10 @@ fn spinner(theme: &Theme) -> impl crate::ui::ViewChild + nsh_core::element::Into
 enum Corner {
     /// Its count, which is what it shows when there is nothing to say.
     Count,
+    /// How many messages it holds, read or not: the Trash and Junk, where what
+    /// was never read is not waiting to be, and where a number that stood still
+    /// when a read message was deleted would look like a failure.
+    Total,
     /// A sync is inside it right now. The number is about to change, and what
     /// that corner is asked mid-fetch is "is anything happening", not "how
     /// many were there a moment ago".
@@ -877,6 +885,8 @@ fn folder_row(
     disclosure: Disclosure,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> crate::ui::Div {
+    // Whether the number is the unread one.
+    let leads = unread > 0 && corner != Corner::Total;
     div()
         .id(id)
         .flex()
@@ -929,15 +939,24 @@ fn folder_row(
             // brightest text the palette has; the total is there only for
             // orientation. The account's own color stays on the dot and the
             // glyph — an unread count rendered in red would read as an alarm.
-            Corner::Count => div()
+            //
+            // Which of the two it is, is not something a number says: deleting
+            // a message that was read leaves the unread count where it was.
+            Corner::Count | Corner::Total => div()
                 .flex_shrink_0()
-                .text_size(theme.small_text_size)
                 .when(unread > 0, |s| {
+                    s.tooltip(trf(
+                        "{unread} unread, {total} in all",
+                        &[("unread", &grouped(unread as usize)), ("total", &grouped(total as usize))],
+                    ))
+                })
+                .text_size(theme.small_text_size)
+                .when(leads, |s| {
                     s.text_color(theme.count)
                         .font_weight(FontWeight::MEDIUM)
                 })
-                .when(unread == 0, |s| s.text_color(theme.text_faint))
-                .child(if unread > 0 {
+                .when(!leads, |s| s.text_color(theme.text_faint))
+                .child(if leads {
                     grouped(unread as usize)
                 } else if total > 0 {
                     grouped(total as usize)

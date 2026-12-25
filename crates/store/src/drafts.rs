@@ -189,7 +189,7 @@ impl Store {
             .query_map(params![account.0, copy.message_id, copy.uid], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
         for id in ids {
-            tx.execute("INSERT INTO messages_fts (messages_fts, rowid) VALUES ('delete', ?1)", [id]).ok();
+            crate::settle::unindex(&tx, id);
             tx.execute("DELETE FROM bodies WHERE message_id = ?1", [id])?;
             tx.execute("DELETE FROM messages WHERE id = ?1", [id])?;
         }

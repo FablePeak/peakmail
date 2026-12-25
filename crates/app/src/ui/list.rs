@@ -11,12 +11,14 @@ use std::rc::Rc;
 
 use nsh_core::element::ListLayout as _;
 use nsh_core::element::{
-    self, AnyElement, Element as _, ElementRef, IntoElement, Owner, StyleRefinement, Styled,
+    self, AnyElement, Element as _, ElementRef, IntoElement, Owner, ParentElement as _,
+    StyleRefinement, Styled,
     computed, dynamic, list, untracked,
 };
 use nsh_core::geometry::{Percentage, px};
 
 use super::app::{self, App, with_app};
+use super::list_bar::ListBar;
 use super::window::{self, WindowId};
 
 /// Where a list is, to move it from outside.
@@ -31,6 +33,10 @@ pub struct ListHandle {
     /// that range subscribe to its end, when the overscan fills back in.
     priority: element::Signal<Option<(usize, usize)>>,
     geometry: Rc<Cell<Option<(WindowId, f32)>>>,
+    /// How far down it last was, once something follows it; see
+    /// [`Self::follow_jumps`].
+    offset: Rc<Cell<Option<f32>>>,
+    bar: ListBar,
 }
 
 /// Where [`ListHandle::scroll_to_item`] puts the row.
@@ -63,13 +69,54 @@ impl ListHandle {
     }
 
     pub fn new() -> Self {
+        let element = window::new_element_ref();
         Self {
-            element: window::new_element_ref(),
+            element,
+            bar: ListBar::new(element),
             visible: Rc::default(),
             keys: Rc::default(),
             pending: Rc::default(),
             priority: app::app_signal(None),
             geometry: Rc::default(),
+            offset: Rc::default(),
+        }
+    }
+
+    /// Keeps a jump, such as each step of a dragged scroll bar, to the rows it
+    /// lands on. NSH binds a viewport more on either side with them, which the
+    /// next step leaves behind before anyone has seen it: two thirds of what
+    /// dragging through a long folder cost.
+    ///
+    /// NSH says where the list has gone before it asks for the rows there, so
+    /// they and what is left out of them are of the same frame.
+    fn follow_jumps(&self) {
+        if self.offset.get().is_some() {
+            return;
+        }
+        self.offset.set(Some(0.));
+        let handle = self.clone();
+        let element = self.element;
+        // For as long as the handle, which outlives every list made with it.
+        Owner::detached().run(|| {
+            element::watch_scroll(
+                move || element.node(),
+                move |now| {
+                    handle.scrolled(now.offset.y.0, now.size.height.0, now.content_size.height.0)
+                },
+            );
+        });
+    }
+
+    fn scrolled(&self, at: f32, viewport: f32, content: f32) {
+        self.bar.follow(at, viewport, content);
+        let was = self.offset.replace(Some(at)).unwrap_or(at);
+        let jumped = (at - was).abs() > viewport;
+        if !jumped && self.priority.get_untracked().is_none() {
+            return;
+        }
+        let count = self.keys.borrow().as_ref().map_or(0, |keys| keys.len);
+        if let Some((_, row)) = self.geometry.get() {
+            self.prioritize(rows_within(at, viewport, row, content - count as f32 * row));
         }
     }
 
@@ -160,6 +207,19 @@ impl ListHandle {
             .detach();
         }
     }
+}
+
+/// The rows on screen `at` points down a list of rows `row` high, and one more
+/// either way.
+///
+/// `over` is how much longer the list is than its rows would make it. Some
+/// carry a heading and push down those after them, and a folded group is
+/// shorter than a row and pulls them up; where they are is not known here, so
+/// the range allows for all of them being above.
+fn rows_within(at: f32, viewport: f32, row: f32, over: f32) -> (usize, usize) {
+    let first = ((at - over.max(0.)) / row).max(0.) as usize;
+    let last = ((at + viewport - over.min(0.)) / row).max(0.).ceil() as usize;
+    (first.saturating_sub(1), last + 1)
 }
 
 /// A list of `keys.len()` rows. `keys` are the rows' identities, so that rows
@@ -254,7 +314,11 @@ impl IntoElement for VirtualList {
         let count = keys.len;
         let visible = handle.visible.clone();
         let priority = handle.priority;
+        let bar = handle.bar.clone();
         handle.geometry.set(independent.then_some((window, estimated)));
+        if independent {
+            handle.follow_jumps();
+        }
         // The keys as they are now, for rows made by an earlier drawing.
         *handle.keys.borrow_mut() = Some(keys.clone());
         let current = handle.keys.clone();
@@ -268,6 +332,10 @@ impl IntoElement for VirtualList {
                 // How often the row this cell shows has been touched: changes
                 // for that row only.
                 let current = current.clone();
+                // What the cell shows, which it goes on showing while its new
+                // row waits: it is out of sight, and emptying it would only
+                // have everything in it made again.
+                let shown = Cell::new(None);
                 let touched = computed(move || {
                     let index = at.index();
                     let key =
@@ -279,7 +347,15 @@ impl IntoElement for VirtualList {
                             .get_untracked()
                             .is_some_and(|(lo, hi)| index < lo || index > hi)
                         && priority.get().is_some();
-                    (index, key, rows.with(|rows| rows.get(&key).copied().unwrap_or(0)), defer)
+                    if let (true, Some(shown)) = (defer, shown.get()) {
+                        return shown;
+                    }
+                    let now =
+                        (index, key, rows.with(|rows| rows.get(&key).copied().unwrap_or(0)), defer);
+                    if !defer {
+                        shown.set(Some(now));
+                    }
+                    now
                 });
                 dynamic(move || {
                     if let Some(version) = version {
@@ -297,15 +373,17 @@ impl IntoElement for VirtualList {
             .estimated_item_size(px(estimated))
             .element_ref(&handle.element)
             .on_viewable_items_change(move |rows: &element::ViewableItems| {
+                // Told after the frame, when the list may be somewhere else
+                // already: nothing about where it is now follows from it.
                 visible.set(rows.viewable);
-                if let (Some((a, b)), Some((lo, hi))) = (rows.viewable, priority.get_untracked())
-                    && (a < lo || b > hi)
-                {
-                    priority.set(None);
-                }
             });
-            *native.style() = style;
-            native.into_element()
+            if !independent {
+                *native.style() = style;
+                return native.into_element();
+            }
+            let mut around = element::view();
+            *around.style() = style;
+            around.child(native.scrollbar(false).size_full()).child(bar.element()).into_element()
         })
     }
 }
@@ -330,4 +408,44 @@ fn draw_row(
         .detach();
     }
     drawn.into_inner().unwrap_or_else(|| element::view().into_element())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rows_within;
+
+    /// The rows of `heights` that a viewport at `at` shows any of.
+    fn shown(heights: &[f32], at: f32, viewport: f32) -> (usize, usize) {
+        let mut top = 0.;
+        let mut shown = (usize::MAX, 0);
+        for (index, height) in heights.iter().enumerate() {
+            if top < at + viewport && top + height > at {
+                shown = (shown.0.min(index), index);
+            }
+            top += height;
+        }
+        shown
+    }
+
+    #[test]
+    fn a_jump_makes_every_row_it_lands_on_and_few_others() {
+        let mut headed = vec![76.; 2_000];
+        for index in [0, 4, 9, 31, 80, 400] {
+            headed[index] = 108.;
+        }
+        let mut folded = vec![76.; 2_000];
+        folded[..5].fill(32.);
+
+        for heights in [headed, folded, vec![76.; 2_000]] {
+            let content: f32 = heights.iter().sum();
+            let over = content - heights.len() as f32 * 76.;
+            for step in 0..400 {
+                let at = (content - 675.) * step as f32 / 399.;
+                let (first, last) = shown(&heights, at, 675.);
+                let (from, to) = rows_within(at, 675., 76., over);
+                assert!(from <= first && last <= to, "{at}: {first}..{last} in {from}..{to}");
+                assert!(to - from < 17, "{at}: {from}..{to}");
+            }
+        }
+    }
 }

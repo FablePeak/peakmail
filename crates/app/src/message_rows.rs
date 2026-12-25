@@ -174,6 +174,20 @@ impl MessageRows {
         Some((cursor, removed))
     }
 
+    /// Puts rows back among the others by their date, newest first as stored.
+    /// Those already here are left as they are.
+    pub fn put_back(&mut self, rows: Vec<Envelope>) {
+        let reversed = self.reversed;
+        let mut all = std::mem::take(&mut self.rows);
+        for row in rows {
+            if !self.positions.contains_key(&row.id) {
+                all.insert(all.partition_point(|other| other.date > row.date), row);
+            }
+        }
+        *self = Self::from(all);
+        self.reversed = reversed;
+    }
+
     /// Keep list order, including when stale marks are outside the filter.
     pub fn ordered_marks(&self, marks: &Marks) -> Arc<Vec<MessageId>> {
         if Arc::ptr_eq(marks, &self.positions) {

@@ -1304,6 +1304,9 @@ async fn sync_folder(
     progress: &mut impl FnMut(Progress),
 ) -> Result<usize> {
     let mailbox_id = store.upsert_mailbox(account_id, &folder.path, folder.role)?;
+    // Before the folder is opened, so that the server had been told about all
+    // of them when it answered.
+    let moved_here = store.unconfirmed_moves(mailbox_id)?;
 
     let status = session
         .select(&folder.path)
@@ -1342,6 +1345,7 @@ async fn sync_folder(
             Ok(n) => log::info!("{} is empty on the server; dropped {n} here", folder.path),
             Err(e) => log::warn!("could not empty {}: {e:#}", folder.path),
         }
+        *reconciled += settle_moves(store, folder, &moved_here);
         settle_drafts(store, mailbox_id, folder, status.uid_next);
         return Ok(0);
     }
@@ -1443,14 +1447,68 @@ async fn sync_folder(
         Ok((changed, missing)) => {
             *reconciled += changed;
             stored += fill_holes(store, session, account_id, mailbox_id, folder, gmail, &missing, progress).await?;
+            // Now that all of the folder is here, and only then.
+            *reconciled += settle_moves(store, folder, &moved_here);
         }
         // Worth a line in the log and nothing more. The messages that were
         // fetched are stored either way, and the next sync tries again.
         Err(e) => log::warn!("could not refresh flags in {}: {e:#}", folder.path),
     }
 
+    match read_headers_again(store, session, account_id, mailbox_id).await {
+        Ok(changed) => *reconciled += changed,
+        Err(e) => log::warn!("could not read misread headers in {} again: {e:#}", folder.path),
+    }
+
     settle_drafts(store, mailbox_id, folder, status.uid_next);
     Ok(stored)
+}
+
+/// See [`Store::settle_moves`].
+fn settle_moves(store: &Store, folder: &Folder, moved_here: &[MessageId]) -> usize {
+    let ours = matches!(folder.role, MailboxRole::Sent | MailboxRole::Drafts);
+    match store.settle_moves(moved_here, ours) {
+        Ok(settled) => settled,
+        Err(e) => {
+            log::warn!("could not settle what was moved into {}: {e:#}", folder.path);
+            0
+        }
+    }
+}
+
+/// Reads again the headers an earlier version stored with a letter missing;
+/// see [`Store::misread_headers`]. Once for each folder, and only the headers.
+async fn read_headers_again(
+    store: &Store,
+    session: &mut Session,
+    account_id: AccountId,
+    mailbox_id: MailboxId,
+) -> Result<usize> {
+    let mut changed = 0;
+    for uids in store.misread_headers(mailbox_id)?.chunks_mut(FETCH_BATCH as usize) {
+        let mut read = Vec::with_capacity(uids.len());
+        {
+            let messages = session.uid_fetch(uid_set(uids), "(UID BODY.PEEK[HEADER])").await?;
+            futures::pin_mut!(messages);
+            while let Some(message) = messages.next().await {
+                let message = message?;
+                let Some(header) = message.header() else { continue };
+                read.extend(parse::parse_message(
+                    header,
+                    account_id,
+                    mailbox_id,
+                    message.uid,
+                    Flags::default(),
+                ));
+            }
+        }
+        changed += store.replace_headers(mailbox_id, &read)?;
+    }
+    store.headers_read_again(mailbox_id)?;
+    if changed > 0 {
+        log::info!("read the headers of {changed} messages again");
+    }
+    Ok(changed)
 }
 
 /// Compares the drafts here with the Drafts folder just read. Any other folder

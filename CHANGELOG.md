@@ -5,6 +5,35 @@ A section here for a version, if there is one, is its release notes;
 notes are the commit subjects since the last tag. Write for someone who has the
 app and not the source: what changed for them, not which files moved.
 
+## 0.3.3
+
+**Numbers and lists change as you press.** Delete, archive, move, mark as read or
+undo, and the message, the numbers beside the folders and the total above the
+list all change at once. They used to wait for the work behind them, and
+sometimes for the next sync.
+
+**Junk and Trash show how much is in them.** Their number was of unread messages
+only, so deleting one you had read left it as it was. Point at the folder to see
+how many are unread.
+
+**Less work for your processor.** Dragging the scroll bar of a long list takes
+about half of what it did, and typing in the search box takes less as well.
+Searches that find little are answered sooner.
+
+**Large folders open sooner.** With messages grouped into conversations, a large
+inbox could take a couple of seconds to open the first time after PeakMail
+started.
+
+**Fixed:**
+
+- Mail already downloaded whose subject or names showed `��` is put right the
+  next time its folder syncs.
+- A message moved in a Gmail account could be kept twice, and the folder then
+  counted more than Gmail did. The next sync puts that right.
+- Messages that were deleted or moved stayed behind in the search index.
+- Delete pressed just after another folder was opened could act on the folder
+  you had left.
+
 ## 0.3.2
 
 **You hear about new versions.** PeakMail looks for one every hour and when you

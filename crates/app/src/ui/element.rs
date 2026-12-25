@@ -834,6 +834,21 @@ impl IntoElement for Div {
 }
 
 
+/// Words in a box of a size known beforehand: `lines` lines of the window's
+/// height of a line, the last cut with an ellipsis.
+///
+/// NSH measures the words of every other box, and lays out what is around it
+/// again, whenever they change. A list's rows change theirs each time it
+/// scrolls, so what is in them is given its size.
+pub fn boxed_words(words: impl Into<SharedString>, width: Points, lines: u32) -> element::Text {
+    let words: SharedString = words.into();
+    element::text(words)
+        .number_of_lines(lines)
+        .text_overflow(nsh_core::EllipsizeMode::Tail)
+        .w(width)
+        .h(px(crate::settings::LINE * lines as f32))
+        .flex_shrink(0.)
+}
 
 /// A drawing from the app's own artwork, in the text's colour.
 pub struct Svg {

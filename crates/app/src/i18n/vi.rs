@@ -180,6 +180,7 @@ pub const VIETNAMESE: &[(&str, &str)] = &[
     ("Next mailbox", "Hộp thư kế tiếp"),
     ("Previous mailbox", "Hộp thư trước đó"),
     ("Select all messages", "Chọn tất cả thư"),
+    ("{unread} unread, {total} in all", "{unread} chưa đọc, tổng {total} thư"),
     ("Copy sender address", "Sao chép địa chỉ người gửi"),
     ("Open sender in Clients", "Mở người gửi trong Khách hàng"),
     ("Clients: the board", "Khách hàng: bảng"),

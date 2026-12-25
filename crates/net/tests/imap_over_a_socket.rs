@@ -136,6 +136,18 @@ impl FakeServer {
                                  {tag} OK done\r\n"
                             )
                         }
+                        // The headers of one message, whose subject is cut in
+                        // the middle of a letter: the "ứ" of "mức" is three
+                        // bytes, one in the first word and two in the second.
+                        _ if line.to_ascii_uppercase().contains("BODY.PEEK[HEADER]") => {
+                            let header = "From: Ana <ana@example.com>\r\n\
+                                 Message-ID: <10@example.com>\r\n\
+                                 Subject: =?UTF-8?Q?h=E1=BA=A1n_m=E1?= =?UTF-8?Q?=BB=A9c?=\r\n\r\n";
+                            format!(
+                                "* 1 FETCH (UID 10 BODY[HEADER] {{{}}}\r\n{header})\r\n{tag} OK done\r\n",
+                                header.len()
+                            )
+                        }
                         // Two messages that are not everywhere: one is only
                         // in the inbox, the other nowhere.
                         _ if line.contains("gone@") || line.contains("inboxed@") && !selected.contains("INBOX") => {
@@ -1085,4 +1097,64 @@ fn a_sync_brings_here_what_was_read_flagged_or_deleted_elsewhere() {
     left.sort();
     assert_eq!(left, [("Message 10".to_string(), true, false), ("Message 11".to_string(), true, true)]);
     assert_eq!(store.header(peakmail_core::MessageId(3), "message-id").unwrap(), None, "archived elsewhere");
+}
+
+#[test]
+fn a_sync_settles_what_an_earlier_version_left_wrong() {
+    let store = Store::in_memory().unwrap();
+    let account = store.add_account("Test", "me@example.com", 0).unwrap();
+    let inbox = store.upsert_mailbox(account, "INBOX", MailboxRole::Inbox).unwrap();
+    let message = |uid: Option<u32>, id: &str, subject: &str| IncomingMessage {
+        account_id: account,
+        mailbox_id: inbox,
+        uid,
+        rfc_message_id: id.into(),
+        from: Address::new("Ana", "ana@example.com"),
+        subject: subject.into(),
+        ..Default::default()
+    };
+    store
+        .ingest(&[
+            message(Some(10), "10@example.com", "hạn m\u{fffd}\u{fffd}c"),
+            message(Some(11), "11@example.com", "Message 11"),
+        ])
+        .unwrap();
+    // The same message as 11, moved here and never given its number.
+    let moved = store.upsert_mailbox(account, "Moved", MailboxRole::Other).unwrap();
+    let ghost = IncomingMessage { mailbox_id: moved, ..message(None, "11@example.com", "Message 11") };
+    let ghost = store.ingest(&[ghost]).unwrap()[0].id;
+    store.move_message(ghost, inbox).unwrap();
+    // The server has been told.
+    store.clear_outbox(account).unwrap();
+
+    let sync = || {
+        let server = FakeServer::start("");
+        smol::block_on(peakmail_net::sync_account(
+            store.clone(),
+            account_at(server.port),
+            peakmail_net::SyncMode::Inboxes,
+            |_| {},
+        ))
+        .expect("the sync finishes");
+        server.commands().iter().filter(|c| c.contains("BODY.PEEK[HEADER]")).count()
+    };
+    let held = |query: &str| -> Vec<String> {
+        let query = match query {
+            "" => peakmail_store::Query::All,
+            words => peakmail_store::Query::Text(words.into()),
+        };
+        let rows = store.envelopes(peakmail_store::Scope::Mailbox(inbox), &query, 10).unwrap();
+        let mut subjects: Vec<_> = rows.into_iter().map(|e| e.subject).collect();
+        subjects.sort();
+        subjects
+    };
+    assert_eq!(held("").len(), 3, "one more than the server has");
+
+    assert_eq!(sync(), 1);
+    assert_eq!(held(""), ["Message 11", "hạn mức"]);
+    assert_eq!(held("han muc"), ["hạn mức"], "and found by what it says now");
+    let folder = store.mailboxes().unwrap().into_iter().find(|m| m.id == inbox).unwrap();
+    assert_eq!(folder.total, 2, "the count is the server's");
+
+    assert_eq!(sync(), 0, "asked for once, however it came back");
 }

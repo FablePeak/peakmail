@@ -17,6 +17,7 @@ pub mod follow_up;
 pub mod outbox;
 pub mod people;
 pub mod search;
+pub mod settle;
 pub mod suggest;
 pub mod triage;
 
@@ -229,11 +230,24 @@ impl ListReader {
         conversations_page(&conn, scope, query, limit)
     }
 
+    /// As [`Store::mailbox_of`], on this connection. `None` while a list
+    /// query has it: for a caller on the thread that draws, which is not to
+    /// wait.
+    pub fn mailbox_of(&self, id: MessageId) -> Option<Result<Option<MailboxId>>> {
+        let conn = self.conn.try_lock().ok()?;
+        Some(mailbox_of(&conn, id))
+    }
+
     /// Stops whatever list query is running, which then returns an error.
     /// Nothing running, nothing happens.
     pub fn interrupt(&self) {
         self.interrupt.interrupt();
     }
+}
+
+fn mailbox_of(conn: &Connection, id: MessageId) -> Result<Option<MailboxId>> {
+    let mut stmt = conn.prepare_cached("SELECT mailbox_id FROM messages WHERE id = ?1")?;
+    Ok(stmt.query_row([id.0], |r| r.get(0)).optional()?.map(MailboxId))
 }
 
 struct Inner {
@@ -433,11 +447,7 @@ impl Store {
         };
 
         for message in &ids {
-            tx.execute(
-                "INSERT INTO messages_fts (messages_fts, rowid) VALUES ('delete', ?1)",
-                [message],
-            )
-            .ok();
+            settle::unindex(&tx, *message);
         }
 
         tx.execute("DELETE FROM messages WHERE account_id = ?1", [id.0])?;
@@ -504,11 +514,7 @@ impl Store {
         };
 
         for message in &ids {
-            tx.execute(
-                "INSERT INTO messages_fts (messages_fts, rowid) VALUES ('delete', ?1)",
-                [message],
-            )
-            .ok();
+            settle::unindex(&tx, *message);
         }
 
         tx.execute("DELETE FROM messages WHERE mailbox_id = ?1", [id.0])?;
@@ -1434,12 +1440,7 @@ impl Store {
 
     /// The folder a message is in, if it is still here.
     pub fn mailbox_of(&self, id: MessageId) -> Result<Option<MailboxId>> {
-        let this = self.lock();
-        Ok(this
-            .conn
-            .query_row("SELECT mailbox_id FROM messages WHERE id = ?1", [id.0], |r| r.get(0))
-            .optional()?
-            .map(MailboxId))
+        mailbox_of(&self.lock().conn, id)
     }
 
     /// Writes flags down without telling the server.
@@ -1537,11 +1538,7 @@ impl Store {
         let this = self.lock();
         let tx = this.conn.unchecked_transaction()?;
         Store::queue_delete(&tx, id)?;
-        tx.execute(
-            "INSERT INTO messages_fts (messages_fts, rowid) VALUES ('delete', ?1)",
-            [id.0],
-        )
-        .ok();
+        settle::unindex(&tx, id.0);
         tx.execute("DELETE FROM bodies WHERE message_id = ?1", [id.0])?;
         tx.execute("DELETE FROM messages WHERE id = ?1", [id.0])?;
         tx.commit()?;
@@ -1982,11 +1979,7 @@ impl Store {
             stmt.query_map([mailbox.0], |r| r.get(0))?.collect::<Result<Vec<i64>, _>>()?
         };
         for message in &ids {
-            tx.execute(
-                "INSERT INTO messages_fts (messages_fts, rowid) VALUES ('delete', ?1)",
-                [message],
-            )
-            .ok();
+            settle::unindex(&tx, *message);
         }
         tx.execute("DELETE FROM bodies WHERE message_id IN (SELECT id FROM messages WHERE mailbox_id = ?1)", [mailbox.0])?;
         tx.execute("DELETE FROM messages WHERE mailbox_id = ?1", [mailbox.0])?;
@@ -2053,8 +2046,7 @@ impl Store {
         };
 
         for (id, _) in &gone {
-            tx.execute("INSERT INTO messages_fts (messages_fts, rowid) VALUES ('delete', ?1)", [id])
-                .ok();
+            settle::unindex(&tx, *id);
             tx.execute("DELETE FROM bodies WHERE message_id = ?1", [id])?;
             tx.execute("DELETE FROM messages WHERE id = ?1", [id])?;
         }
@@ -2301,7 +2293,18 @@ fn with_envelopes<R>(
 
     // Narrowed to some conversations, for a first page that has to count each
     // of them in full. See `conversations_page`.
+    //
+    // Through the index on conversations, and never the one on the folder: the
+    // second is what SQLite takes by itself, and it reads every message in the
+    // folder to find a page of them. Opening an inbox of 53,000 took 2.4s the
+    // first time and 70ms after that, for 1,700 messages.
+    let mut way_in = "";
+    let mut scope_sql = scope_sql;
     if let Some(threads) = threads {
+        way_in = " INDEXED BY idx_messages_thread";
+        if !scope_sql.starts_with('+') {
+            scope_sql = scope_sql.replace("m.mailbox_id", "+m.mailbox_id");
+        }
         filter_sql.push_str(&format!(" AND m.thread_id IN ({})", vec!["?"; threads.len()].join(", ")));
         values.extend(threads.iter().map(|&t| Value::from(t)));
     }
@@ -2320,7 +2323,7 @@ fn with_envelopes<R>(
     let sql = format!(
         "SELECT m.id, m.account_id, m.mailbox_id, m.thread_id, m.from_name, m.from_addr,
                 m.subject, m.date_ts, {snippet_sql}, m.flags, m.has_attachments, m.size
-         FROM messages m
+         FROM messages m{way_in}
          WHERE {scope_sql}{filter_sql}
          ORDER BY m.date_ts DESC
          LIMIT ?"
@@ -2348,12 +2351,22 @@ fn with_envelopes<R>(
 /// megabytes for every key pressed on the way to a longer word.
 pub const SEARCH_LIMIT: usize = 5_000;
 
+/// Up to how many matches a search reads them all and sorts them, rather than
+/// walking the mailbox newest first.
+///
+/// Measured on 110,000 messages: 1,200 matches took 17ms walked and 8ms read,
+/// and none at all 8ms and nothing. By 75,000 the walk is the faster, 68 to 244.
+const FEW_MATCHES: i64 = 3_000;
+
 /// The newest `limit` messages a search finds, each once.
 ///
 /// Walks the messages newest first, along the index the list itself uses, and
 /// stops when there are enough: what is read from the table is what is shown,
 /// not what matched. The index is named because without statistics SQLite can
 /// pick one that reads the whole table for every row.
+///
+/// Words that few messages hold are the other way round: the walk would go
+/// through every message there is to find them. See [`FEW_MATCHES`].
 ///
 /// Gmail files everything under All Mail as well, and a search that found each
 /// message twice would act on it twice too. The copy kept is the one in the
@@ -2404,19 +2417,33 @@ fn search_rows(conn: &Connection, scope: Scope, text: &str, limit: usize) -> Res
 
     let mut wanted: Vec<Value> = Vec::new();
     let mut filter = String::new();
-    // `+` keeps the matches a test on each row rather than the way in, which
-    // would mean reading and sorting all of them.
+    let mut few = false;
     if let Some(words) = search.fts() {
-        filter.push_str(" AND +m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)");
+        let matches: i64 = conn
+            .prepare_cached(
+                "SELECT COUNT(*) FROM (SELECT 1 FROM messages_fts WHERE messages_fts MATCH ? LIMIT ?)",
+            )?
+            .query_row(params![words, FEW_MATCHES + 1], |row| row.get(0))?;
+        few = matches <= FEW_MATCHES;
+        // `+` keeps the matches a test on each row rather than the way in,
+        // which would mean reading and sorting all of them.
+        filter.push_str(match few {
+            true => " AND m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)",
+            false => " AND +m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)",
+        });
         wanted.push(words.into());
     }
+    let (way_in, column_sql) = match few {
+        true => ("NOT INDEXED".to_owned(), format!("+m.{column}")),
+        false => (format!("INDEXED BY {index}"), format!("m.{column}")),
+    };
     filter.push_str(&search.clauses(&mut wanted));
     let sql = format!(
         "SELECT m.id, m.account_id, m.mailbox_id, m.thread_id, m.from_name, m.from_addr,
                 m.subject, m.date_ts, m.snippet, m.flags, m.has_attachments, m.size,
                 m.rfc_message_id, m.gm_msgid IS NOT NULL
-         FROM messages m INDEXED BY {index}
-         WHERE m.{column} = ?{filter}
+         FROM messages m {way_in}
+         WHERE {column_sql} = ?{filter}
          ORDER BY m.date_ts DESC"
     );
     let mut stmt = conn.prepare_cached(&sql)?;
@@ -2632,7 +2659,7 @@ fn decode_attachments(encoded: &str) -> Vec<Attachment> {
 ///
 /// Every `if version < n` block below has to leave the database at this
 /// number; they are applied in order for exactly that reason.
-pub const SCHEMA_VERSION: u32 = 25;
+pub const SCHEMA_VERSION: u32 = 26;
 
 impl Inner {
     fn migrate(&mut self) -> Result<()> {
@@ -3156,9 +3183,7 @@ impl Inner {
                 .query_map([], |r| r.get(0))?
                 .collect::<Result<_, _>>()?;
             for id in doubled {
-                self.conn
-                    .execute("INSERT INTO messages_fts (messages_fts, rowid) VALUES ('delete', ?1)", [id])
-                    .ok();
+                settle::unindex(&self.conn, id);
                 self.conn.execute("DELETE FROM bodies WHERE message_id = ?1", [id])?;
                 self.conn.execute("DELETE FROM messages WHERE id = ?1", [id])?;
             }
@@ -3198,6 +3223,19 @@ impl Inner {
                      subject, sender, body, content=''
                  );",
             )?;
+        }
+
+        if version < 26 {
+            // Messages deleted before now were never taken out of the index;
+            // see `settle::unindex`. Here, where there is an index to clean.
+            if let Err(e) = self.conn.execute(
+                "DELETE FROM messages_fts WHERE rowid IN (
+                     SELECT id FROM messages_fts_docsize EXCEPT SELECT id FROM messages)",
+                [],
+            ) {
+                log::warn!("could not take deleted mail out of the search index: {e}");
+            }
+            self.conn.execute_batch("PRAGMA user_version = 26;")?;
         }
 
         Ok(())
@@ -3259,7 +3297,7 @@ fn same_folder(a: &str, b: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use peakmail_core::unix_from_civil;
 
     use super::*;
@@ -3552,14 +3590,14 @@ mod tests {
         assert_eq!(store.body(id).unwrap().unwrap().list_unsubscribe, ListUnsubscribe::Absent);
     }
 
-    fn store_with_mailbox() -> (Store, MailboxId, AccountId) {
+    pub(crate) fn store_with_mailbox() -> (Store, MailboxId, AccountId) {
         let store = Store::in_memory().unwrap();
         let account = store.add_account("Test", "me@example.com", 0).unwrap();
         let mailbox = store.upsert_mailbox(account, "INBOX", MailboxRole::Inbox).unwrap();
         (store, mailbox, account)
     }
 
-    fn message(mailbox: MailboxId, account: AccountId, uid: u32, subject: &str) -> IncomingMessage {
+    pub(crate) fn message(mailbox: MailboxId, account: AccountId, uid: u32, subject: &str) -> IncomingMessage {
         IncomingMessage {
             account_id: account,
             mailbox_id: mailbox,
