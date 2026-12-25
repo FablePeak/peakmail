@@ -1538,6 +1538,7 @@ impl Store {
         let this = self.lock();
         let tx = this.conn.unchecked_transaction()?;
         Store::queue_delete(&tx, id)?;
+        settle::forget_waiting_sent_copy(&tx, id)?;
         settle::unindex(&tx, id.0);
         tx.execute("DELETE FROM bodies WHERE message_id = ?1", [id.0])?;
         tx.execute("DELETE FROM messages WHERE id = ?1", [id.0])?;

@@ -5,6 +5,16 @@ A section here for a version, if there is one, is its release notes;
 notes are the commit subjects since the last tag. Write for someone who has the
 app and not the source: what changed for them, not which files moved.
 
+## Unreleased
+
+**Fixed:**
+
+- A message sent to yourself from a Gmail account, and deleted for good soon
+  after, stayed in Sent.
+- In a narrow window the message was squeezed into a strip, and the bar about
+  images that were not loaded had its text cut off. The list and the folders now
+  make room, and take their width back when the window is wide again.
+
 ## 0.3.3
 
 **Numbers and lists change as you press.** Delete, archive, move, mark as read or

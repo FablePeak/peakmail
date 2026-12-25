@@ -326,6 +326,7 @@ impl Workspace {
             };
             div()
                 .flex()
+                .flex_wrap()
                 .gap_2()
                 .pl(px(BODY_INDENT))
                 .pr_4()
@@ -500,15 +501,19 @@ impl Workspace {
                     .child(
                         div()
                             .flex()
+                            // The buttons go under the name where they would
+                            // leave nothing of it.
+                            .flex_wrap()
                             .items_center()
-                            .gap_2()
-                            .child(from.flex_1().min_w_0())
+                            .gap_x_2()
+                            .child(from.flex_1().min_w(px(80.)))
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap_0p5()
-                                    .flex_shrink_0()
+                                    .max_w_full()
                                     .children(self.render_client_chip(envelope, body, theme, cx))
                                     .children(
                                         self.render_unsubscribe_button(envelope, body, theme, cx),
@@ -628,6 +633,7 @@ fn render_attachments(
 
             div()
                 .id(("attachment", index))
+                .max_w_full()
                 .when_some(picture, |s, file| {
                     s.on_hover_at(cx.listener(move |this, at: &Option<_>, _, cx| {
                         this.peek_attachment(message, index, file.clone(), *at, cx);
@@ -663,6 +669,8 @@ fn render_attachments(
                 )
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .text_size(theme.small_text_size)
                         .child(SharedString::from(attachment.name.clone())),
                 )
@@ -690,6 +698,7 @@ fn render_attachments(
                         ),
                     };
                     div()
+                        .flex_shrink_0()
                         .text_size(theme.small_text_size)
                         .text_color(color)
                         .child(SharedString::from(text))
@@ -898,8 +907,12 @@ impl Workspace {
                 .text_size(theme.small_text_size)
                 .child(
                     div()
-                        .flex_1()
-                        .min_w(px(280.))
+                        // A line of its own where the buttons do not fit
+                        // beside it, and never wider than the bar: what does
+                        // not fit is cut off on the left.
+                        .flex_auto()
+                        .basis(px(280.))
+                        .min_w_0()
                         .text_color(theme.text_muted)
                         .child(trn(
                             count,
@@ -915,7 +928,9 @@ impl Workspace {
                 .children(domain.map(|domain| {
                     div()
                         .id("always-load-images")
-                        .flex_shrink_0()
+                        .min_w_0()
+                        .max_w_full()
+                        .truncate()
                         .px_2p5()
                         .py_1()
                         .rounded_md()

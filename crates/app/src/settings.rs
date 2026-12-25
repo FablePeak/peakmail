@@ -267,6 +267,8 @@ impl Default for PaneWidths {
 impl PaneWidths {
     pub const SIDEBAR_RANGE: (f32, f32) = (160., 440.);
     pub const LIST_RANGE: (f32, f32) = (280., 900.);
+    /// What a message is left to be read in, as far as the window has it.
+    pub const READER_WIDTH: f32 = 360.;
 
     /// The stored list width for a density.
     pub fn list(&self, density: Density) -> f32 {
@@ -274,6 +276,18 @@ impl PaneWidths {
             Density::Slim => self.list_slim,
             Density::Detail => self.list_detail,
         }
+    }
+
+    /// What the sidebar and the list are given of `room`, the width the
+    /// three panes share: what they are stored at, or less where that would
+    /// leave the message under [`Self::READER_WIDTH`]. The list gives way
+    /// first. The stored widths stay as they are, for when there is room.
+    pub fn shown(&self, density: Density, sidebar: bool, room: f32) -> (f32, f32) {
+        let (side, list) = (if sidebar { self.sidebar } else { 0. }, self.list(density));
+        let over = (side + list + Self::READER_WIDTH - room).max(0.);
+        let narrower = (list - over).max(Self::LIST_RANGE.0.min(list));
+        let over = over - (list - narrower);
+        ((side - over).max(Self::SIDEBAR_RANGE.0.min(side)), narrower)
     }
 
     pub fn set_list(&mut self, density: Density, width: f32) {
@@ -1071,6 +1085,18 @@ mod tests {
         assert_eq!(fixed.sidebar, PaneWidths::SIDEBAR_RANGE.0);
         assert_eq!(fixed.list_detail, PaneWidths::LIST_RANGE.1);
         assert!(fixed.list_slim.is_finite(), "NaN must not survive into a layout");
+    }
+
+    #[test]
+    fn a_narrow_window_takes_from_the_list_and_then_from_the_sidebar() {
+        let panes = PaneWidths::default();
+        let shown = |sidebar, room| panes.shown(Density::Detail, sidebar, room);
+
+        assert_eq!(shown(true, 1200.), (214., 390.), "with room, as they are stored");
+        assert_eq!(shown(true, 924.), (214., 350.));
+        assert_eq!(shown(true, 820.), (180., 280.));
+        assert_eq!(shown(true, 100.), (160., 280.), "neither goes under what can be used");
+        assert_eq!(shown(false, 700.), (0., 340.));
     }
 
     #[test]

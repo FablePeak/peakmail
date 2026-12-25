@@ -488,6 +488,8 @@ pub struct Workspace {
     /// The About window, so asking for it again brings it forward.
     pub about_window: Option<crate::ui::WindowHandle<crate::about_window::AboutWindow>>,
     pub sidebar_visible: bool,
+    /// How wide the mail window is, which the panes share.
+    window_width: f32,
 
     /// Whether a message list has landed since launch.
     list_landed: bool,
@@ -781,6 +783,7 @@ impl Workspace {
             mail_window: None,
             about_window: None,
             sidebar_visible: true,
+            window_width: window.width().filter(|&width| width > 0.).unwrap_or(f32::INFINITY),
             list_landed: false,
             status: String::new(),
             activities: Activities::default(),
@@ -3111,7 +3114,8 @@ impl Workspace {
     }
 
     /// A window's width or its light or dark changed: the command bar's labels
-    /// follow the one, and the theme, while following the system, the other.
+    /// and the panes follow the one, and the theme, while following the
+    /// system, the other.
     pub(crate) fn surroundings_changed(&mut self, now: crate::ui::Surroundings, cx: &mut Context<Self>) {
         if self.settings.theme_follows_system {
             let want = if now.dark { ThemeId::Dark } else { ThemeId::Light };
@@ -3121,6 +3125,16 @@ impl Workspace {
             }
         }
         cx.notify_panes(panes::COMMAND);
+
+        // A minimized window has no width worth following.
+        let ours = self.mail_window.as_ref().is_some_and(|mail| mail.window_id() == now.window);
+        if ours && now.width > 400. {
+            let before = self.pane_widths();
+            self.window_width = now.width;
+            if self.pane_widths() != before {
+                cx.notify_panes(panes::SIDEBAR | panes::LIST);
+            }
+        }
     }
 
     fn save_theme(&mut self, cx: &mut Context<Self>) {
@@ -3795,9 +3809,20 @@ impl Workspace {
         self.check_for_updates(true, cx);
     }
 
+    /// The widths of the sidebar and the list: as they were dragged to, or
+    /// narrower in a window that has no room for that.
+    fn pane_widths(&self) -> (f32, f32) {
+        let gaps = if self.sidebar_visible { 3. } else { 2. } * tokens::PANE_GAP;
+        self.settings.panes.shown(
+            self.settings.messages.density,
+            self.sidebar_visible,
+            self.window_width - tokens::RAIL_WIDTH - gaps,
+        )
+    }
+
     /// Current width of the sidebar.
     pub fn sidebar_width(&self) -> f32 {
-        self.settings.panes.sidebar
+        self.pane_widths().0
     }
 
     /// Switches the language of everything on screen.
@@ -3816,7 +3841,7 @@ impl Workspace {
 
     /// Current width of the message list, which depends on the density.
     pub fn list_width(&self) -> f32 {
-        self.settings.panes.list(self.settings.messages.density)
+        self.pane_widths().1
     }
 
     pub fn begin_drag(&mut self, divider: Divider, at: Pixels, cx: &mut Context<Self>) {
@@ -3839,6 +3864,13 @@ impl Workspace {
         match drag.divider {
             Divider::Sidebar => self.settings.panes.set_sidebar(width),
             Divider::List => self.settings.panes.set_list(density, width),
+        }
+        // Not past what the window has room for, or the way back would begin
+        // with a stretch in which nothing moves.
+        let (sidebar, list) = self.pane_widths();
+        match drag.divider {
+            Divider::Sidebar => self.settings.panes.set_sidebar(sidebar),
+            Divider::List => self.settings.panes.set_list(density, list),
         }
         cx.notify();
     }

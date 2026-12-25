@@ -5,7 +5,7 @@
 //! got one, and headers stored by a version that misread them.
 
 use anyhow::Result;
-use peakmail_core::{Flags, MailboxId, MessageId, address, thread::normalize_subject};
+use peakmail_core::{Flags, MailboxId, MailboxRole, MessageId, address, thread::normalize_subject};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{IncomingMessage, Store};
@@ -29,6 +29,42 @@ fn forget(conn: &Connection, id: i64) -> Result<()> {
     unindex(conn, id);
     conn.execute("DELETE FROM bodies WHERE message_id = ?1", [id])?;
     conn.execute("DELETE FROM messages WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+/// Removes the copy in Sent of a message about to be deleted for good, where
+/// that copy is still waiting for its UID.
+///
+/// What was sent to oneself is one message to Gmail, under the labels Inbox and
+/// Sent, and goes from both. A sync says so of a copy with a UID. One deleted
+/// before Sent was next read never gets a UID, and stood there for good.
+///
+/// Only on Gmail, which is what `gm_msgid` says: anywhere else the copy in Sent
+/// is a message of its own. And only out of Trash or Junk, where deleting is for
+/// good: a draft that was sent leaves Drafts, and its copy in Sent is the mail.
+pub(crate) fn forget_waiting_sent_copy(conn: &Connection, id: MessageId) -> Result<()> {
+    let copies: Vec<i64> = conn
+        .prepare_cached(
+            "SELECT s.id FROM messages m
+             JOIN mailboxes b ON b.id = m.mailbox_id AND b.role IN (?2, ?3)
+             JOIN messages s ON s.rfc_message_id = m.rfc_message_id AND +s.account_id = m.account_id
+             JOIN mailboxes f ON f.id = s.mailbox_id AND f.role = ?4
+             WHERE m.id = ?1 AND m.gm_msgid IS NOT NULL AND m.rfc_message_id != ''
+               AND s.id != m.id AND s.uid IS NULL",
+        )?
+        .query_map(
+            params![
+                id.0,
+                MailboxRole::Trash.as_str(),
+                MailboxRole::Junk.as_str(),
+                MailboxRole::Sent.as_str()
+            ],
+            |r| r.get(0),
+        )?
+        .collect::<Result<_, _>>()?;
+    for copy in copies {
+        forget(conn, copy)?;
+    }
     Ok(())
 }
 
@@ -203,7 +239,7 @@ fn read_again_key(mailbox: MailboxId) -> String {
 
 #[cfg(test)]
 mod tests {
-    use peakmail_core::{Address, MailboxRole};
+    use peakmail_core::{AccountId, Address};
 
     use super::*;
     use crate::{Query, Scope, tests::{message, store_with_mailbox}};
@@ -290,6 +326,53 @@ mod tests {
         let left = store.envelopes(Scope::Mailbox(trash), &Query::All, 10).unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].subject, "The only one");
+    }
+
+    /// A message sent to oneself: received in `from`, and filed here in Sent
+    /// before the server has said which UID that copy has.
+    fn sent_to_oneself(store: &Store, from: MailboxId, account: AccountId, gmail: bool) -> (MailboxId, MessageId) {
+        let sent = store.upsert_mailbox(account, "Sent", MailboxRole::Sent).unwrap();
+        let received = IncomingMessage { gm_msgid: gmail.then_some(77), ..message(from, account, 1, "To me") };
+        let copy = IncomingMessage { mailbox_id: sent, uid: None, gm_msgid: None, ..received.clone() };
+        store.ingest(&[copy]).unwrap();
+        store.ingest(&[received]).unwrap();
+        (sent, store.envelopes(Scope::Mailbox(from), &Query::All, 1).unwrap()[0].id)
+    }
+
+    #[test]
+    fn deleting_for_good_on_gmail_takes_the_waiting_copy_in_sent() {
+        let (store, inbox, account) = store_with_mailbox();
+        let trash = store.upsert_mailbox(account, "Trash", MailboxRole::Trash).unwrap();
+        let (sent, id) = sent_to_oneself(&store, inbox, account, true);
+        let other = IncomingMessage { uid: None, ..message(sent, account, 2, "To someone else") };
+        store.ingest(&[other]).unwrap();
+
+        store.move_message(id, trash).unwrap();
+        assert_eq!(total(&store, sent), 2, "it can be undone yet");
+        store.delete_message(id).unwrap();
+
+        assert_eq!(total(&store, trash), 0);
+        let left = store.envelopes(Scope::Mailbox(sent), &Query::All, 10).unwrap();
+        assert_eq!(left.iter().map(|e| e.subject.as_str()).collect::<Vec<_>>(), ["To someone else"]);
+        assert!(found(&store, "me").is_empty(), "nor is it found");
+    }
+
+    #[test]
+    fn the_copy_in_sent_stays_where_it_is_a_message_of_its_own() {
+        // Not Gmail.
+        let (store, inbox, account) = store_with_mailbox();
+        let trash = store.upsert_mailbox(account, "Trash", MailboxRole::Trash).unwrap();
+        let (sent, id) = sent_to_oneself(&store, inbox, account, false);
+        store.move_message(id, trash).unwrap();
+        store.delete_message(id).unwrap();
+        assert_eq!(total(&store, sent), 1);
+
+        // A draft that was sent leaves Drafts, on Gmail as elsewhere.
+        let (store, _, account) = store_with_mailbox();
+        let drafts = store.upsert_mailbox(account, "Drafts", MailboxRole::Drafts).unwrap();
+        let (sent, id) = sent_to_oneself(&store, drafts, account, true);
+        store.delete_message(id).unwrap();
+        assert_eq!(total(&store, sent), 1);
     }
 
     #[test]

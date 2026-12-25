@@ -345,6 +345,8 @@ impl Workspace {
             tabs.push(crate::workspace::Filter::Priority);
         }
 
+        // The count has no room here, and the filters need what there is.
+        let narrow = self.list_width() < 330.;
         let all = self.all_ticked();
         let counted: SharedString = match (searching, self.settings.messages.conversations) {
             // A search stops at a limit, and says that it did.
@@ -386,7 +388,7 @@ impl Workspace {
                     }))
                     .child(tick_box(all, theme.accent, theme.text_on_accent, theme.text_muted)),
             )
-            .child(div().flex().flex_shrink_0().h_full().gap_4().children(tabs.into_iter().map(
+            .child(div().flex().min_w_0().overflow_hidden().h_full().gap(px(if narrow { 8. } else { 16. })).children(tabs.into_iter().map(
                 |tab| {
                     let on = tab == filter;
                     let label: SharedString = match tab {
@@ -401,6 +403,7 @@ impl Workspace {
                         .flex()
                         .items_center()
                         .h_full()
+                        .flex_shrink_0()
                         .relative()
                         .cursor_pointer()
                         .text_color(if on { theme.text } else { theme.text_muted })
@@ -425,7 +428,7 @@ impl Workspace {
             )))
             .children(self.render_scan_switch(theme, cx))
             .child(div().flex_1())
-            .child(
+            .children((!narrow).then(|| {
                 // Gives way, so that a longer language cuts the count short
                 // rather than pushing the button off the edge.
                 div()
@@ -434,8 +437,8 @@ impl Workspace {
                     .truncate()
                     .text_size(theme.small_text_size)
                     .text_color(theme.text_faint)
-                    .child(counted),
-            )
+                    .child(counted)
+            }))
             .child(
                 // Flips the direction the list reads in — the only order a
                 // mailbox sorts by.

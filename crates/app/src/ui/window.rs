@@ -658,6 +658,7 @@ fn open(id: WindowId, spec: WindowSpec, changed: Signal<u64>) {
 /// whether it is drawn dark.
 #[derive(Clone, Copy, PartialEq)]
 pub struct Surroundings {
+    pub window: WindowId,
     pub width: f32,
     pub dark: bool,
 }
@@ -741,7 +742,7 @@ fn content(id: WindowId, changed: Signal<u64>) -> AnyElement {
     let last = std::cell::Cell::new(None);
     effect(move || {
         let width = watched.state().map_or(0., |state| state.bounds.size.width.0);
-        let now = Surroundings { width, dark: element::dark() };
+        let now = Surroundings { window: id, width, dark: element::dark() };
         if last.replace(Some(now)) != Some(now) {
             // Watchers can invalidate panes. Deliver the change after this
             // effect so it cannot re-enter the graph it is reading.
