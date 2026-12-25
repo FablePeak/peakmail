@@ -10,7 +10,7 @@ use peakmail_core::{
     AccountId, Address, Attachment, Flags, InlineImage, MailboxId, unsubscribe::ListUnsubscribe,
 };
 use peakmail_store::IncomingMessage;
-use mail_parser::{Addr, Message, MessageParser, MimeHeaders};
+use mail_parser::{Addr, Message, MessageParser, MimeHeaders, parsers::MessageStream};
 
 /// Parses one message. Returns `None` only if the bytes are not a message at
 /// all — a malformed body still yields whatever could be recovered, because
@@ -24,18 +24,24 @@ pub fn parse_message(
 ) -> Option<IncomingMessage> {
     let parsed = MessageParser::default().parse(raw)?;
 
-    let from = parsed
+    // The headers a person reads, from a copy with its encoded words joined
+    // when there are any to join. The rest of the message is never copied.
+    let joined = join_encoded_words(&raw[..parsed.root_part().offset_body as usize]);
+    let reparsed = joined.as_deref().and_then(|h| MessageParser::default().parse_headers(h));
+    let headers = reparsed.as_ref().unwrap_or(&parsed);
+
+    let from = headers
         .from()
         .and_then(|a| a.first())
         .map(to_address)
         .unwrap_or_default();
 
-    let to = parsed.to().map(to_addresses).unwrap_or_default();
-    let cc = parsed.cc().map(to_addresses).unwrap_or_default();
+    let to = headers.to().map(to_addresses).unwrap_or_default();
+    let cc = headers.cc().map(to_addresses).unwrap_or_default();
     // The header that decides where a reply goes. A mailing list sets it to
     // itself, and without it every reply to a list is a private message to
     // whoever happened to post.
-    let reply_to = parsed.reply_to().map(to_addresses).unwrap_or_default();
+    let reply_to = headers.reply_to().map(to_addresses).unwrap_or_default();
 
     let attachments: Vec<Attachment> = parsed
         .attachments()
@@ -84,7 +90,7 @@ pub fn parse_message(
         to,
         cc,
         reply_to,
-        subject: parsed.subject().unwrap_or_default().to_string(),
+        subject: headers.subject().unwrap_or_default().to_string(),
         // A message with no parseable Date is filed at the epoch rather than
         // dropped; the list still shows it, just at the bottom.
         date: parsed.date().map(|d| d.to_timestamp()).unwrap_or(0),
@@ -98,6 +104,101 @@ pub fn parse_message(
         list_unsubscribe: ListUnsubscribe::from_message(&parsed),
         gm_msgid: None,
     })
+}
+
+/// Joins encoded words that follow one another in a header block into one, so
+/// that a letter whose bytes are cut between them is whole when the charset is
+/// decoded. `None` when there is nothing to join, which is most mail.
+///
+/// RFC 2047 forbids cutting a letter, and mailers that count bytes do it all
+/// the same. `mail-parser` decodes each word by itself, where half a letter
+/// can only come out as U+FFFD.
+fn join_encoded_words(headers: &[u8]) -> Option<Vec<u8>> {
+    let mut joined = Vec::new();
+    // Everything before this is in `joined` already, or was joined.
+    let mut copied = 0;
+    let mut at = 0;
+
+    while let Some(found) = headers[at..].windows(2).position(|pair| pair == b"=?") {
+        let start = at + found;
+        let Some(first) = encoded_word(headers, start) else {
+            at = start + 2;
+            continue;
+        };
+
+        let mut bytes = first.bytes;
+        let mut end = first.end;
+        let mut words = 1;
+        while let Some(next) = encoded_word(headers, skip_folding(headers, end))
+            && next.charset.eq_ignore_ascii_case(first.charset)
+        {
+            bytes.extend(next.bytes);
+            end = next.end;
+            words += 1;
+        }
+
+        if words > 1 {
+            joined.extend_from_slice(&headers[copied..start]);
+            joined.extend_from_slice(b"=?");
+            joined.extend_from_slice(first.charset);
+            joined.extend_from_slice(b"?B?");
+            joined.extend_from_slice(crate::encoding::base64(&bytes).as_bytes());
+            joined.extend_from_slice(b"?=");
+            copied = end;
+        }
+        at = end;
+    }
+
+    if copied == 0 {
+        return None;
+    }
+    joined.extend_from_slice(&headers[copied..]);
+    Some(joined)
+}
+
+/// One RFC 2047 encoded word, `=?charset?encoding?data?=`.
+struct EncodedWord<'x> {
+    /// Without the language RFC 2231 lets follow it after a `*`.
+    charset: &'x [u8],
+    /// The data as bytes, still in that charset.
+    bytes: Vec<u8>,
+    /// Where the word ends in what it was read from.
+    end: usize,
+}
+
+/// Reads the encoded word that starts at `start`, if one does.
+fn encoded_word(headers: &[u8], start: usize) -> Option<EncodedWord<'_>> {
+    let rest = headers.get(start..)?.strip_prefix(b"=?")?;
+    let charset_end = rest.iter().position(|b| matches!(b, b'?' | b'\n'))?;
+    let [b'?', encoding, b'?', data @ ..] = &rest[charset_end..] else { return None };
+
+    // The decoders `mail-parser` reads these words with, so that both agree on
+    // what is one and where it ends.
+    let mut stream = MessageStream::new(data);
+    let bytes = match encoding {
+        b'b' | b'B' => stream.decode_base64_word()?,
+        b'q' | b'Q' => stream.decode_quoted_printable_word()?,
+        _ => return None,
+    };
+
+    Some(EncodedWord {
+        charset: rest[..charset_end].split(|b| *b == b'*').next()?,
+        bytes,
+        end: headers.len() - data.len() + stream.offset(),
+    })
+}
+
+/// Past the space between two words of one header, including where it is folded
+/// onto the next line. The end of the header is not passed.
+fn skip_folding(headers: &[u8], mut at: usize) -> usize {
+    loop {
+        at += match &headers[at..] {
+            [b' ' | b'\t', ..] => 1,
+            [b'\n', b' ' | b'\t', ..] => 2,
+            [b'\r', b'\n', b' ' | b'\t', ..] => 3,
+            _ => return at,
+        };
+    }
 }
 
 /// The largest attachment worth copying into the database.
@@ -493,6 +594,91 @@ body\r
         let msg = parse(raw);
         assert_eq!(msg.subject, "Café meeting");
         assert_eq!(msg.from.name, "Ána Ruíz");
+    }
+
+    /// `text` as two encoded words, cut after `at` bytes wherever that falls,
+    /// on two lines the way a long header is folded.
+    fn cut_in_two(text: &str, at: usize, encodings: [char; 2]) -> String {
+        let (first, second) = text.as_bytes().split_at(at);
+        let word = |bytes: &[u8], encoding: char| {
+            let data = match encoding {
+                'B' => crate::encoding::base64(bytes),
+                _ => bytes.iter().map(|b| format!("={b:02X}")).collect(),
+            };
+            format!("=?UTF-8?{encoding}?{data}?=")
+        };
+        format!("{}\r\n {}", word(first, encodings[0]), word(second, encodings[1]))
+    }
+
+    #[test]
+    fn a_letter_cut_across_two_encoded_words_is_put_back_together() {
+        // Seen in a bank's newsletter: "ứ" is three bytes, and a mailer that
+        // counts bytes to decide where a word ends can stop after two.
+        let text = "Tăng hạn mức thẻ";
+        for encodings in [['B', 'B'], ['Q', 'Q'], ['B', 'Q']] {
+            for at in 0..=text.len() {
+                let words = cut_in_two(text, at, encodings);
+                let msg = parse_raw(&format!(
+                    "From: {words} <a@example.com>\r\n\
+                     To: \"{words}\" <b@example.com>, Bo <bo@example.com>\r\n\
+                     Cc: {words} <c@example.com>\r\n\
+                     Reply-To: {words} <r@example.com>\r\n\
+                     Subject: Re: {words}\r\n\
+                     \r\n\
+                     body\r\n"
+                ));
+                let cut = format!("{encodings:?} cut at {at}");
+                assert_eq!(msg.subject, format!("Re: {text}"), "{cut}");
+                assert_eq!(msg.from, Address::new(text, "a@example.com"), "{cut}");
+                assert_eq!(msg.to[0], Address::new(text, "b@example.com"), "{cut}");
+                assert_eq!(msg.to[1], Address::new("Bo", "bo@example.com"), "{cut}");
+                assert_eq!(msg.cc, [Address::new(text, "c@example.com")], "{cut}");
+                assert_eq!(msg.reply_to, [Address::new(text, "r@example.com")], "{cut}");
+                assert!(msg.plain.contains("body"), "{cut}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_subject_cut_in_the_middle_of_a_letter_reads_as_it_was_written() {
+        // The same as it looks on the wire, "hạn mức" cut inside "ứ".
+        for subject in [
+            "=?utf-8?B?aOG6oW4gbeG7?=\r\n =?utf-8?B?qWM=?=",
+            "=?utf-8?Q?h=E1=BA=A1n_m=E1=BB?=\r\n =?utf-8?Q?=A9c?=",
+        ] {
+            let msg = parse_raw(&format!("From: a@example.com\r\nSubject: {subject}\r\n\r\nx\r\n"));
+            assert_eq!(msg.subject, "hạn mức", "{subject}");
+        }
+    }
+
+    #[test]
+    fn encoded_words_that_do_not_belong_together_stay_apart() {
+        // Two charsets, and plain text between two words of the same one.
+        let msg = parse_raw(
+            "From: =?utf-8?B?w4FuYQ==?= Maria =?utf-8?B?UnXDrXo=?= <ana@example.com>\r\n\
+             Subject: =?iso-8859-1?Q?Caf=E9?= =?utf-8?Q?_h=E1=BB=8Dp?=\r\n\
+             \r\n\
+             x\r\n",
+        );
+        assert_eq!(msg.subject, "Café họp");
+        assert_eq!(msg.from.name, "Ána Maria Ruíz");
+
+        // The last word of one header and the first of the next, and words
+        // with nothing beside them: nothing to join, so nothing is copied.
+        assert_eq!(join_encoded_words(b"Subject: =?utf-8?Q?a?=\r\n=?utf-8?Q?b?=: c\r\n\r\n"), None);
+        assert_eq!(join_encoded_words(b"Subject: =?utf-8?Q?a?= b\r\n\r\n"), None);
+        assert_eq!(join_encoded_words(SAMPLE), None);
+    }
+
+    #[test]
+    fn a_message_that_stops_anywhere_is_still_read_without_a_panic() {
+        let raw = format!(
+            "From: {words} <a@example.com>\r\nSubject: {words}\r\n\r\nbody\r\n",
+            words = cut_in_two("hạn mức", 9, ['B', 'Q'])
+        );
+        for end in 0..=raw.len() {
+            parse_message(&raw.as_bytes()[..end], AccountId(1), MailboxId(1), None, Flags::default());
+        }
     }
 
     #[test]

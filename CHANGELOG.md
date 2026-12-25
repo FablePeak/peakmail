@@ -16,6 +16,9 @@ the first time PeakMail opens.
 
 - While a slow message loaded, the one before it stayed in the reader under the
   new selection. It is taken away after a moment now.
+- Some subjects and names showed `��` in the middle of a word, as in "hạn m��c",
+  when the sender had cut a letter in two. New mail reads as it was written; mail
+  already downloaded keeps the subject it was saved with.
 
 ## 0.3.0
 
