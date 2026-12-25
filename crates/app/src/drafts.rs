@@ -1,8 +1,11 @@
-//! The messages you started and have not sent.
+//! The messages you started and have not sent, here or on another device.
 //!
 //! A row in the sidebar and a list in place of the messages, over the drafts
 //! this computer keeps: a composer that is closed, a send that failed, one
 //! left open when PeakMail quit. Pressing one goes on writing it.
+//!
+//! Those in the accounts' own Drafts folders are in the list too. Pressing one
+//! of them reads it off the server first, and makes it one of the above.
 //!
 //! What is listed is read from the store each time a draft changes, and only
 //! what a row shows: the body in full, and the files, are read when one is
@@ -13,7 +16,8 @@ use std::collections::HashSet;
 use crate::ui::prelude::*;
 use crate::ui::{AnyElement, Context, FontWeight, SharedString, div, panes, px, svg};
 use peakmail_core::Address;
-use peakmail_store::{DraftSummary, Scope};
+use peakmail_core::MessageId;
+use peakmail_store::{DraftId, DraftSummary, Scope};
 
 use crate::{
     clock::{local_offset, now_seconds},
@@ -35,7 +39,25 @@ pub struct Drafts {
     /// The row the arrow keys are on.
     cursor: usize,
     /// The one whose Discard has been pressed once.
-    confirming: Option<i64>,
+    confirming: Option<DraftId>,
+    /// The one being read off the server to be opened.
+    fetching: Option<MessageId>,
+}
+
+/// Reads a server's draft into the store, and says which row it is.
+async fn fetch(store: peakmail_store::Store, message: MessageId) -> anyhow::Result<i64> {
+    use anyhow::Context as _;
+
+    let origin = store.message_origin(message)?.with_context(|| tr("That draft is gone"))?;
+    let id = store.header(message, "message-id")?.unwrap_or_default();
+    let config = peakmail_net::Config::load(peakmail_net::Config::default_path())?;
+    let account = config
+        .accounts
+        .iter()
+        .find(|a| a.email.eq_ignore_ascii_case(&origin.email))
+        .with_context(|| trf("no account configured for {address}", &[("address", &origin.email)]))?;
+    let draft = peakmail_net::drafts::fetch_draft(account, &origin, &id).await?;
+    store.adopt_draft(message, &draft, now_seconds())
 }
 
 /// Who a draft is to, as its row says it.
@@ -44,6 +66,16 @@ fn recipients(draft: &DraftSummary) -> String {
     match names.is_empty() {
         true => tr("(no recipients)").to_string(),
         false => trf("To {names}", &[("names", &names.join(", "))]),
+    }
+}
+
+impl Drafts {
+    /// The ones kept here, the last touched first.
+    pub(crate) fn local(&self) -> impl Iterator<Item = (i64, &DraftSummary)> + Clone {
+        self.list.iter().filter_map(|draft| match draft.id {
+            DraftId::Local(id) => Some((id, draft)),
+            DraftId::Server(_) => None,
+        })
     }
 }
 
@@ -63,7 +95,11 @@ impl Workspace {
                 return;
             }
         };
-        list.retain(|draft| !self.drafts.sending.contains(&draft.id));
+        list.retain(|draft| !matches!(draft.id, DraftId::Local(id) if self.drafts.sending.contains(&id)));
+        if self.demo {
+            // There is no server behind them to open one from.
+            list.retain(|draft| matches!(draft.id, DraftId::Local(_)));
+        }
         if list != self.drafts.list {
             self.drafts.cursor = self.drafts.cursor.min(list.len().saturating_sub(1));
             self.drafts.list = list;
@@ -88,6 +124,47 @@ impl Workspace {
         }
     }
 
+    /// Goes on writing one of the list, wherever it is.
+    fn open_listed_draft(&mut self, id: DraftId, cx: &mut Context<Self>) {
+        match id {
+            DraftId::Local(id) => self.open_saved_draft(id, cx),
+            DraftId::Server(message) => self.open_server_draft(message, cx),
+        }
+    }
+
+    /// Reads a draft begun on another device, and opens it.
+    fn open_server_draft(&mut self, message: MessageId, cx: &mut Context<Self>) {
+        self.drafts.confirming = None;
+        if self.drafts.fetching == Some(message) {
+            return;
+        }
+        self.drafts.fetching = Some(message);
+        self.say(tr("Opening the draft\u{2026}"), cx);
+        let store = self.store.clone();
+        cx.spawn(async move |this, cx| {
+            let fetched = cx.background_executor().spawn(fetch(store, message)).await;
+            this.update(cx, |this, cx| {
+                // Another was pressed since: that is the one that is wanted.
+                if this.drafts.fetching != Some(message) {
+                    return;
+                }
+                this.drafts.fetching = None;
+                match fetched {
+                    Ok(id) => {
+                        this.status = String::new();
+                        this.refresh_drafts(cx);
+                        this.open_saved_draft(id, cx);
+                    }
+                    Err(e) => {
+                        this.say(trf("Could not open: {error}", &[("error", &format!("{e:#}"))]), cx)
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Moves the arrow keys' row. Whether there was a list of drafts to move
     /// in.
     pub(crate) fn step_draft(&mut self, by: isize, cx: &mut Context<Self>) -> bool {
@@ -107,7 +184,7 @@ impl Workspace {
             return false;
         }
         if let Some(id) = self.drafts.list.get(self.drafts.cursor).map(|draft| draft.id) {
-            self.open_saved_draft(id, cx);
+            self.open_listed_draft(id, cx);
         }
         true
     }
@@ -126,11 +203,13 @@ impl Workspace {
 
     /// Asks the first time, and throws the draft away the second: there is no
     /// Trash behind this to get it back from.
-    fn discard_saved_draft(&mut self, id: i64, cx: &mut Context<Self>) {
+    fn discard_saved_draft(&mut self, id: DraftId, cx: &mut Context<Self>) {
         // Being written right now. Its own window has a Discard, and one that
         // knows what has been typed since.
-        if self.composer_of_draft(id, cx).is_some() {
-            self.open_saved_draft(id, cx);
+        if let DraftId::Local(local) = id
+            && self.composer_of_draft(local, cx).is_some()
+        {
+            self.open_saved_draft(local, cx);
             return;
         }
         if self.drafts.confirming != Some(id) {
@@ -139,10 +218,17 @@ impl Workspace {
             return;
         }
         self.drafts.confirming = None;
-        if self.restored_draft == Some(id) {
-            self.restored_draft = None;
-        }
-        match self.store.delete_draft(id) {
+        let discarded = match id {
+            DraftId::Local(id) => {
+                if self.restored_draft == Some(id) {
+                    self.restored_draft = None;
+                }
+                self.store.delete_draft(id)
+            }
+            DraftId::Server(message) => self.store.delete_message(message),
+        };
+        self.schedule_push(cx);
+        match discarded {
             Ok(()) => self.say(tr("Draft discarded"), cx),
             Err(e) => self.say(trf("Could not discard the draft: {e}", &[("e", &e)]), cx),
         }
@@ -226,6 +312,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = draft.id;
+        // Local and server rows are numbered apart, so an element needs both.
+        let element = match id {
+            DraftId::Local(id) => id as usize * 2,
+            DraftId::Server(id) => id.0 as usize * 2 + 1,
+        };
         let here = index == self.drafts.cursor;
         let asking = self.drafts.confirming == Some(id);
         let subject = match draft.subject.trim() {
@@ -235,7 +326,7 @@ impl Workspace {
         let line = || div().w_full().min_w_0().truncate();
 
         div()
-            .id(("draft", id as usize))
+            .id(("draft", element))
             .flex()
             .items_center()
             .gap_3()
@@ -251,7 +342,7 @@ impl Workspace {
                 window.focus(&this.list_focus);
                 this.drafts.cursor = index;
                 cx.notify_panes(panes::LIST);
-                this.open_saved_draft(id, cx);
+                this.open_listed_draft(id, cx);
             }))
             .child(
                 div()
@@ -301,7 +392,7 @@ impl Workspace {
             )
             .child(
                 button(
-                    ("discard-draft", id as usize),
+                    ("discard-draft", element),
                     theme,
                     if asking { ButtonKind::Destructive } else { ButtonKind::Danger },
                 )

@@ -208,7 +208,7 @@ pub struct ServerAbilities {
 /// same queue, and reading it does not empty it: both would run the same
 /// operations. For a move that has been undone since, the second time round
 /// would redo it.
-fn turn(account_id: AccountId) -> Arc<smol::lock::Mutex<()>> {
+pub(crate) fn turn(account_id: AccountId) -> Arc<smol::lock::Mutex<()>> {
     static TURNS: LazyLock<Mutex<HashMap<i64, Arc<smol::lock::Mutex<()>>>>> = LazyLock::new(Default::default);
     TURNS.lock().unwrap_or_else(|e| e.into_inner()).entry(account_id.0).or_default().clone()
 }
@@ -277,7 +277,7 @@ fn describe(kind: &OpKind) -> &'static str {
     }
 }
 
-async fn abilities(session: &mut super::imap::Session) -> ServerAbilities {
+pub(crate) async fn abilities(session: &mut super::imap::Session) -> ServerAbilities {
     match session.capabilities().await {
         Ok(caps) => ServerAbilities {
             mv: caps.has_str("MOVE"),
@@ -361,17 +361,29 @@ async fn run_batch(
             expunge(session, &set, abilities).await
         }
 
-        OpKind::Delete => {
-            store_flags(session, &set, "+FLAGS.SILENT (\\Deleted)").await?;
-            expunge(session, &set, abilities).await
-        }
+        OpKind::Delete => delete(session, &set, abilities).await,
     }
+}
+
+/// Removes messages from the selected folder for good.
+pub(crate) async fn delete(
+    session: &mut super::imap::Session,
+    set: &str,
+    abilities: ServerAbilities,
+) -> Result<()> {
+    store_flags(session, set, "+FLAGS.SILENT (\\Deleted)").await?;
+    expunge(session, set, abilities).await
 }
 
 /// The UID a message has in the selected folder, found by its `Message-ID`.
 ///
 /// The highest when there are several: the copy that was just put there.
-async fn find(session: &mut super::imap::Session, rfc_message_id: &str) -> Result<Option<u32>> {
+pub(crate) async fn find(session: &mut super::imap::Session, rfc_message_id: &str) -> Result<Option<u32>> {
+    Ok(find_all(session, rfc_message_id).await?.into_iter().max())
+}
+
+/// The UIDs of every message with this `Message-ID` in the selected folder.
+pub(crate) async fn find_all(session: &mut super::imap::Session, rfc_message_id: &str) -> Result<Vec<u32>> {
     let id = rfc_message_id.trim().trim_start_matches('<').trim_end_matches('>');
     // It goes into a quoted string, and a header can hold anything.
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_graphic() && c != '"' && c != '\\') {
@@ -381,7 +393,7 @@ async fn find(session: &mut super::imap::Session, rfc_message_id: &str) -> Resul
         .uid_search(format!("HEADER Message-ID \"{id}\""))
         .await
         .map_err(|e| anyhow!("looking for a moved message: {e}"))?;
-    Ok(found.into_iter().max())
+    Ok(found.into_iter().collect())
 }
 
 /// Issues a `UID STORE` and drains its response.

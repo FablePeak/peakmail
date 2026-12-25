@@ -5,6 +5,18 @@ A section here for a version, if there is one, is its release notes;
 notes are the commit subjects since the last tag. Write for someone who has the
 app and not the source: what changed for them, not which files moved.
 
+## 0.3.1
+
+**Drafts follow you.** A draft is kept in your account's Drafts folder as well as
+on this computer, so a message begun here can be finished on your phone or in
+webmail, and the other way round. The drafts you already have are copied there
+the first time PeakMail opens.
+
+**Fixed:**
+
+- While a slow message loaded, the one before it stayed in the reader under the
+  new selection. It is taken away after a moment now.
+
 ## 0.3.0
 
 **An installer.** Open `PeakMail-Setup.exe` and PeakMail is in the Start menu and

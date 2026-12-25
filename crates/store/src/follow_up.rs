@@ -10,7 +10,7 @@
 
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
-use peakmail_core::{AccountId, MessageId};
+use peakmail_core::{AccountId, Flags, MessageId};
 
 use crate::Store;
 
@@ -87,7 +87,7 @@ impl Store {
     /// quotes the sent one in its threading headers, or one filed in its
     /// thread. Your own later message counts too — following up, or carrying
     /// on in another reply, is the conversation moving, and the newer message
-    /// is watched in its own right.
+    /// is watched in its own right. One not sent yet does not count.
     pub fn settle_reminders(&self) -> Result<usize> {
         let this = self.lock();
         let settled = this.conn.execute(
@@ -95,6 +95,7 @@ impl Store {
                  SELECT 1 FROM messages r
                  WHERE r.account_id = follow_ups.account_id
                    AND r.date_ts > follow_ups.sent_at
+                   AND r.flags & ?1 = 0
                    AND instr(r.rfc_message_id, follow_ups.message_id) = 0
                    AND (instr(r.in_reply_to, follow_ups.message_id) > 0
                         OR instr(r.refs, follow_ups.message_id) > 0
@@ -104,7 +105,7 @@ impl Store {
                                   (follow_ups.message_id, '<' || follow_ups.message_id || '>')
                         ))
              )",
-            [],
+            [Flags::DRAFT],
         )?;
         Ok(settled)
     }

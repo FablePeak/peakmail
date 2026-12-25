@@ -31,7 +31,11 @@ pub fn pane(elapsed: Duration) {
 
 pub fn run(workspace: Entity<Workspace>) {
     ui::spawn_local(async move {
-        if let Err(e) = exercise(workspace).await {
+        let outcome = match std::env::var_os("PEAKMAIL_STRESS_READER") {
+            Some(_) => reader(workspace).await,
+            None => exercise(workspace).await,
+        };
+        if let Err(e) = outcome {
             FAILED.store(true, Ordering::Relaxed);
             eprintln!("scroll-stress FAILED: {e}");
         }
@@ -183,5 +187,99 @@ async fn exercise(workspace: Entity<Workspace>) -> anyhow::Result<()> {
         list.visible_range()
     );
     println!("scroll-stress OK");
+    Ok(())
+}
+
+/// Moves the selection about faster than messages can be read, back to where
+/// it was among other ways, and checks that the reader ends on the selected
+/// message and never stays on another. The largest messages are half of it.
+///
+/// Run with PEAKMAIL_STRESS_READER=1 as well, and with `--db` on a copy of a
+/// mailbox to try it on real mail: what it stops on is marked read.
+async fn reader(workspace: Entity<Workspace>) -> anyhow::Result<()> {
+    // Clocked rather than by frames: a covered window draws none.
+    let tick = || smol::Timer::after(Duration::from_millis(8));
+    let opened = Instant::now();
+    let count = loop {
+        tick().await;
+        let rows = ui::with_app(|app| workspace.update(app, |w, _| w.perf.last_query_rows)).unwrap_or(0);
+        if rows > 0 {
+            break rows;
+        }
+        anyhow::ensure!(opened.elapsed() < Duration::from_secs(30), "list did not load");
+    };
+    let largest = ui::with_app(|app| {
+        workspace.update(app, |w, _| {
+            let mut rows: Vec<usize> = (0..count).collect();
+            rows.sort_by_key(|&i| std::cmp::Reverse(w.envelopes.get(i).map_or(0, |e| e.size)));
+            rows.truncate(200);
+            rows
+        })
+    })
+    .ok_or_else(|| anyhow::anyhow!("window closed"))?;
+
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut random = move |below: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % below as u64) as usize
+    };
+    let select = |row: usize| ui::with_app(|app| workspace.update(app, |w, cx| w.select(row, cx)));
+    // Whether the reader has the selected message, and whether it has another.
+    let state = || {
+        ui::with_app(|app| {
+            workspace.update(app, |w, _| {
+                let selected = w.selected_envelope().map(|e| e.id);
+                let open = w.open.as_ref().map(|open| open.envelope.id);
+                (open == selected, open.is_some() && open != selected)
+            })
+        })
+        .ok_or_else(|| anyhow::anyhow!("window closed"))
+    };
+
+    let (mut slowest, mut longest_other) = (Duration::ZERO, Duration::ZERO);
+    let started = Instant::now();
+    let mut rounds = 0;
+    eprintln!("reader-stress begins, {count} rows");
+    while started.elapsed() < Duration::from_secs(35) {
+        let mut pick = || match random(2) {
+            0 => largest[random(largest.len())],
+            _ => random(count),
+        };
+        let (a, b, c) = (pick(), pick(), pick());
+        let moves: &[usize] = match rounds % 4 {
+            0 => &[a, b, a],
+            1 => &[a, b, a, b],
+            2 => &[a, b, c, b],
+            _ => &[a],
+        };
+        for &row in moves {
+            select(row);
+            for _ in 0..random(4) {
+                tick().await;
+            }
+        }
+        let settled = Instant::now();
+        loop {
+            let (right, other) = state()?;
+            if other {
+                longest_other = longest_other.max(settled.elapsed());
+            }
+            if right {
+                break;
+            }
+            anyhow::ensure!(settled.elapsed() < Duration::from_secs(20), "round {rounds}: never opened");
+            tick().await;
+        }
+        slowest = slowest.max(settled.elapsed());
+        // A load left over from an earlier move has this long to land on top.
+        for _ in 0..6 {
+            tick().await;
+            anyhow::ensure!(state()?.0, "round {rounds}: replaced by another message");
+        }
+        rounds += 1;
+    }
+    eprintln!("reader-stress rounds={rounds} slowest={slowest:?} longest_other={longest_other:?}");
     Ok(())
 }

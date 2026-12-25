@@ -9,6 +9,7 @@ pub mod chatgpt;
 pub mod claude;
 pub mod compose;
 pub mod config;
+pub mod drafts;
 pub mod encoding;
 pub mod http;
 pub mod idle;

@@ -63,8 +63,12 @@ included. The one command that has to be predictable is the one called New.
 **Drafts** in the sidebar lists every message you have not sent yet, newest
 first, and is there whenever there is one. Click a draft, or press `enter` on it,
 to go on writing. Press **Discard** on it, or `backspace`, to delete it: twice, since a deleted draft
-does not come back. Drafts are kept on this computer and are
-not copied to your mail server.
+does not come back.
+
+A draft is copied to your account's own Drafts folder when you close it, so a
+message begun here can be finished on your phone or in webmail. One begun or
+changed there is listed here after the next full sync. Discarding or sending
+it removes the copy as well.
 
 **Attachments** go on with **Attach** at the top, by dropping files
 anywhere on the composer window, or by pasting an image straight from the

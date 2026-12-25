@@ -490,7 +490,9 @@ fn run(start: Start, cx: &mut App) {
     let workspace = mailbox.entity(cx).expect("the mailbox window was just opened");
     workspace.update(cx, |workspace, _| workspace.mail_window = Some(mailbox.clone()));
     #[cfg(debug_assertions)]
-    if demo && std::env::var("PEAKMAIL_STRESS_SCROLL").as_deref() == Ok("1") {
+    if (demo || std::env::var_os("PEAKMAIL_STRESS_READER").is_some())
+        && std::env::var("PEAKMAIL_STRESS_SCROLL").as_deref() == Ok("1")
+    {
         scroll_stress::run(workspace.clone());
     }
 

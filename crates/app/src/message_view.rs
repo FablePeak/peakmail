@@ -67,6 +67,10 @@ impl Workspace {
                 // message" over an empty list is a dead end.
                 if self.is_first_run() {
                     self.render_welcome(theme, cx)
+                } else if self.loading.is_some() {
+                    // On its way, and slow: nothing yet, rather than a request
+                    // to select what has been selected.
+                    div().flex_1().into_any_element()
                 } else {
                     div()
                         .flex()

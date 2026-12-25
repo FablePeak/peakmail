@@ -12,6 +12,7 @@
 
 pub mod book;
 pub mod demo;
+pub mod drafts;
 pub mod follow_up;
 pub mod outbox;
 pub mod people;
@@ -117,16 +118,32 @@ pub enum Scope {
     /// one list, the same front door [`Scope::Account`] is for one account.
     /// A search from it looks through every folder of every account.
     Everything,
-    /// The messages being written on this computer, which are drafts and not
+    /// The messages being written, which are drafts and not
     /// mail: no list of messages has anything in it here. See
     /// [`Store::draft_summaries`].
     Drafts,
 }
 
+/// Where a listed draft is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DraftId {
+    /// Here: a row that [`Store::draft`] reads.
+    Local(i64),
+    /// Begun somewhere else, and only a message in an account's Drafts folder
+    /// until it is opened. See [`Store::adopt_draft`].
+    Server(MessageId),
+}
+
+impl Default for DraftId {
+    fn default() -> Self {
+        DraftId::Local(0)
+    }
+}
+
 /// What a list of drafts says about one of them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DraftSummary {
-    pub id: i64,
+    pub id: DraftId,
     /// Everyone it goes to, those in Cc and Bcc after the rest.
     pub to: Vec<Address>,
     pub subject: String,
@@ -1097,6 +1114,11 @@ impl Store {
         let mut kept = HashMap::new();
         for row in rows {
             let (envelope, message_id, role) = row?;
+            // An answer that is still being written is not part of what was
+            // said, unless it is what was opened.
+            if envelope.flags.is_draft() && !open.flags.is_draft() {
+                continue;
+            }
             let rank = (
                 envelope.id != open.id,
                 envelope.mailbox_id != open.mailbox_id,
@@ -1553,10 +1575,29 @@ impl Store {
         // describing a message it no longer carries.
         let tx = this.conn.transaction()?;
 
-        let id = match id {
+        // Gone while it was open: sent or discarded on another device. What is
+        // being written is worth more than that, so it is saved as new, files
+        // and all.
+        let known = match id {
+            Some(id) => tx
+                .query_row("SELECT id FROM drafts WHERE id = ?1", [id], |r| r.get::<_, i64>(0))
+                .optional()?,
+            None => None,
+        };
+        let files = if known.is_none() { DraftFiles::Replace } else { files };
+
+        let id = match known {
             Some(id) => {
+                // A save that changes nothing, which is what closing a draft
+                // that was only looked at is, is not a new version of it.
                 tx.execute(
-                    "UPDATE drafts SET from_addr = ?2, to_addrs = ?3, cc_addrs = ?4,
+                    "UPDATE drafts SET
+                            revision = revision + (?16 OR NOT (
+                                from_addr IS ?2 AND to_addrs IS ?3 AND cc_addrs IS ?4
+                                AND bcc_addrs IS ?5 AND subject IS ?6 AND body IS ?7
+                                AND in_reply_to IS ?8 AND refs IS ?9 AND format IS ?13
+                                AND quoted_html IS ?14 AND html IS ?15)),
+                            push_tries = 0, from_addr = ?2, to_addrs = ?3, cc_addrs = ?4,
                             bcc_addrs = ?5, subject = ?6, body = ?7, in_reply_to = ?8,
                             refs = ?9, replying_to = ?10, updated_ts = ?11, forwarding = ?12,
                             format = ?13, quoted_html = ?14, html = ?15
@@ -1564,7 +1605,7 @@ impl Store {
                     params![
                         id, from, to, cc, bcc, draft.subject, draft.body, in_reply_to, refs,
                         replying_to, now, forwarding, draft.format.as_str(), draft.quoted_html,
-                        draft.html
+                        draft.html, files == DraftFiles::Replace
                     ],
                 )?;
                 id
@@ -1626,7 +1667,8 @@ impl Store {
     }
 
     /// Every unsent draft as a list shows it, most recently touched first:
-    /// without the files, and with only the start of the text.
+    /// without the files, and with only the start of the text. Those begun on
+    /// another device are among them, as they are in the servers' folders.
     pub fn draft_summaries(&self) -> Result<Vec<DraftSummary>> {
         let this = self.lock();
         let mut stmt = this.conn.prepare_cached(
@@ -1640,7 +1682,7 @@ impl Store {
                 to.extend(address::decode_list(&row.get::<_, String>(column)?));
             }
             Ok(DraftSummary {
-                id: row.get(0)?,
+                id: DraftId::Local(row.get(0)?),
                 to,
                 subject: row.get(4)?,
                 snippet: html::snippet(&row.get::<_, String>(5)?, "", 200),
@@ -1648,7 +1690,10 @@ impl Store {
                 files: row.get::<_, i64>(7)? as usize,
             })
         })?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let mut list: Vec<DraftSummary> = rows.collect::<Result<_, _>>()?;
+        list.extend(Store::server_drafts(&this.conn)?);
+        list.sort_by_key(|draft| std::cmp::Reverse(draft.updated));
+        Ok(list)
     }
 
     fn read_drafts(&self, only: Option<i64>) -> Result<Vec<(i64, Draft)>> {
@@ -1727,10 +1772,14 @@ impl Store {
         Ok(rows)
     }
 
-    /// Throws a draft away: sent, or discarded.
+    /// Throws a draft away: sent, or discarded. Its copy on the server is
+    /// marked to go as well.
     pub fn delete_draft(&self, id: i64) -> Result<()> {
-        let this = self.lock();
-        this.conn.execute("DELETE FROM drafts WHERE id = ?1", [id])?;
+        let mut this = self.lock();
+        let tx = this.conn.transaction()?;
+        Store::owe_copy_removal(&tx, id)?;
+        tx.execute("DELETE FROM drafts WHERE id = ?1", [id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -2577,7 +2626,7 @@ fn decode_attachments(encoded: &str) -> Vec<Attachment> {
 ///
 /// Every `if version < n` block below has to leave the database at this
 /// number; they are applied in order for exactly that reason.
-pub const SCHEMA_VERSION: u32 = 24;
+pub const SCHEMA_VERSION: u32 = 25;
 
 impl Inner {
     fn migrate(&mut self) -> Result<()> {
@@ -3121,6 +3170,12 @@ impl Inner {
             self.conn.execute_batch("PRAGMA user_version = 24;")?;
         }
 
+        if version < 25 {
+            // Which message on the server is a draft's copy, and which copies
+            // are to be removed from there. See `drafts`.
+            Store::migrate_draft_copies(self)?;
+        }
+
         // The FTS index is created separately: contentless-delete needs a
         // recent SQLite, and an old one should cost search, not startup.
         let fts = self.conn.execute_batch(
@@ -3352,7 +3407,7 @@ mod tests {
         let other = store.save_draft(None, &Draft::default(), 50, DraftFiles::Replace).unwrap();
 
         let list = store.draft_summaries().unwrap();
-        assert_eq!(list.iter().map(|d| d.id).collect::<Vec<_>>(), [id, other]);
+        assert_eq!(list.iter().map(|d| d.id).collect::<Vec<_>>(), [DraftId::Local(id), DraftId::Local(other)]);
         assert_eq!(list[0].to.len(), 2, "a blind copy is somebody it goes to");
         assert_eq!((list[0].subject.as_str(), list[0].updated, list[0].files), ("Lunch", 100, 1));
         assert!(list[0].snippet.starts_with("Friday?"), "{}", list[0].snippet);

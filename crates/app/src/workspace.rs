@@ -532,7 +532,9 @@ pub struct Workspace {
     /// Without this the second asked a moment after the first, looked like a
     /// cursor travelling, and threw the first load away to start again behind
     /// the travel debounce — 90ms on every click, for nothing.
-    loading: Option<(MessageId, bool)>,
+    pub(crate) loading: Option<(MessageId, bool)>,
+    /// Takes the message before off the reader when the next one is slow.
+    overstay_task: Option<Task<()>>,
     /// Held so a sync keeps running; dropping the task would cancel it.
     sync_task: Option<Task<()>>,
     /// The backfill in flight, and the flag that stops a second one starting.
@@ -763,6 +765,7 @@ impl Workspace {
             search_pause: None,
             body_task: None,
             loading: None,
+            overstay_task: None,
             sync_task: None,
             backfill_task: None,
             backfilling: false,
@@ -1408,6 +1411,22 @@ impl Workspace {
         let moving = self.selection_moved_at.elapsed() < TRAVELLING;
         self.selection_moved_at = Instant::now();
         self.loading = Some((message, showing_thread));
+
+        // The message before stays up while this one is read, which is a few
+        // milliseconds and spares the reader a blink. A slow one is another
+        // matter: that would be one message under another's row.
+        self.overstay_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(OVERSTAY).await;
+            this.update(cx, |this, cx| {
+                let waiting = this.loading.is_some_and(|(id, _)| id == message);
+                if waiting && this.open.as_ref().is_some_and(|open| open.envelope.id != message) {
+                    this.open = None;
+                    this.thread.clear();
+                    cx.notify_panes(OPEN_MESSAGE);
+                }
+            })
+            .ok();
+        }));
 
         self.body_task = Some(cx.spawn(async move |this, cx| {
             if moving {
@@ -3078,8 +3097,7 @@ impl Workspace {
     fn restore_draft(&mut self, cx: &mut Context<Self>) {
         self.refresh_drafts(cx);
         // The newest is the one to bring back; the rest are listed in Drafts.
-        let Some(draft) = self.drafts.list.first() else { return };
-        let id = draft.id;
+        let Some((id, draft)) = self.drafts.local().next() else { return };
 
         // Sticky, because the first reload of the message list lands moments
         // after this and would otherwise clear it before it was read.
@@ -3166,6 +3184,8 @@ impl Workspace {
                         {
                             log::error!("sent, but the draft would not delete: {e}");
                         }
+                        // The draft's copy on the server goes as well.
+                        this.schedule_push(cx);
                         this.status = match subject.as_str() {
                             "" => tr("Message sent").into(),
                             subject => trf("Sent \u{201c}{subject}\u{201d}", &[("subject", &subject)]),
@@ -4420,6 +4440,9 @@ impl Workspace {
 
             this.update(cx, |this, cx| {
                 this.activities.end(ActivityKind::Push);
+                this.refresh_drafts(cx);
+                // A draft filed or removed on the server changes its folder.
+                this.refresh_folders_async(cx);
                 // Not while a sync is talking: it is drawing the same queue
                 // down and its own report is the more complete one.
                 if !failures.is_empty() && !this.syncing {
@@ -5017,6 +5040,8 @@ impl Workspace {
 
                 this.refresh_folders_async(cx);
                 this.reload(cx);
+                // Some may have been begun, sent or discarded elsewhere.
+                this.refresh_drafts(cx);
                 // The people index grew in the same transactions as the mail.
                 crate::clients::mail_changed(cx);
                 // Accounts can be added and removed while the app is running,
@@ -5163,6 +5188,10 @@ const FIRST_PAGE: usize = 300;
 /// Slower than key repeat, so holding an arrow key or backspace reads as one
 /// movement rather than a series of deliberate openings.
 const TRAVELLING: Duration = Duration::from_millis(250);
+
+/// How long the message before may stay in the reader while the selected one
+/// is being read.
+const OVERSTAY: Duration = Duration::from_millis(300);
 
 /// How long the cursor has to stop before the message under it is read.
 ///

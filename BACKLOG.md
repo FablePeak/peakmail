@@ -9,23 +9,7 @@ is missing here is done. The original list is in this file's history.
 
 ---
 
-## Correctness
-
-### 1. Reader shows the wrong message for the selected row — verify
-The cause that was found, a race in the body loader when the selection went A,
-B, A, is fixed: a completed load whose message is no longer selected is
-discarded.
-
-What is left is checking that against real mail, and finding any remaining
-cause. Slow-loading messages (60KB+ marketing HTML) widen any remaining window,
-so test with those.
-
 ## Mail
-
-### 9. Sync drafts to the server
-Drafts are saved on this computer and listed under Drafts in the sidebar. They
-are not copied to the account's IMAP Drafts folder, so a message begun here
-cannot be finished on a phone or in webmail, nor the other way round.
 
 ### OAuth for other providers
 Google and Microsoft sign in through the browser. Everything else needs a

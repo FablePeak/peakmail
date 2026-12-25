@@ -1036,6 +1036,7 @@ pub const VIETNAMESE: &[(&str, &str)] = &[
     ("(no recipients)", "(chưa có người nhận)"),
     ("To {names}", "Gửi {names}"),
     ("That draft is gone", "Thư nháp đó không còn nữa"),
+    ("Opening the draft\u{2026}", "Đang mở thư nháp\u{2026}"),
     ("Could not discard the draft: {e}", "Không bỏ được thư nháp: {e}"),
     ("{n} draft", "{n} thư nháp"),
     ("{n} drafts", "{n} thư nháp"),

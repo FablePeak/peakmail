@@ -781,6 +781,8 @@ impl Composer {
 
         self.workspace
             .update(cx, |workspace, cx| {
+                // To the account's Drafts folder too, to go on elsewhere.
+                workspace.schedule_push(cx);
                 workspace.restored_draft = Some(id);
                 let key = crate::keys::native("cmd-shift-d");
                 workspace.status = match subject.as_str() {
@@ -800,6 +802,8 @@ impl Composer {
         self.settled.set(true);
         if self.group.is_none() {
             self.forget(cx);
+            // Its copy on the server, if it had got that far.
+            self.workspace.update(cx, |workspace, cx| workspace.schedule_push(cx)).ok();
             self.tell_mailbox(tr("Draft discarded").into(), cx);
         }
         window.remove_window();
@@ -2328,7 +2332,7 @@ impl Workspace {
     /// newest of the drafts listed in the sidebar's Drafts.
     pub fn resume_draft(&mut self, cx: &mut Context<Self>) {
         self.refresh_drafts(cx);
-        let listed = self.drafts.list.iter().map(|draft| draft.id);
+        let listed = self.drafts.local().map(|(id, _)| id);
         let last = self.restored_draft.take().filter(|id| listed.clone().any(|d| d == *id));
         let waiting: Vec<i64> = last.into_iter().chain(listed).collect();
         match waiting.into_iter().find(|id| self.composer_of_draft(*id, cx).is_none()) {

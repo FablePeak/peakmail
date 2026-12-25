@@ -192,33 +192,7 @@ pub async fn fetch_attachment(
     index: usize,
     meter: std::sync::Arc<std::sync::atomic::AtomicU64>,
 ) -> Result<Vec<u8>> {
-    let credentials = config.credentials().await?;
-    let mut session = connect_metered(config, &credentials, meter).await?;
-
-    // PEEK, so asking to look at an attachment does not mark the message read.
-    session
-        .select(&origin.mailbox)
-        .await
-        .with_context(|| format!("selecting {}", origin.mailbox))?;
-    let mut messages = session
-        .uid_fetch(origin.uid.to_string(), "(BODY.PEEK[])")
-        .await
-        .with_context(|| format!("fetching message {} of {}", origin.uid, origin.mailbox))?;
-
-    let mut raw = None;
-    while let Some(message) = messages.next().await {
-        let message = message.context("reading the fetch response")?;
-        if let Some(body) = message.body() {
-            raw = Some(body.to_vec());
-            break;
-        }
-    }
-    drop(messages);
-    session.logout().await.ok();
-
-    let raw = raw.with_context(|| {
-        format!("{} is no longer on the server", origin.mailbox)
-    })?;
+    let raw = fetch_raw(config, origin, meter).await?;
 
     let parsed = mail_parser::MessageParser::default()
         .parse(&raw[..])
@@ -229,6 +203,25 @@ pub async fn fetch_attachment(
         .context("the message on the server no longer has that attachment")?;
 
     Ok(part.contents().to_vec())
+}
+
+/// Reads one message off the server as it was sent.
+pub(crate) async fn fetch_raw(
+    config: &AccountConfig,
+    origin: &MessageOrigin,
+    meter: std::sync::Arc<std::sync::atomic::AtomicU64>,
+) -> Result<Vec<u8>> {
+    let credentials = config.credentials().await?;
+    let mut session = connect_metered(config, &credentials, meter).await?;
+    session
+        .select(&origin.mailbox)
+        .await
+        .with_context(|| format!("selecting {}", origin.mailbox))?;
+    let raw = crate::drafts::read_body(&mut session, origin.uid)
+        .await
+        .with_context(|| format!("fetching message {} of {}", origin.uid, origin.mailbox))?;
+    session.logout().await.ok();
+    raw.with_context(|| format!("{} is no longer on the server", origin.mailbox))
 }
 
 /// Reads a stored message's `List-Unsubscribe` headers off the server.
@@ -385,6 +378,14 @@ pub async fn sync_account(
             Err(e) => log::warn!("could not send pending changes: {e:#}"),
         }
     }
+    // Not the one being typed in this minute: it goes when it is closed.
+    let settled = now() - DRAFT_SETTLES;
+    if store.owes_drafts(account_id, settled)? {
+        progress(Progress::Pushing);
+        if let Err(e) = crate::drafts::push_drafts(&store, &mut session, account_id, settled).await {
+            log::warn!("could not save the drafts on the server: {e:#}");
+        }
+    }
 
     // From here the connection belongs to whichever worker takes it, so it
     // becomes something that can be handed over.
@@ -474,6 +475,13 @@ pub async fn sync_account(
     }
     progress(Progress::Done(report.clone()));
     Ok(report)
+}
+
+/// How long a draft is left alone, in seconds, before a sync takes it along.
+const DRAFT_SETTLES: i64 = 60;
+
+fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
 /// Makes sure a worker still has a connection, replacing it if it does not.
@@ -850,13 +858,23 @@ pub async fn push_account(
         .map(|a| a.id);
     let Some(account_id) = account_id else { return Ok(None) };
 
-    if store.pending_count(account_id)? == 0 {
+    let drafts = store.owes_drafts(account_id, i64::MAX)?;
+    if store.pending_count(account_id)? == 0 && !drafts {
         return Ok(None);
     }
 
     let credentials = config.credentials().await?;
     let mut session = connect(config, &credentials).await?;
-    let report = crate::outbox::push_pending(&store, &mut session, account_id).await;
+    let mut report = crate::outbox::push_pending(&store, &mut session, account_id).await;
+    if let (Ok(report), true) = (&mut report, drafts) {
+        match crate::drafts::push_drafts(&store, &mut session, account_id, i64::MAX).await {
+            Ok(done) => report.done += done,
+            Err(e) => {
+                log::warn!("could not save the drafts on the server: {e:#}");
+                report.failed += 1;
+            }
+        }
+    }
     session.logout().await.ok();
     report.map(Some)
 }
@@ -1324,6 +1342,7 @@ async fn sync_folder(
             Ok(n) => log::info!("{} is empty on the server; dropped {n} here", folder.path),
             Err(e) => log::warn!("could not empty {}: {e:#}", folder.path),
         }
+        settle_drafts(store, mailbox_id, folder, status.uid_next);
         return Ok(0);
     }
 
@@ -1373,7 +1392,10 @@ async fn sync_folder(
             // is still mail that arrived, and a rule that only ever sees the
             // inbox cannot be written to watch anything else.
             if ingested.len() < MAX_INGESTED {
-                ingested.extend(new.iter().map(|new| new.id));
+                // Not what is still being written, by this app among others.
+                ingested.extend(
+                    new.iter().filter(|new| !batch[new.position].flags.is_draft()).map(|new| new.id),
+                );
             }
 
             // Only the inbox, and only up to a handful. The rest of the
@@ -1427,7 +1449,18 @@ async fn sync_folder(
         Err(e) => log::warn!("could not refresh flags in {}: {e:#}", folder.path),
     }
 
+    settle_drafts(store, mailbox_id, folder, status.uid_next);
     Ok(stored)
+}
+
+/// Compares the drafts here with the Drafts folder just read. Any other folder
+/// says nothing about them.
+fn settle_drafts(store: &Store, mailbox: MailboxId, folder: &Folder, uid_next: Option<u32>) {
+    if folder.role == MailboxRole::Drafts
+        && let Err(e) = store.settle_drafts(mailbox, uid_next)
+    {
+        log::warn!("could not compare the drafts with {}: {e:#}", folder.path);
+    }
 }
 
 /// Downloads the messages in one range that are not here yet: the ones filed

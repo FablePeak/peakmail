@@ -192,7 +192,7 @@ fn to_address(addr: &Addr<'_>) -> Address {
     }
 }
 
-fn to_addresses(address: &mail_parser::Address<'_>) -> Vec<Address> {
+pub(crate) fn to_addresses(address: &mail_parser::Address<'_>) -> Vec<Address> {
     match address {
         mail_parser::Address::List(list) => list.iter().map(to_address).collect(),
         // A group — `Undisclosed recipients:;` and mailing lists — is

@@ -1006,3 +1006,83 @@ fn a_server_hanging_up_during_login_is_not_a_refusal() {
 
     assert!(!peakmail_net::is_login_refused(&error), "{error:#}");
 }
+
+/// Files the drafts that are owed, over a connection of its own.
+fn push_drafts(store: &Store, account: peakmail_core::AccountId) -> Vec<String> {
+    let server = FakeServer::start(" UIDPLUS");
+    smol::block_on(async {
+        let transport = Transport::connect("127.0.0.1", server.port, Security::Plaintext).await.expect("connect");
+        let mut client = async_imap::Client::new(transport);
+        client.read_response().await.unwrap().unwrap();
+        let mut session = client.login("me@example.com", "password").await.map_err(|(e, _)| e).expect("login");
+        peakmail_net::drafts::push_drafts(store, &mut session, account, i64::MAX).await.expect("push");
+        session.logout().await.ok();
+    });
+    server.commands()
+}
+
+#[test]
+fn a_changed_draft_goes_up_before_the_copy_it_replaces_comes_down() {
+    let (store, account, ..) = store();
+    let mut draft = peakmail_core::draft::Draft::new(Address::new("Me", "me@example.com"));
+    draft.body = "One".into();
+    let id = store.save_draft(None, &draft, 1, peakmail_store::DraftFiles::Replace).unwrap();
+    assert!(
+        !push_drafts(&store, account).iter().any(|c| c.starts_with("APPEND")),
+        "no Drafts folder to file it in"
+    );
+    store.upsert_mailbox(account, "Drafts", MailboxRole::Drafts).unwrap();
+
+    let commands = push_drafts(&store, account);
+    let append = commands.iter().position(|c| c.starts_with("APPEND")).expect("filed");
+    assert!(commands[append].contains("\"Drafts\" (\\Seen \\Draft)"), "{commands:?}");
+    assert!(!commands.iter().any(|c| c.contains("EXPUNGE")), "nothing to remove yet: {commands:?}");
+    assert!(!store.owes_drafts(account, i64::MAX).unwrap());
+
+    draft.body = "Two".into();
+    store.save_draft(Some(id), &draft, 2, peakmail_store::DraftFiles::Unchanged).unwrap();
+    let commands = push_drafts(&store, account);
+    let append = commands.iter().position(|c| c.starts_with("APPEND")).expect("filed again");
+    let expunge = commands.iter().position(|c| c == "UID EXPUNGE 5").expect("the first copy goes, and only it");
+    assert!(append < expunge, "{commands:?}");
+
+    store.delete_draft(id).unwrap();
+    let commands = push_drafts(&store, account);
+    assert!(commands.iter().any(|c| c == "UID EXPUNGE 5"), "{commands:?}");
+    assert!(!store.owes_drafts(account, i64::MAX).unwrap());
+}
+
+#[test]
+fn a_sync_brings_here_what_was_read_flagged_or_deleted_elsewhere() {
+    let server = FakeServer::start("");
+    let (store, account, inbox, _) = store();
+    // The server no longer mentions this one: it was archived on a phone.
+    store
+        .ingest(&[IncomingMessage {
+            account_id: account,
+            mailbox_id: inbox,
+            uid: Some(12),
+            rfc_message_id: "<12@example.com>".into(),
+            ..Default::default()
+        }])
+        .unwrap();
+
+    smol::block_on(peakmail_net::sync_account(
+        store.clone(),
+        account_at(server.port),
+        peakmail_net::SyncMode::Inboxes,
+        |_| {},
+    ))
+    .expect("the sync finishes");
+
+    let mut left: Vec<_> = store
+        .envelopes(peakmail_store::Scope::Mailbox(inbox), &Default::default(), 10)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.subject.starts_with("Message 1"))
+        .map(|e| (e.subject, e.flags.is_seen(), e.flags.is_flagged()))
+        .collect();
+    left.sort();
+    assert_eq!(left, [("Message 10".to_string(), true, false), ("Message 11".to_string(), true, true)]);
+    assert_eq!(store.header(peakmail_core::MessageId(3), "message-id").unwrap(), None, "archived elsewhere");
+}

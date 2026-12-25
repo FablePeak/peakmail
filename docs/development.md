@@ -393,8 +393,15 @@ now, so nothing stands in front of it but the agent itself.
   the flags of the messages already here, so one read, archived or deleted on
   your phone is marked or removed here too. A change made here that has not
   reached the server yet wins over the server's answer.
-- **Drafts stay on this computer.** They are listed under Drafts in the
-  sidebar, but not synced to the IMAP Drafts folder.
+- **Drafts are kept in the account's Drafts folder too.** The one on this
+  computer counts; each changed version of it is filed on the server, and the
+  copy it replaces is removed once the new one is there. A draft rewritten,
+  sent or discarded elsewhere is replaced or removed here by the next sync of
+  that folder, unless it was changed here as well: then both are kept. One
+  written elsewhere is edited as text with marks, so formatting the marks
+  cannot say is lost if it is changed here.
+  `cargo run -p peakmail-net --example draft_probe` tries all of it against
+  the real server, with one draft of its own.
 - **A permanent delete cannot be undone.** Deleting out of the Trash removes
   the row, its body and its attachments; everywhere else delete means move to
   Trash, which undo covers.
