@@ -5,6 +5,45 @@ A section here for a version, if there is one, is its release notes;
 notes are the commit subjects since the last tag. Write for someone who has the
 app and not the source: what changed for them, not which files moved.
 
+## 0.4.0
+
+**Letters look the way they were sent.** Newsletters, receipts and notices keep their
+layout: columns, buttons, tables, pictures in their places, spacing and colours. They
+are still drawn by PeakMail itself, without a browser inside it, so they open at once
+and nothing in them can run.
+
+**And they follow your theme.** In the dark theme a letter is dark too: white paper
+becomes the window's own background and dark words become light, while buttons and
+badges keep their colours.
+
+**Senders have their logos,** in the list and above the message, in place of initials.
+PeakMail asks for a company's logo once, from the company, and keeps it. Your mail is
+not mentioned, and personal addresses are never asked about. Turn it off in Settings →
+General → Reading.
+
+**Conversations fold.** Press a message in a conversation to open it, press its header
+to fold it, or open and fold all of them with the button beside the subject.
+
+**Notifications show, and open the right message.** They were held back while PeakMail
+was the window in front, and now they are not. Pressing one opens the message it is
+about, also when that message has moved since, or PeakMail has to start first.
+
+**New mail and changes come sooner.** A message shows in the list as soon as it is
+here. What you delete, move, read or flag in Gmail shows in PeakMail within half a
+minute for the inbox, and within about two minutes for other folders, instead of four.
+
+**The list reads only what changed.** With a large folder open, a new message or a
+deleted one used to have the whole list read again.
+
+**Fixed:**
+
+- The Delete key did nothing after a folder had been pressed.
+- With a Vietnamese keyboard program such as VKey or UniKey on, the second of two
+  shortcuts in a row, as in `e` `e`, was ignored. Both now count.
+- A message could not be dragged to a folder by its avatar.
+- After an update PeakMail could write a crash report as the old version closed.
+- When an account could not be synced, the log did not say why.
+
 ## 0.3.5
 
 **The Delete key deletes.** Only Backspace did.
