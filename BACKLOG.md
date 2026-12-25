@@ -1,6 +1,6 @@
 # PeakMail backlog
 
-What is still to do, checked against the code of 0.3.1. Each entry is scoped to
+What is still to do, checked against the code of 0.3.2. Each entry is scoped to
 be independently shippable.
 
 The numbers are from the original list, written for Spool, the project PeakMail

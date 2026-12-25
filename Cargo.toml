@@ -13,7 +13,7 @@ members = ["crates/core", "crates/store", "crates/net", "crates/ext", "crates/ap
 exclude = ["extensions"]
 
 [workspace.package]
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 license = "MIT"
 
