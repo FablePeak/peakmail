@@ -987,6 +987,7 @@ pub const VIETNAMESE: &[(&str, &str)] = &[
     ("Marked {n} read", "Đã đánh dấu đã đọc {n} thư"),
     ("Marked {n} unread", "Đã đánh dấu chưa đọc {n} thư"),
     ("Moved to {name} —", "Đã chuyển vào {name} —"),
+    ("Nothing here to move to {name}", "Không có gì để chuyển vào {name}"),
     ("No {role} folder for that account", "Tài khoản đó không có thư mục {role}"),
     ("({foreign} from another account stayed put)", "({foreign} thư của tài khoản khác được giữ nguyên)"),
     ("Put {what} back", "Đã đưa {what} về chỗ cũ"),
@@ -1019,6 +1020,10 @@ pub const VIETNAMESE: &[(&str, &str)] = &[
     ("No accounts configured — press {key} to add one", "Chưa cấu hình tài khoản — bấm {key} để thêm"),
     ("The server refused the login. Check the password in Settings — PeakMail will not retry on its own for an hour, so a wrong one cannot get this address banned.\n\n{reason}", "Máy chủ từ chối đăng nhập. Hãy kiểm tra mật khẩu trong Cài đặt — PeakMail sẽ không tự thử lại trong một giờ để mật khẩu sai không làm địa chỉ này bị chặn.\n\n{reason}"),
     ("Not syncing: {reason}", "Không đồng bộ: {reason}"),
+    (
+        "{host} is slowing this account down: it answers, but keeps every request waiting. Mail still arrives and what you change is still sent, only later. Mail servers do this to an account that has been asked for a lot, from any of your devices, and stop by themselves.",
+        "{host} đang giảm tốc độ tài khoản này: máy chủ vẫn trả lời nhưng lần nào cũng bắt chờ. Thư vẫn đến và thay đổi của bạn vẫn được gửi, chỉ là chậm hơn. Máy chủ thư làm vậy khi tài khoản bị hỏi quá nhiều, từ bất kỳ thiết bị nào của bạn, và sẽ tự thôi.",
+    ),
     ("Connecting to {host}…", "Đang kết nối tới {host}…"),
     ("Syncing {name} ({done}/{total})", "Đang đồng bộ {name} ({done}/{total})"),
     ("{folder}: {count} new", "{folder}: {count} thư mới"),

@@ -1047,8 +1047,7 @@ impl Workspace {
         for &Counted { from, to, unread } in moved {
             let unread = unread as u32;
             if let Some(from) = self.mailboxes.iter_mut().find(|m| m.id == from) {
-                from.total = from.total.saturating_sub(1);
-                from.unread = from.unread.saturating_sub(unread);
+                from.count_out(1, unread);
             }
             if let Some(to) = self.mailboxes.iter_mut().find(|m| m.id == to) {
                 to.total += 1;
@@ -2279,16 +2278,14 @@ impl Workspace {
     /// Opens the palette as a folder picker for the selection.
     fn move_to_folder(&mut self, _: &MoveToFolder, window: &mut Window, cx: &mut Context<Self>) {
         if self.selection().is_empty() {
-            self.status = tr("Select a message first").into();
-            cx.notify();
+            self.say(tr("Select a message first"), cx);
             return;
         }
         if self.move_destinations().is_empty() {
             // Said here rather than as an empty picker: the reason is almost
             // always a selection spanning two accounts, and mail cannot cross
             // accounts.
-            self.status = tr("Nowhere to move these \u{2014} a selection cannot span accounts").into();
-            cx.notify();
+            self.say(tr("Nowhere to move these \u{2014} a selection cannot span accounts"), cx);
             return;
         }
 
@@ -2359,8 +2356,9 @@ impl Workspace {
         }
 
         if moves.is_empty() && missing > 0 {
-            self.status = trf("No {role} folder for that account", &[("role", &role.as_str())]);
-            cx.notify();
+            // Where it can be seen: the status bar starts hidden, and a key
+            // that does nothing and says nothing looks broken.
+            self.say(trf("No {role} folder for that account", &[("role", &role.as_str())]), cx);
             return;
         }
 
@@ -2393,6 +2391,7 @@ impl Workspace {
         let mut last_subject = String::new();
         let search = self.search();
         let listed = self.listed_scope();
+        let asked = moves.first().map(|&(_, target)| target);
 
         for (id, target) in moves {
             let Some(index) = self.envelopes.position_of(id) else { continue };
@@ -2423,6 +2422,9 @@ impl Workspace {
                         }
                     },
                 };
+                // One conversation can hold mail from two accounts, and each
+                // message is filed in its own.
+                let Some(target) = own_folder(&self.mailboxes, home, target) else { continue };
                 if home != target
                     && (members.len() == 1 || goes_along(&self.mailboxes, home, target))
                 {
@@ -2446,7 +2448,11 @@ impl Workspace {
         }
 
         if pending.is_empty() {
-            self.status.clear();
+            let folder = asked.and_then(|id| self.mailboxes.iter().find(|m| m.id == id));
+            match folder.map(|m| m.name.clone()) {
+                Some(name) => self.say(trf("Nothing here to move to {name}", &[("name", &name)]), cx),
+                None => self.status.clear(),
+            }
             cx.notify();
             return;
         }
@@ -2528,12 +2534,9 @@ impl Workspace {
         }
 
         if moves.is_empty() {
-            self.status = if foreign > 0 {
-                tr("Mail cannot move between accounts").into()
-            } else {
-                String::new()
-            };
-            cx.notify();
+            if foreign > 0 {
+                self.say(tr("Mail cannot move between accounts"), cx);
+            }
             return;
         }
 
@@ -2594,8 +2597,7 @@ impl Workspace {
     /// Puts the most recent archive, trash or move back where it came from.
     pub fn undo_last_move(&mut self, cx: &mut Context<Self>) {
         let Some(entry) = self.undo_stack.pop() else {
-            self.status = tr("Nothing to undo").into();
-            cx.notify();
+            self.say(tr("Nothing to undo"), cx);
             return;
         };
 
@@ -2719,8 +2721,7 @@ impl Workspace {
             let Some(row) = self.envelopes.by_id(*id) else { continue };
             let (folder, total, unread) = (row.mailbox_id, row.message_ids().len() as u32, unread_in(row));
             if let Some(folder) = self.mailboxes.iter_mut().find(|m| m.id == folder) {
-                folder.total = folder.total.saturating_sub(total);
-                folder.unread = folder.unread.saturating_sub(unread);
+                folder.count_out(total, unread);
             }
         }
         self.counts_changed(cx);
@@ -4959,7 +4960,8 @@ impl Workspace {
             // Connected and logged in, which is the answer to whatever the
             // sidebar was saying was wrong.
             WatchEvent::Watching => {
-                if self.account_problems.remove(account).is_some() {
+                if self.account_problems.get(account).is_some_and(|problem| !problem.slowed) {
+                    self.account_problems.remove(account);
                     cx.notify();
                 }
             }
@@ -5056,9 +5058,10 @@ impl Workspace {
             None => self.account_problems.values().next(),
         };
         match (self.syncing, problem) {
-            (true, _) => Some((true, self.status.clone())),
-            (false, Some(problem)) => Some((false, problem.summary())),
-            (false, None) => None,
+            (true, _) => still_to_come(self.scope, &self.mailboxes).then(|| (true, self.status.clone())),
+            // A slow server's mail is here all the same.
+            (false, Some(problem)) if !problem.slowed => Some((false, problem.summary())),
+            (false, _) => None,
         }
     }
 
@@ -5307,6 +5310,7 @@ impl Workspace {
                         let mut fraction = None;
 
                         let email = account.email.clone();
+                        let slowed_key = key.clone();
 
                         let result = peakmail_net::sync_account(store, account, mode, move |progress| {
                             if let Some(within) = fraction_within_account(&progress) {
@@ -5320,9 +5324,24 @@ impl Workspace {
                                 account: index,
                                 label: describe_progress(&progress, label.as_deref()),
                                 fraction,
-                                arrived: matches!(progress, Progress::Fetched { .. }),
+                                changed: matches!(
+                                    progress,
+                                    Progress::Fetched { .. } | Progress::Changed
+                                ),
                                 folder: folder_step(&progress, &email),
                                 folders: folder_total(&progress),
+                                banners: match &progress {
+                                    Progress::Arrived { mail, count } => {
+                                        crate::notify::banners(mail, *count)
+                                    }
+                                    _ => Vec::new(),
+                                },
+                                slowed: match &progress {
+                                    Progress::Slowed { host } => {
+                                        Some((slowed_key.clone(), host.clone()))
+                                    }
+                                    _ => None,
+                                },
                             });
                         })
                         .await;
@@ -5350,8 +5369,12 @@ impl Workspace {
             // progress several times.
             let mut fractions: Vec<Option<f32>> = vec![None; accounts];
 
+            // Something changed that the list does not show yet.
+            let mut unshown = false;
+
             while let Ok(update) = rx.recv().await {
                 fractions[update.account] = update.fraction;
+                let finished = update.folder.as_ref().is_some_and(|step| !step.started);
                 let fraction = Some(
                     fractions.iter().flatten().sum::<f32>() / accounts.max(1) as f32,
                 );
@@ -5377,6 +5400,16 @@ impl Workspace {
                     if let Some(folders) = update.folders {
                         this.sync_flow.note_total(update.account, folders);
                     }
+                    if let Some((key, host)) = update.slowed {
+                        this.account_problems.insert(key, AccountProblem::slowed(host));
+                        cx.notify();
+                    }
+                    // Only for mail that turned up on its own. A sync somebody
+                    // asked for and is watching does not need a banner telling
+                    // them what they are looking at.
+                    if !this.asked_for_sync && this.settings.notify_mail {
+                        crate::notify::post(&update.banners);
+                    }
 
                     if !update.label.is_empty() {
                         this.status = update.label.clone();
@@ -5397,8 +5430,15 @@ impl Workspace {
                     // download of a whole mailbox takes a long time, and a
                     // list that stays at two thousand rows until the end of
                     // it is a list that looks stuck.
+                    //
+                    // What the pause held back is shown when its folder is
+                    // finished: nothing may follow it for minutes.
                     const AT_MOST_EVERY: Duration = Duration::from_secs(2);
-                    if update.arrived && this.last_arrival_reload.elapsed() >= AT_MOST_EVERY {
+                    unshown |= update.changed;
+                    if unshown
+                        && (finished || this.last_arrival_reload.elapsed() >= AT_MOST_EVERY)
+                    {
+                        unshown = false;
                         this.last_arrival_reload = Instant::now();
                         this.reload(cx);
                     }
@@ -5411,7 +5451,6 @@ impl Workspace {
 
             let mut fetched = 0usize;
             let mut pushed = peakmail_net::PushReport::default();
-            let mut arrived: Vec<peakmail_net::Arrival> = Vec::new();
             let mut ingested: Vec<MessageId> = Vec::new();
             let mut reconciled = 0usize;
             let mut failures = Vec::new();
@@ -5419,7 +5458,7 @@ impl Workspace {
             // The accounts have been running all along; this only collects
             // what they came back with, in the order they were configured so
             // that the summary reads the same way twice.
-            let mut outcomes: Vec<(String, Option<SyncFailure>)> = Vec::new();
+            let mut outcomes: Vec<(String, bool, Option<SyncFailure>)> = Vec::new();
             for worker in workers {
                 let (key, result) = worker.await;
                 let failure = match &result {
@@ -5428,14 +5467,14 @@ impl Workspace {
                     }
                     Err(failure) => Some(failure.clone()),
                 };
-                outcomes.push((key, failure));
+                let slowed = result.as_ref().is_ok_and(|report| report.slowed);
+                outcomes.push((key, slowed, failure));
                 match result {
                     Ok(report) => {
                         failures.extend(inbox_skipped(&report));
                         fetched += report.fetched;
                         pushed.done += report.pushed.done;
                         pushed.failed += report.pushed.failed;
-                        arrived.extend(report.arrived);
                         ingested.extend(report.ingested);
                         reconciled += report.reconciled;
                     }
@@ -5460,8 +5499,10 @@ impl Workspace {
                 // What each account came back with is what the sidebar says
                 // about it: a sync that worked clears whatever was wrong, and
                 // one that failed says why until one works.
-                for (key, failure) in outcomes {
+                for (key, slowed, failure) in outcomes {
                     match failure {
+                        // It worked, slowly, and that has been said already.
+                        None if slowed => {}
                         None => {
                             this.account_problems.remove(&key);
                         }
@@ -5514,12 +5555,6 @@ impl Workspace {
                 this.sort_new_mail(cx);
                 this.check_follow_ups(cx);
 
-                // Only for mail that turned up on its own. A sync somebody
-                // asked for and watched finish does not need a banner telling
-                // them what they were looking at.
-                if !this.asked_for_sync && this.settings.notify_mail {
-                    crate::notify::post(&crate::notify::banners(&arrived, fetched));
-                }
                 this.asked_for_sync = false;
 
                 // Whatever the watchers asked for while this ran.
@@ -5815,6 +5850,9 @@ pub(crate) struct AccountProblem {
     pub reason: String,
     /// When the server refused the login, if that is the problem.
     pub refused_at: Option<Instant>,
+    /// Mail comes and goes, only slowly: the server is holding its answers
+    /// back. `reason` is then the server's name.
+    pub slowed: bool,
 }
 
 impl AccountProblem {
@@ -5824,11 +5862,15 @@ impl AccountProblem {
     const REFUSED_FOR: Duration = peakmail_net::idle::REFUSED_PAUSE;
 
     fn refused(reason: String) -> Self {
-        Self { reason, refused_at: Some(Instant::now()) }
+        Self { reason, refused_at: Some(Instant::now()), slowed: false }
     }
 
     fn unreachable(reason: String) -> Self {
-        Self { reason, refused_at: None }
+        Self { reason, refused_at: None, slowed: false }
+    }
+
+    fn slowed(host: String) -> Self {
+        Self { reason: host, refused_at: None, slowed: true }
     }
 
     fn refused_recently(&self, now: Instant) -> bool {
@@ -5837,6 +5879,14 @@ impl AccountProblem {
 
     /// The sidebar's sentence: what is wrong, then what to do.
     pub fn summary(&self) -> String {
+        if self.slowed {
+            return trf(
+                "{host} is slowing this account down: it answers, but keeps every request waiting. \
+                 Mail still arrives and what you change is still sent, only later. Mail servers do this to an \
+                 account that has been asked for a lot, from any of your devices, and stop by themselves.",
+                &[("host", &self.reason)],
+            );
+        }
         match self.refused_at {
             Some(_) => trf(
                 "The server refused the login. Check the password in Settings \u{2014} PeakMail will not retry \
@@ -5927,15 +5977,20 @@ struct SyncUpdate {
     /// accounts interleave, and adding these up as they arrive would count one
     /// account's folders once per step it sends.
     folders: Option<usize>,
-    /// Whether mail actually landed, as opposed to a step being announced.
+    /// Whether mail came, went or was read, as opposed to a step being
+    /// announced.
     ///
     /// Only these reload the list. A sync that downloads a hundred thousand
     /// messages sends a great many updates, and re-querying on the ones that
     /// merely say "connecting" would be a query per round trip.
-    arrived: bool,
+    changed: bool,
     /// A folder starting or finishing, so the sidebar can mark the rows that
     /// are being worked on. `None` for every step that is not about one.
     folder: Option<FolderStep>,
+    /// What to say out loud about mail that has just landed in an inbox.
+    banners: Vec<crate::notify::Banner>,
+    /// The account whose server is holding back its answers, and the server.
+    slowed: Option<(String, String)>,
 }
 
 /// One folder entering or leaving the set being synced.
@@ -6016,7 +6071,11 @@ fn fraction_within_account(progress: &Progress) -> Option<f32> {
         // so it moves the label and leaves the bar alone. The same for a
         // folder finishing: the count of finished folders comes with the next
         // one to start.
-        Progress::Fetched { .. } | Progress::FolderDone { .. } => None,
+        Progress::Fetched { .. }
+        | Progress::Arrived { .. }
+        | Progress::Changed
+        | Progress::Slowed { .. }
+        | Progress::FolderDone { .. } => None,
         Progress::Done(_) => Some(1.),
     }
 }
@@ -6090,7 +6149,12 @@ fn describe_progress(progress: &Progress, account: Option<&str>) -> String {
         }
         // Nothing to say: a folder finishing is only interesting to the
         // sidebar, which is watching the set rather than reading the line.
-        Progress::FolderDone { .. } => return String::new(),
+        // Mail that arrived has its banner, what changed is in the list, and a
+        // slow server has its mark at the account.
+        Progress::Arrived { .. }
+        | Progress::Changed
+        | Progress::Slowed { .. }
+        | Progress::FolderDone { .. } => return String::new(),
         Progress::Done(report) => describe_sync(report),
     };
 
@@ -6310,6 +6374,24 @@ fn goes_along(mailboxes: &[Mailbox], home: MailboxId, target: MailboxId) -> bool
         )
 }
 
+/// The folder a message in `home` goes to when its row is filed into `target`:
+/// that one, or its own account's folder for the same thing. None if its
+/// account has no such folder, and the message stays where it is.
+///
+/// Mail cannot cross accounts, and a search or the unified inbox shows a
+/// conversation held by two of them as one row.
+fn own_folder(mailboxes: &[Mailbox], home: MailboxId, target: MailboxId) -> Option<MailboxId> {
+    let folder = |id| mailboxes.iter().find(|m| m.id == id);
+    let (Some(from), Some(to)) = (folder(home), folder(target)) else { return Some(target) };
+    if from.account_id == to.account_id {
+        return Some(target);
+    }
+    mailboxes
+        .iter()
+        .find(|m| m.account_id == from.account_id && m.role == to.role && to.role != MailboxRole::Other)
+        .map(|m| m.id)
+}
+
 /// Whether a message filed into `mailbox` is still one of the rows `scope`
 /// lists, as the store's list query decides it.
 fn scope_holds(scope: Scope, search: Option<&Search>, mailboxes: &[Mailbox], mailbox: MailboxId) -> bool {
@@ -6325,6 +6407,16 @@ fn scope_holds(scope: Scope, search: Option<&Search>, mailboxes: &[Mailbox], mai
         }),
         (scope, _) => scope_lists(scope, mailboxes, mailbox),
     }
+}
+
+/// Whether a sync may yet bring something into a view that shows nothing.
+///
+/// Not when the server has said its folders are empty. In a large account a
+/// sync is minutes of other folders, and an empty one looked for as long as
+/// that as if it were still loading.
+fn still_to_come(scope: Scope, mailboxes: &[Mailbox]) -> bool {
+    let mut listed = mailboxes.iter().filter(|m| scope_lists(scope, mailboxes, m.id)).peekable();
+    listed.peek().is_none() || listed.any(|m| !m.synced || m.not_downloaded().is_some())
 }
 
 /// [`scope_holds`] with the search box empty.
@@ -6720,7 +6812,7 @@ mod tests {
         Account, Envelope, Landing, Mailbox, MailboxId, MailboxRole, MessageId, Progress, Scope,
         Undoable, arrange_accounts, clear_preview_dir, cursor_after_removal, describe_progress,
         folder_is_syncing, fraction_within_account, move_destinations, prune_undo, row_for,
-        SETTLE, TRAVELLING, goes_along, only_begun, sanitize_filename, scope_holds, summarize, write_to_preview_dir,
+        SETTLE, TRAVELLING, goes_along, only_begun, own_folder, sanitize_filename, scope_holds, still_to_come, summarize, write_to_preview_dir,
     };
 
     fn mailbox(id: i64, account: i64) -> Mailbox {
@@ -6733,6 +6825,7 @@ mod tests {
             total: 0,
             unread: 0,
             server_total: 0,
+            synced: true,
         }
     }
 
@@ -6746,6 +6839,39 @@ mod tests {
             role: MailboxRole::guess(path),
             ..mailbox(id, account)
         }
+    }
+
+    #[test]
+    fn an_empty_folder_is_empty_while_the_others_are_synced() {
+        let empty = folder(1, 1, "Spambox");
+        let unseen = Mailbox { synced: false, ..folder(2, 1, "Old") };
+        let filling = Mailbox { server_total: 40, ..folder(3, 1, "INBOX") };
+        let boxes = [empty, unseen, filling];
+
+        assert!(!still_to_come(Scope::Mailbox(MailboxId(1)), &boxes), "the server said it is empty");
+        assert!(still_to_come(Scope::Mailbox(MailboxId(2)), &boxes), "nobody has asked yet");
+        assert!(still_to_come(Scope::Mailbox(MailboxId(3)), &boxes), "forty are on their way");
+        assert!(still_to_come(Scope::Everything, &boxes));
+        assert!(still_to_come(Scope::Everything, &[]), "an account that is only now being read");
+    }
+
+    #[test]
+    fn a_conversation_over_two_accounts_is_filed_in_each_of_them() {
+        let boxes = [
+            folder(1, 1, "INBOX"),
+            folder(2, 1, "Trash"),
+            folder(3, 1, "Receipts"),
+            folder(4, 2, "INBOX"),
+            folder(5, 2, "Trash"),
+            folder(6, 3, "INBOX"),
+        ];
+        let goes = |home, target| own_folder(&boxes, MailboxId(home), MailboxId(target));
+
+        assert_eq!(goes(1, 2), Some(MailboxId(2)));
+        assert_eq!(goes(4, 2), Some(MailboxId(5)), "the other account's own Trash");
+        assert_eq!(goes(6, 2), None, "an account without one keeps its message");
+        assert_eq!(goes(1, 3), Some(MailboxId(3)));
+        assert_eq!(goes(4, 3), None, "a folder of one's own has no counterpart");
     }
 
     fn account(id: i64, name: &str) -> Account {

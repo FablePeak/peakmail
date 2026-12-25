@@ -5,6 +5,47 @@ A section here for a version, if there is one, is its release notes;
 notes are the commit subjects since the last tag. Write for someone who has the
 app and not the source: what changed for them, not which files moved.
 
+## 0.3.5
+
+**The Delete key deletes.** Only Backspace did.
+
+**A slow server says so.** When Google, or any mail server, takes more than half a
+minute to connect or to sign you in, PeakMail stops waiting and says which one did
+not answer. It could go on saying "Connecting" for good. And when Gmail slows your
+account down on purpose, which it does to one that is asked for too much, the account
+is marked in the sidebar and says so.
+
+**Checking for mail asks for what changed, and nothing else.** Every message that came
+in, and every one read on another device, had PeakMail compare the whole inbox with
+the server's: fifty thousand messages, each time. That is now done once for each
+folder, where the server keeps track of changes as Gmail does.
+
+**New mail is at the top, and announced, as soon as it is here,** not after the rest of
+the folder has been gone through.
+
+**Fixed:**
+
+- Scrolling fast with a wheel or a touchpad left part of the list empty.
+- A message deleted on your phone or in the browser stayed in the list until every
+  other folder had been checked too. It now goes as soon as PeakMail knows.
+- An empty folder said that its mail was on the way for as long as any other folder
+  was being checked.
+- A message that came, or was deleted elsewhere, while the connection that waits for
+  news was being renewed or was down did not show until the next one.
+- A message deleted or moved while its folder was being downloaded came back.
+- With a Vietnamese keyboard program such as VKey or UniKey on, two shortcuts in
+  a row could delete a message: archiving two with `e` `e` archived one and moved
+  the next to Trash. The second key is now ignored, not taken for Backspace.
+- Archiving or deleting a conversation held by two of your accounts, from a
+  search or the unified inbox, put all of it in one account's folder. Each
+  message now goes to its own account's.
+- When a message could not be moved or deleted, nothing said so unless the status
+  bar was on. It is now said at the bottom of the window.
+- A message could not be dragged to a folder: it was let go as soon as the pointer
+  left its row.
+- After deleting from Trash, the count at the foot of the list still had what was
+  deleted in it, as if it were left to download.
+
 ## 0.3.4
 
 **Fixed:**

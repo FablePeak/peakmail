@@ -20,7 +20,7 @@ use futures::AsyncReadExt;
 use futures::io::AsyncWriteExt;
 
 use crate::config::Security;
-use crate::stream::Stream;
+use crate::stream::{CONNECT_TIMEOUT, Stream, within};
 
 /// The response body, with the status left for the caller to judge.
 pub struct Response {
@@ -39,16 +39,17 @@ impl Response {
 /// A non-2xx status is returned rather than raised: OAuth endpoints put the
 /// reason for a refusal in the body of a 400, and that reason is the whole
 /// value of the call.
+///
+/// All of it has [`CONNECT_TIMEOUT`]: a sync asks for its token before it does
+/// anything else, and waited here for as long as the server liked.
 pub async fn post_form(host: &str, path: &str, fields: &[(&str, &str)]) -> Result<Response> {
+    within(CONNECT_TIMEOUT, host, post_form_unhurried(host, path, fields)).await
+}
+
+async fn post_form_unhurried(host: &str, path: &str, fields: &[(&str, &str)]) -> Result<Response> {
     let body = encode_form(fields);
 
-    let tcp = smol::net::TcpStream::connect((host, 443))
-        .await
-        .with_context(|| format!("connecting to {host}"))?;
-    let mut tls = async_native_tls::TlsConnector::new()
-        .connect(host, tcp)
-        .await
-        .with_context(|| format!("TLS handshake with {host}"))?;
+    let mut tls = Stream::connect(host, 443, Security::Tls).await?;
 
     let request = format!(
         "POST {path} HTTP/1.1\r\n\

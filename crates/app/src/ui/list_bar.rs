@@ -1,4 +1,4 @@
-//! The scroll bar of a long list, which moves it once a frame.
+//! The scroll bar of a long list, and its wheel, which move it once a frame.
 //!
 //! NSH's own, themed in [`super::scrollbar`], scrolls with every report of the
 //! pointer. A mouse sends 125 to 1,000 of those a second and the screen shows
@@ -6,10 +6,15 @@
 //! made: most were made for nobody, and dragging took all of a processor's
 //! core for as long as it went on. The thumb here follows every report, and
 //! the list goes where the thumb is when a frame begins.
+//!
+//! The wheel comes here too, from the rows. NSH would slide the list on the
+//! window's thread and ask this one for the rows that come into view, which are
+//! a frame or two behind: a wheel spun or a touchpad flicked fast left half of
+//! the list empty. Sent from here, the list and its rows are of one frame.
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nsh_core::PointerEvents;
 use nsh_core::element::{AnyElement, ElementRef, Signal, untracked, view};
@@ -66,6 +71,33 @@ impl Extent {
 /// What NSH scrolls for one line of a mouse's wheel.
 const LINE: f32 = 16.;
 
+/// How long a glide takes to cover all but a third of what is left of it. A
+/// notch of a wheel has come to rest in about 150 ms, as NSH's own does.
+const GLIDE: f32 = 45.;
+
+/// Where a list gliding from `at` to `to` is `ms` later.
+fn glided(at: f32, to: f32, ms: f32) -> f32 {
+    let left = (to - at) * (-ms / GLIDE).exp();
+    if left.abs() < 0.5 { to } else { to - left }
+}
+
+/// Where the list is to go.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Way {
+    /// In the next frame.
+    Now(f32),
+    /// Over the next few.
+    Glide(f32),
+}
+
+impl Way {
+    fn end(self) -> f32 {
+        match self {
+            Self::Now(at) | Self::Glide(at) => at,
+        }
+    }
+}
+
 /// A thumb being dragged: where it was taken hold of, and where it is.
 #[derive(Clone, Copy, PartialEq)]
 struct Drag {
@@ -87,7 +119,7 @@ pub(super) struct ListBar {
     /// Counts the reasons to stay: the wait that began at the last one hides it.
     stays: Rc<Cell<u32>>,
     /// Where the list is to go when the next frame begins.
-    wanted: Rc<Cell<Option<f32>>>,
+    wanted: Rc<Cell<Option<Way>>>,
     /// Where it was last told to go, which it may not have said it is yet.
     sent: Rc<Cell<f32>>,
     moving: Rc<Cell<bool>>,
@@ -126,8 +158,13 @@ impl ListBar {
         if was.content != content
             && let Some(drag) = self.drag.get_untracked()
         {
-            self.go(now.offset(self.rail.get_untracked(), drag.at));
+            self.go(Way::Now(now.offset(self.rail.get_untracked(), drag.at)));
         }
+    }
+
+    /// Something else is about to move the list.
+    pub(super) fn stop(&self) {
+        self.wanted.set(None);
     }
 
     fn stay(&self) {
@@ -156,15 +193,29 @@ impl ListBar {
 
     /// Sends the list there: at once, or when the frame it was last sent in is
     /// over, by when it may be wanted further on.
-    fn go(&self, offset: f32) {
-        self.wanted.set(Some(offset));
-        self.sent.set(offset);
+    fn go(&self, way: Way) {
+        self.wanted.set(Some(way));
         if self.moving.replace(true) {
             return;
         }
+        self.sent.set(self.extent.get_untracked().at);
         let this = self.clone();
         app::spawn_local(async move {
-            while let Some(y) = this.wanted.take() {
+            let mut last = Instant::now() - Duration::from_millis(16);
+            while let Some(way) = this.wanted.take() {
+                let now = Instant::now();
+                // After a frame that took long, on from where it was rather
+                // than all of it at once.
+                let ms = now.duration_since(last).as_secs_f32().min(0.05) * 1000.;
+                last = now;
+                let y = match way {
+                    Way::Now(y) => y,
+                    Way::Glide(to) => glided(this.sent.get(), to, ms),
+                };
+                if y != way.end() {
+                    this.wanted.set(Some(way));
+                }
+                this.sent.set(y);
                 this.list.scroll_to(Point { x: px(0.), y: px(y) }, false);
                 nsh_core::element::next_frame().await;
             }
@@ -177,7 +228,7 @@ impl ListBar {
         let (extent, rail) = (self.extent.get_untracked(), self.rail.get_untracked());
         let at = drag.at.clamp(0., (rail - extent.thumb(rail)).max(0.));
         self.drag.set(Some(Drag { at, ..drag }));
-        self.go(extent.offset(rail, at));
+        self.go(Way::Now(extent.offset(rail, at)));
     }
 
     fn drag_by(&self, delta: Points) {
@@ -186,15 +237,26 @@ impl ListBar {
         }
     }
 
-    /// The wheel turned with the pointer on the bar. The bar lies over the list
-    /// and is not in it, so NSH finds nothing there to scroll.
-    fn wheel(&self, delta: f32) {
+    /// The wheel turned over a row or the bar, neither of which leaves it to
+    /// NSH. A mouse's comes in notches, which glide; a touchpad's is as smooth
+    /// as the fingers on it.
+    pub(super) fn wheel(&self, e: &WheelEvent) {
+        let delta = e.delta.points(px(LINE)).y.0;
         let extent = self.extent.get_untracked();
         if delta == 0. || !extent.scrolls() || self.drag.get_untracked().is_some() {
             return;
         }
-        let from = if self.moving.get() { self.sent.get() } else { extent.at };
-        self.go(extent.turned(from, delta));
+        // From where it is headed, so that notches add up.
+        let from = match (self.wanted.get(), self.moving.get()) {
+            (Some(way), _) => way.end(),
+            (None, true) => self.sent.get(),
+            (None, false) => extent.at,
+        };
+        let to = extent.turned(from, delta);
+        self.go(match e.delta {
+            WheelDelta::Lines(_) => Way::Glide(to),
+            WheelDelta::Points(_) => Way::Now(to),
+        });
     }
 
     fn let_go(&self) {
@@ -248,7 +310,7 @@ impl ListBar {
                 leave.over.set(false);
                 leave.stay();
             })
-            .on_wheel(move |e: &WheelEvent| turn.wheel(e.delta.points(px(LINE)).y.0))
+            .on_wheel(move |e: &WheelEvent| turn.wheel(e))
             .claim_touches(TouchClaim::on_start().ask(|request: &ClaimRequest| request.claim()))
             .keep_touches(true)
             .on_responder_grant(move |e: &ResponderEvent| {
@@ -280,7 +342,21 @@ impl ListBar {
 
 #[cfg(test)]
 mod tests {
-    use super::Extent;
+    use super::{Extent, glided};
+
+    #[test]
+    fn a_notch_glides_to_rest_and_never_past_it() {
+        for (from, to) in [(100., 148.), (148., 100.), (0., 90_000.)] {
+            let (mut at, mut frames) = (from, 0);
+            while at != to {
+                let next = glided(at, to, 16.7);
+                assert!((to - next).abs() < (to - at).abs(), "{at} to {next}");
+                (at, frames) = (next, frames + 1);
+            }
+            assert!(frames <= 36, "{from} to {to} took {frames} frames");
+        }
+        assert!(glided(100., 148., 16.7) > 110., "and it is under way in the first frame");
+    }
 
     #[test]
     fn a_thumb_and_the_list_it_stands_for_agree_on_where_they_are() {

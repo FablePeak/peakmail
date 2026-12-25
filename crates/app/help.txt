@@ -29,7 +29,7 @@ KEYS
     cmd-alt-b         show / hide the status bar (sync progress lives there)
     cmd-alt-p         formatted / plain-text body
     cmd-alt-d         slim / detail message list
-    backspace         move to trash                escape   back out one layer
+    backspace, delete move to trash                escape   back out one layer
     cmd-a             select all                   shift-up/down extend selection
     cmd-z             undo the last move
     cmd-n             new message, in a window of its own (cmd-w saves it)

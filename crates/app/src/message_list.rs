@@ -1025,7 +1025,9 @@ fn row_tools(
                 })
                 .child(svg().path(icon).size(px(15.)).text_color(ink))
         }));
-    div().absolute().inset_0().children(tick).child(buttons).into_any_element()
+    // Over the whole row and gone once the pointer leaves it: a press that
+    // landed on this would end with it, and so would a drag to a folder.
+    div().absolute().inset_0().lets_through().children(tick).child(buttons).into_any_element()
 }
 
 /// One line of columns.

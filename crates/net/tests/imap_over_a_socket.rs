@@ -121,8 +121,25 @@ impl FakeServer {
                              * 0 RECENT\r\n\
                              * FLAGS (\\Seen \\Deleted)\r\n\
                              * OK [UIDVALIDITY 1] ok\r\n\
-                             * OK [UIDNEXT 100] ok\r\n\
-                             {tag} OK [READ-WRITE] selected\r\n"
+                             * OK [UIDNEXT {next}] ok\r\n\
+                             {numbered}{tag} OK [READ-WRITE] selected{slowly}\r\n",
+                            next = if capabilities.contains("X-NOTHING-NEW") { 12 } else { 100 },
+                            // What Gmail adds to every answer it holds back.
+                            slowly = if capabilities.contains("X-SLOWLY") { " [THROTTLED]" } else { "" },
+                            // Only from a server that numbers its changes.
+                            numbered = capabilities
+                                .split("CONDSTORE X-AT-")
+                                .nth(1)
+                                .map(|at| format!("* OK [HIGHESTMODSEQ {at}] ok\r\n"))
+                                .unwrap_or_default(),
+                        ),
+                        // The one before these three was deleted elsewhere.
+                        _ if line.to_ascii_uppercase().contains("UID SEARCH UID 9:12") => {
+                            format!("* SEARCH 10 11 12\r\n{tag} OK done\r\n")
+                        }
+                        // What changed since a numbered change: one message.
+                        _ if line.to_ascii_uppercase().contains("CHANGEDSINCE") => format!(
+                            "* 1 FETCH (UID 10 MODSEQ (900) FLAGS (\\Seen \\Flagged))\r\n{tag} OK done\r\n"
                         ),
                         // A flags-only FETCH over the stored range: the
                         // server answers with one line per message, and here
@@ -130,10 +147,27 @@ impl FakeServer {
                         _ if line.to_ascii_uppercase().contains("UID FETCH")
                             && line.to_ascii_uppercase().contains("(UID FLAGS)") =>
                         {
+                            let third = match capabilities.contains("NEWMAIL") {
+                                true => "* 3 FETCH (UID 12 FLAGS ())\r\n",
+                                false => "",
+                            };
                             format!(
                                 "* 1 FETCH (UID 10 FLAGS (\\Seen))\r\n\
                                  * 2 FETCH (UID 11 FLAGS (\\Seen \\Flagged))\r\n\
-                                 {tag} OK done\r\n"
+                                 {third}{tag} OK done\r\n"
+                            )
+                        }
+                        // A message nobody here has seen, from a server started
+                        // with one.
+                        _ if capabilities.contains("NEWMAIL")
+                            && line.to_ascii_uppercase().contains("BODY.PEEK[]") =>
+                        {
+                            let mail = "From: Ana <ana@example.com>\r\n\
+                                 Message-ID: <12@example.com>\r\n\
+                                 Subject: Lunch\r\n\r\nToday?\r\n";
+                            format!(
+                                "* 3 FETCH (UID 12 FLAGS () RFC822.SIZE {0} BODY[] {{{0}}}\r\n{mail})\r\n{tag} OK done\r\n",
+                                mail.len()
                             )
                         }
                         // The headers of one message, whose subject is cut in
@@ -549,6 +583,118 @@ fn checking_for_new_mail_asks_about_the_inbox_and_nothing_else() {
         "nothing but the inbox is opened: {selects:?}",
     );
     assert_eq!(report.folders, 1);
+}
+
+#[test]
+fn new_mail_is_announced_before_the_rest_of_the_folder_is_compared() {
+    // Comparing the flags of an inbox of fifty thousand takes ten seconds, and
+    // the notification used to wait for it.
+    let server = FakeServer::start(" MOVE UIDPLUS NEWMAIL");
+    let (store, _, _, _) = store();
+    let compared = |commands: &[String]| commands.iter().any(|c| c.contains("(UID FLAGS)"));
+
+    let mut announced = Vec::new();
+    let report = smol::block_on(peakmail_net::sync_account(
+        store,
+        account_at(server.port),
+        peakmail_net::SyncMode::Inboxes,
+        |progress| {
+            if let peakmail_net::Progress::Arrived { mail, count } = progress {
+                assert!(!compared(&server.commands()), "said only once the flags were compared");
+                announced.extend(mail.into_iter().map(|mail| (mail.from, mail.subject, count)));
+            }
+        },
+    ))
+    .expect("the inbox check should finish");
+
+    assert_eq!(announced, [("Ana".to_string(), "Lunch".to_string(), 1)]);
+    assert_eq!(report.fetched, 1);
+    assert!(compared(&server.commands()), "which still happens: {:?}", server.commands());
+}
+
+#[test]
+fn a_folder_compared_once_is_only_asked_what_changed_since() {
+    let (store, account, inbox, _) = store();
+    // One check of the inbox, and what it asked about the mail held already.
+    let check = |capabilities| {
+        let server = FakeServer::start(capabilities);
+        let config = account_at(server.port);
+        let mode = peakmail_net::SyncMode::Inboxes;
+        smol::block_on(peakmail_net::sync_account(store.clone(), config, mode, |_| {})).expect("a sync");
+        let mut asked = server.commands();
+        asked.retain(|c| c.contains("FLAGS)") || c.contains(":12"));
+        asked
+    };
+    let flags = |uid| {
+        let rows = store.envelopes(peakmail_store::Scope::Mailbox(inbox), &Default::default(), 10).unwrap();
+        rows.into_iter().find(|e| e.subject == format!("Message {uid}")).map(|e| e.flags)
+    };
+
+    assert_eq!(check(" NEWMAIL CONDSTORE X-AT-700"), ["UID FETCH 10:12 (UID FLAGS)"], "whole, once");
+    assert_eq!(check(" CONDSTORE X-AT-700"), [""; 0], "nothing has changed and none is gone");
+    assert!(!flags(10).unwrap().is_flagged());
+    assert_eq!(check(" CONDSTORE X-AT-900"), ["UID FETCH 10:12 (UID FLAGS) (CHANGEDSINCE 700)"]);
+    assert!(flags(10).unwrap().is_flagged(), "flagged elsewhere");
+    assert_eq!(store.followed_to(inbox).unwrap(), Some(900));
+
+    // One more here than the server counts, so one was deleted elsewhere.
+    store
+        .ingest(&[IncomingMessage {
+            account_id: account,
+            mailbox_id: inbox,
+            uid: Some(9),
+            rfc_message_id: "<9@example.com>".into(),
+            subject: "Message 9".into(),
+            ..Default::default()
+        }])
+        .unwrap();
+    assert_eq!(check(" CONDSTORE X-AT-900"), ["UID SEARCH UID 9:12"], "UIDs, and no flags");
+    assert_eq!(flags(9), None);
+    assert!(flags(10).is_some());
+}
+
+#[test]
+fn a_change_made_elsewhere_is_told_of_as_soon_as_its_folder_is_done() {
+    // The server disagrees about the flags of what is held in the inbox.
+    let server = FakeServer::start("");
+    let (store, _, _, _) = store();
+    let mut said = Vec::new();
+    smol::block_on(peakmail_net::sync_account(
+        store,
+        peakmail_net::AccountConfig { sync_connections: 1, ..account_at(server.port) },
+        peakmail_net::SyncMode::Everything,
+        |progress| match progress {
+            peakmail_net::Progress::Changed => said.push("changed".to_string()),
+            peakmail_net::Progress::FolderDone { name } => said.push(name),
+            _ => {}
+        },
+    ))
+    .expect("the sync should finish");
+
+    assert_eq!(said[..2], ["changed", "INBOX"], "{said:?}");
+}
+
+#[test]
+fn a_server_that_holds_back_is_told_of_and_asked_for_no_more_than_it_takes() {
+    // The store holds 10 and 11, and 12 is the next there will be.
+    let server = FakeServer::start(" X-NOTHING-NEW X-SLOWLY");
+    let (store, _, _, _) = store();
+    let mut slowed = Vec::new();
+    let report = smol::block_on(peakmail_net::sync_account(
+        store,
+        account_at(server.port),
+        peakmail_net::SyncMode::Inboxes,
+        |progress| {
+            if let peakmail_net::Progress::Slowed { host } = progress {
+                slowed.push(host);
+            }
+        },
+    ))
+    .expect("slow is not failed");
+
+    assert_eq!(slowed, ["127.0.0.1"]);
+    assert!(report.slowed);
+    assert!(!server.commands().iter().any(|c| c.contains("12:*")), "{:?}", server.commands());
 }
 
 #[test]

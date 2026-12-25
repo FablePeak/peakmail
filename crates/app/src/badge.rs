@@ -90,6 +90,7 @@ mod tests {
             total: unread,
             unread,
             server_total: 0,
+            synced: true,
         }
     }
 

@@ -736,7 +736,10 @@ fn content(id: WindowId, changed: Signal<u64>) -> AnyElement {
     native.on_close_press(move |_: CloseReason| {
         run_soon(move |app| close_requested(app, id));
     });
-    run_soon(move |app| app.active = Some(id));
+    run_soon(move |app| {
+        app.active = Some(id);
+        super::keys::watch_input_method();
+    });
 
     let watched = native.clone();
     let last = std::cell::Cell::new(None);
@@ -767,6 +770,11 @@ fn content(id: WindowId, changed: Signal<u64>) -> AnyElement {
                 &binding.stroke,
                 KeyOptions { when: When::Always, repeat: true, ..Default::default() },
                 move |_| {
+                    // Again, in case there was no window to see yet.
+                    super::keys::watch_input_method();
+                    if keys == "backspace" && super::keys::rewrote_a_letter() {
+                        return;
+                    }
                     let keys = keys.clone();
                     run_soon(move |app| super::keys::pressed(app, id, &keys));
                 },

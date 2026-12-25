@@ -16,6 +16,7 @@ use nsh_core::element::{
     computed, dynamic, list, untracked,
 };
 use nsh_core::geometry::{Percentage, px};
+use nsh_core::prelude::*;
 
 use super::app::{self, App, with_app};
 use super::list_bar::ListBar;
@@ -121,6 +122,7 @@ impl ListHandle {
     }
 
     pub fn scroll_to_item(&self, index: usize, strategy: ScrollStrategy) {
+        self.bar.stop();
         if self.pending.get().is_none()
             && strategy != ScrollStrategy::Center
             && self.visible.get().is_some_and(|(first, last)| first < index && index < last)
@@ -315,6 +317,7 @@ impl IntoElement for VirtualList {
         let visible = handle.visible.clone();
         let priority = handle.priority;
         let bar = handle.bar.clone();
+        let wheel = independent.then(|| handle.bar.clone());
         handle.geometry.set(independent.then_some((window, estimated)));
         if independent {
             handle.follow_jumps();
@@ -357,7 +360,7 @@ impl IntoElement for VirtualList {
                     }
                     now
                 });
-                dynamic(move || {
+                let shown = dynamic(move || {
                     if let Some(version) = version {
                         version.get();
                     }
@@ -367,7 +370,16 @@ impl IntoElement for VirtualList {
                     let (index, _, _, defer) = touched.get();
                     again.get();
                     untracked(|| draw_row(window, index, &row, again, defer))
-                })
+                });
+                let Some(wheel) = wheel.clone() else { return shown.into_element() };
+                // Nearer to the pointer than the list, so it is not scrolled by
+                // NSH as well.
+                element::view()
+                    .flex_col()
+                    .w_full()
+                    .on_wheel(move |e: &WheelEvent| wheel.wheel(e))
+                    .child(shown)
+                    .into_element()
             })
             .key_at(move |index| keys.get(index))
             .estimated_item_size(px(estimated))

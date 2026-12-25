@@ -62,7 +62,7 @@ included. The one command that has to be predictable is the one called New.
 
 **Drafts** in the sidebar lists every message you have not sent yet, newest
 first, and is there whenever there is one. Click a draft, or press `enter` on it,
-to go on writing. Press **Discard** on it, or `backspace`, to delete it: twice, since a deleted draft
+to go on writing. Press **Discard** on it, or `backspace` or `delete`, to delete it: twice, since a deleted draft
 does not come back.
 
 A draft is copied to your account's own Drafts folder when you close it, so a
@@ -298,7 +298,7 @@ Modal-ish and vim-flavored, in the sense that your hands stay put.
 | `u` | toggle read | `t` | whole conversation |
 | `f` | toggle flag | `ctrl-b` | toggle sidebar |
 | `e` | archive | `alt-↓` `alt-↑` | next / prev mailbox |
-| `backspace` | move to trash | `ctrl-r` | sync |
+| `backspace` `delete` | move to trash; in Trash, delete for good | `ctrl-r` | sync |
 | `shift-c` | copy sender | `ctrl-,` | settings |
 | `ctrl-a` | select all | `shift-↑` `shift-↓` | extend selection |
 | `ctrl-z` | undo the last move | `p` | priority mail only |

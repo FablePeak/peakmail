@@ -412,10 +412,13 @@ impl Workspace {
 
         // What is wrong with the account's connection, if anything, in the
         // words its mark shows on hover.
-        let problem: Option<SharedString> = self
-            .account_problems
-            .get(&crate::workspace::account_key(&email))
-            .map(|problem| problem.summary().into());
+        let trouble = self.account_problems.get(&crate::workspace::account_key(&email));
+        let said = |slowed| {
+            trouble.filter(|t| t.slowed == slowed).map(|t| SharedString::from(t.summary()))
+        };
+        // A server that is only slow leaves the inbox its count, which is as
+        // right as ever, and is marked beside the account's name.
+        let (problem, slow) = (said(false), said(true));
         let has_inbox = folders.iter().any(|m| m.role == MailboxRole::Inbox);
 
         let twisty_email = email.clone();
@@ -500,6 +503,7 @@ impl Workspace {
                     .truncate()
                     .child(SharedString::from(account.name.clone())),
             )
+            .children(slow.map(|reason| failing(reason, theme)))
             // Only while the account is folded away: its rows are the ones
             // wearing the spinner, and with them hidden the header is the only
             // place left to say a sync is inside this account. Shown on an

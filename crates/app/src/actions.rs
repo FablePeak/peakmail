@@ -274,6 +274,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("f", ToggleFlag, Some("MessageList")),
         KeyBinding::new("e", Archive, Some("MessageList")),
         KeyBinding::new("backspace", DeleteMessage, Some("MessageList")),
+        // A Mac's delete key is backspace. Everywhere else there is one that
+        // says Delete, and it is the one people press.
+        KeyBinding::new("delete", DeleteMessage, Some("MessageList")),
         KeyBinding::new("t", ToggleThreadView, Some("MessageList")),
         KeyBinding::new("tab", CycleFilter, Some("MessageList")),
         KeyBinding::new("p", TogglePriorityFilter, Some("MessageList")),
@@ -398,7 +401,7 @@ const CLAIMED: &[&str] = &[
     "cmd-alt-d", "cmd-alt-p", "cmd-alt-shift-n", "cmd-alt-t", "cmd-b", "cmd-enter", "cmd-f",
     "cmd-k", "cmd-n", "cmd-q", "cmd-r", "cmd-shift-a", "cmd-shift-backspace", "cmd-shift-d",
     "cmd-shift-f", "cmd-shift-m", "cmd-shift-n", "cmd-shift-p", "cmd-shift-r", "cmd-shift-s",
-    "cmd-y", "cmd-z", "ctrl-d", "ctrl-n", "ctrl-p", "ctrl-q", "ctrl-u", "down", "e", "end",
+    "cmd-y", "cmd-z", "ctrl-d", "ctrl-n", "ctrl-p", "ctrl-q", "ctrl-u", "delete", "down", "e", "end",
     "enter", "escape", "f", "g g", "home", "j", "k", "left", "p", "pagedown", "pageup", "r", "right", "shift-c",
     "shift-down", "shift-g", "shift-i", "shift-j", "shift-k", "shift-p", "shift-tab", "shift-u",
     "shift-up", "t", "tab", "u", "up", "v",

@@ -236,6 +236,9 @@ pub struct Mailbox {
     /// has never synced, or one from a database written before this was
     /// recorded.
     pub server_total: u32,
+    /// Whether the server has ever been asked about this folder, which is what
+    /// tells an empty one from one nobody has looked into yet.
+    pub synced: bool,
 }
 
 impl Mailbox {
@@ -253,6 +256,17 @@ impl Mailbox {
     pub fn not_downloaded(&self) -> Option<u32> {
         (self.server_total > self.total).then(|| self.server_total - self.total)
     }
+
+    /// Counts out messages that left the folder here, some of them unread.
+    ///
+    /// They leave the server as well, so as many are missing here as before:
+    /// what was deleted is not something left to download.
+    pub fn count_out(&mut self, total: u32, unread: u32) {
+        let missing = self.not_downloaded().unwrap_or(0);
+        self.total = self.total.saturating_sub(total);
+        self.unread = self.unread.saturating_sub(unread);
+        self.server_total = self.server_total.min(self.total + missing);
+    }
 }
 
 #[cfg(test)]
@@ -269,7 +283,27 @@ mod mailbox_tests {
             total,
             unread: 0,
             server_total,
+            synced: true,
         }
+    }
+
+    #[test]
+    fn deleting_leaves_as_many_missing_as_before() {
+        let mut trash = mailbox(6, 6);
+        trash.count_out(6, 0);
+        assert_eq!((trash.total, trash.server_total, trash.not_downloaded()), (0, 0, None));
+
+        let mut part = mailbox(6, 9);
+        part.count_out(6, 0);
+        assert_eq!((part.total, part.not_downloaded()), (0, Some(3)));
+
+        // Moved in here since the server was asked, or never asked.
+        let mut more = mailbox(6, 4);
+        more.count_out(1, 0);
+        assert_eq!((more.total, more.server_total), (5, 4));
+        let mut never = mailbox(6, 0);
+        never.count_out(1, 0);
+        assert_eq!((never.total, never.not_downloaded()), (5, None));
     }
 
     #[test]

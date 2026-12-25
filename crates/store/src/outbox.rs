@@ -23,7 +23,7 @@
 
 use anyhow::Result;
 use peakmail_core::{AccountId, Flags, MailboxId, MessageId};
-use rusqlite::{OptionalExtension, Row, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 use crate::Store;
 
@@ -258,6 +258,24 @@ fn coordinates(tx: &Transaction<'_>, id: MessageId) -> Result<Option<Coordinates
             _ => None,
         }
     }))
+}
+
+/// Whether the message with this UID has been moved out of the folder or
+/// deleted here, and the server has not been told yet.
+///
+/// A sync that is under way reads the folder on a connection of its own, and
+/// is handed such a message as if it were new. One the server has refused too
+/// often is not leaving any more: it is there, and is shown.
+pub(crate) fn is_leaving(conn: &Connection, mailbox: MailboxId, uid: u32) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS (
+                 SELECT 1 FROM outbox o JOIN mailboxes b
+                   ON b.id = ?1 AND b.path = o.folder AND b.account_id = o.account_id
+                 WHERE o.uid = ?2 AND o.uid > 0 AND o.kind IN ('move', 'delete') AND o.attempts < ?3
+             )",
+        )?
+        .query_row(params![mailbox.0, uid, MAX_ATTEMPTS], |r| r.get(0))?)
 }
 
 /// Appends an operation, or folds it into the one already at the end.
@@ -502,6 +520,111 @@ mod tests {
         assert_eq!(ops.len(), 1);
         assert_eq!(ops[0].kind, OpKind::Delete);
         assert_eq!(ops[0].uid, 42);
+    }
+
+    /// What the server hands over for a message it has not been told about.
+    fn from_server(store: &Store, mailbox: MailboxId, gm_msgid: Option<u64>) -> usize {
+        let account = store.mailboxes().unwrap().into_iter().find(|m| m.id == mailbox).unwrap().account_id;
+        store
+            .ingest(&[IncomingMessage {
+                account_id: account,
+                mailbox_id: mailbox,
+                uid: Some(42),
+                rfc_message_id: "<one@example.com>".into(),
+                date: 1_700_000_000,
+                gm_msgid,
+                ..Default::default()
+            }])
+            .unwrap()
+            .len()
+    }
+
+    fn listed(store: &Store, mailbox: MailboxId) -> usize {
+        store.envelopes(crate::Scope::Mailbox(mailbox), &Default::default(), 10).unwrap().len()
+    }
+
+    #[test]
+    fn a_deleted_message_does_not_come_back_while_the_server_still_has_it() {
+        // A sync under way reads the folder on its own connection, a few
+        // seconds ahead of the deletion.
+        let (store, account, inbox, _, id) = store();
+        store.delete_message(id).unwrap();
+        assert_eq!(from_server(&store, inbox, None), 0);
+        assert_eq!(listed(&store, inbox), 0);
+
+        // The same while the deletion is on the wire, and after it failed once.
+        let op = claim(&store, account).remove(0);
+        assert_eq!(from_server(&store, inbox, None), 0);
+        store.op_failed(op.id, "connection lost").unwrap();
+        assert_eq!(from_server(&store, inbox, None), 0);
+        assert_eq!(listed(&store, inbox), 0);
+    }
+
+    #[test]
+    fn a_moved_message_is_not_listed_where_it_came_from_as_well() {
+        let (store, account, inbox, archive, id) = store();
+        store.move_message(id, archive).unwrap();
+        assert_eq!(from_server(&store, inbox, Some(77)), 0);
+        assert_eq!((listed(&store, inbox), listed(&store, archive)), (0, 1));
+
+        // Gmail lists by its own ids first, which is another way in.
+        assert_eq!(from_server(&store, archive, Some(77)), 0);
+        let (copied, missing) = store.copy_gmail(account, inbox, &[(42, Flags::default(), 77)]).unwrap();
+        assert!(copied.is_empty() && missing.is_empty(), "nor asked for again");
+        assert_eq!((listed(&store, inbox), listed(&store, archive)), (0, 1));
+    }
+
+    #[test]
+    fn a_message_the_server_would_not_delete_is_shown_again() {
+        // Given up on, so it is still there, and hiding it would say otherwise.
+        let (store, account, inbox, _, id) = store();
+        store.delete_message(id).unwrap();
+        for _ in 0..MAX_ATTEMPTS {
+            let op = claim(&store, account).remove(0);
+            store.op_failed(op.id, "server said no").unwrap();
+        }
+        assert_eq!(from_server(&store, inbox, None), 1);
+        assert_eq!(listed(&store, inbox), 1);
+    }
+
+    fn server_total(store: &Store, mailbox: MailboxId) -> u32 {
+        store.mailboxes().unwrap().into_iter().find(|m| m.id == mailbox).unwrap().server_total
+    }
+
+    #[test]
+    fn what_was_deleted_is_not_counted_as_still_to_download() {
+        let (store, account, inbox, _, id) = store();
+        store.set_server_total(inbox, 9).unwrap();
+        store.delete_message(id).unwrap();
+        assert_eq!(server_total(&store, inbox), 8);
+
+        // Asked again before the deletion got there, the server says nine.
+        store.set_server_total(inbox, 9).unwrap();
+        assert_eq!(server_total(&store, inbox), 8);
+
+        let op = claim(&store, account).remove(0);
+        store.op_done(op.id).unwrap();
+        store.set_server_total(inbox, 8).unwrap();
+        assert_eq!(server_total(&store, inbox), 8);
+    }
+
+    #[test]
+    fn a_message_moved_out_leaves_the_servers_number_and_one_only_here_does_not() {
+        let (store, _, inbox, archive, id) = store();
+        store.set_server_total(inbox, 1).unwrap();
+        store.set_server_total(archive, 5).unwrap();
+        // Dropped on its own folder, it goes nowhere.
+        store.move_message(id, inbox).unwrap();
+        assert_eq!(server_total(&store, inbox), 1);
+
+        let (store, _, inbox, archive, id) = self::store();
+        store.set_server_total(inbox, 1).unwrap();
+        store.set_server_total(archive, 5).unwrap();
+        store.move_message(id, archive).unwrap();
+        assert_eq!((server_total(&store, inbox), server_total(&store, archive)), (0, 5));
+        // It came to the archive after the server was asked about it.
+        store.delete_message(id).unwrap();
+        assert_eq!(server_total(&store, archive), 5);
     }
 
     #[test]

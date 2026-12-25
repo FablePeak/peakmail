@@ -157,6 +157,115 @@ fn bindable(stroke: &str) -> bool {
     }
 }
 
+/// Whether the last Backspace was an input method taking back a letter to put
+/// an accented one in its place, rather than somebody pressing the key.
+#[cfg(windows)]
+static REWROTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Asks that once of the Backspace now being handled.
+///
+/// Vietnamese input methods (VKey, UniKey, EVKey) send a Backspace and the new
+/// letter as text, wherever the keyboard is. In the message list, where letters
+/// are shortcuts, `e` twice to archive two messages came out as `ê`: the first
+/// was archived and the second deleted.
+pub(super) fn rewrote_a_letter() -> bool {
+    #[cfg(windows)]
+    return REWROTE.swap(false, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(windows))]
+    false
+}
+
+/// Starts looking at each Backspace as a window takes it, which is the only
+/// place what comes behind it can be seen: NSH says which key it was, later and
+/// on another thread.
+#[cfg(not(windows))]
+pub(super) fn watch_input_method() {}
+
+/// See the other one.
+#[cfg(windows)]
+pub(super) fn watch_input_method() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsWindowVisible, SetWindowsHookExW, WH_GETMESSAGE,
+    };
+
+    /// The thread the windows belong to, once it is watched.
+    static WATCHED: AtomicU32 = AtomicU32::new(0);
+
+    unsafe extern "system" fn ours(window: HWND, thread: LPARAM) -> i32 {
+        // SAFETY: plain questions about a window the enumeration just named,
+        // and `thread` is the caller's local, alive until it returns.
+        unsafe {
+            let mut owner = 0;
+            let id = GetWindowThreadProcessId(window, &mut owner);
+            if owner != GetCurrentProcessId() || IsWindowVisible(window) == 0 {
+                return 1;
+            }
+            *(thread as *mut u32) = id;
+        }
+        0
+    }
+
+    if WATCHED.load(Ordering::Relaxed) != 0 {
+        return;
+    }
+    let mut thread = 0u32;
+    // SAFETY: `ours` writes to `thread` only during the call, and a hook on
+    // one of this program's own threads needs no module.
+    unsafe {
+        EnumWindows(Some(ours), &raw mut thread as LPARAM);
+        if thread != 0
+            && !SetWindowsHookExW(WH_GETMESSAGE, Some(taking), std::ptr::null_mut(), thread).is_null()
+        {
+            WATCHED.store(thread, Ordering::Relaxed);
+        }
+    }
+}
+
+/// A message is being handed to a window.
+#[cfg(windows)]
+unsafe extern "system" fn taking(code: i32, removed: usize, message: isize) -> isize {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_BACK;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CallNextHookEx, MSG, PM_REMOVE, WM_KEYDOWN};
+
+    // SAFETY: for this hook, and a code that is not negative, the last
+    // argument is the message about to be handed over.
+    unsafe {
+        if code >= 0 && removed == PM_REMOVE as usize {
+            let message = &*(message as *const MSG);
+            if message.message == WM_KEYDOWN && message.wParam == usize::from(VK_BACK) {
+                REWROTE.store(text_is_next(), std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        CallNextHookEx(std::ptr::null_mut(), code, removed, message)
+    }
+}
+
+/// Whether the next key press waiting for this thread is a character sent as
+/// text. An input method sends the new letter with the Backspace, so it is
+/// right behind it.
+#[cfg(windows)]
+fn text_is_next() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PeekMessageW, WM_KEYDOWN};
+
+    // SAFETY: a look at this thread's own queue that takes nothing from it,
+    // into a local that is all plain numbers.
+    unsafe {
+        let mut next: MSG = std::mem::zeroed();
+        PeekMessageW(&mut next, std::ptr::null_mut(), WM_KEYDOWN, WM_KEYDOWN, PM_NOREMOVE) != 0
+            && is_text(next.wParam)
+    }
+}
+
+/// Whether a key press carries a character instead of naming a key. The low
+/// half says so; the character may be in the high one.
+#[cfg(windows)]
+fn is_text(wparam: usize) -> bool {
+    wparam as u16 == windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_PACKET
+}
+
 thread_local! {
     /// The first key of a two-key binding, waiting for its second.
     static PENDING: RefCell<HashMap<u64, (String, Instant)>> = RefCell::new(HashMap::new());
@@ -209,12 +318,43 @@ mod tests {
 
     #[test]
     fn a_field_keeps_its_own_keys_and_leaves_the_apps() {
-        for kept in ["mod+a", "mod+backspace", "mod+shift+left", "mod+shift+z", "mod+shift+a", "a", "backspace"] {
+        for kept in ["mod+a", "mod+backspace", "mod+shift+left", "mod+shift+z", "mod+shift+a", "a", "backspace", "delete"] {
             assert!(edits(kept, true), "{kept}");
         }
         // Discarding a draft, opening Clients, sending.
         for given in ["mod+shift+backspace", "mod+shift+c", "mod+enter"] {
             assert!(!edits(given, true), "{given}");
         }
+    }
+
+    /// What is waiting behind a Backspace is read from the real queue, past
+    /// the release of the Backspace itself.
+    #[cfg(windows)]
+    #[test]
+    fn a_backspace_that_rewrites_a_letter_is_told_from_one_that_was_pressed() {
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_PACKET};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            MSG, PM_REMOVE, PeekMessageW, PostThreadMessageW, WM_KEYDOWN, WM_KEYUP,
+        };
+
+        let take = || unsafe {
+            let mut msg: MSG = std::mem::zeroed();
+            PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0
+        };
+        let send = |message, key: usize| {
+            assert_ne!(unsafe { PostThreadMessageW(GetCurrentThreadId(), message, key, 0) }, 0);
+        };
+        while take() {}
+
+        assert!(!super::text_is_next(), "nothing behind it");
+        send(WM_KEYUP, VK_BACK.into());
+        assert!(!super::text_is_next(), "only its own release");
+        send(WM_KEYDOWN, usize::from(VK_PACKET) | 0xEA << 16);
+        assert!(super::text_is_next(), "an accented letter, sent as text");
+        while take() {}
+        send(WM_KEYDOWN, VK_BACK.into());
+        assert!(!super::text_is_next(), "Backspace held down");
+        while take() {}
     }
 }

@@ -46,15 +46,11 @@ pub struct SyncReport {
     pub fetched: usize,
     /// Local changes replayed onto the server before anything was fetched.
     pub pushed: crate::outbox::PushReport,
-    /// Mail that landed in an inbox during this sync, for whatever wants to
-    /// say so out loud. Capped: a first sync brings two thousand messages and
-    /// nobody needs two thousand banners.
-    pub arrived: Vec<Arrival>,
     /// Every message this sync stored that was not here before, in the order
     /// the folders were worked through.
     ///
-    /// Separate from `arrived`, which is five messages for a notification.
-    /// This is the whole set, and it is what anything that has to *act* on new
+    /// Separate from [`Progress::Arrived`], which is five messages for a
+    /// notification. This is the whole set, and it is what anything that has to *act* on new
     /// mail is given — a rule, or an extension's `on-messages` hook. Ids
     /// rather than messages: the caller that wants the mail can read it back
     /// out of the store it was just committed to, and a first sync that put
@@ -75,6 +71,8 @@ pub struct SyncReport {
     /// fails to sync is indistinguishable from one that is empty, and the
     /// person looking at the sidebar is the one who can tell the difference.
     pub skipped: Vec<(String, String)>,
+    /// The server said that it is slowing this account down.
+    pub slowed: bool,
 }
 
 impl SyncReport {
@@ -159,6 +157,20 @@ pub enum Progress {
     /// backwards.
     Folder { name: String, done: usize, total: usize },
     Fetched { folder: String, count: usize },
+    /// Mail that landed in an inbox, for whatever wants to say so out loud.
+    ///
+    /// Said as soon as it is stored and not with the report: a sync goes on to
+    /// compare the flags of everything in the folder, which for an inbox of
+    /// fifty thousand is ten seconds more. `mail` is capped, since a first sync
+    /// brings two thousand messages and nobody needs two thousand banners;
+    /// `count` is all of it.
+    Arrived { mail: Vec<Arrival>, count: usize },
+    /// Mail already here was deleted, moved or read somewhere else, and is now
+    /// so here too.
+    Changed,
+    /// The server said that it is holding back its answers to this account, so
+    /// that this will take long. Once for each connection it says it on.
+    Slowed { host: String },
     /// A folder is finished with, whether it had anything new or not.
     ///
     /// The pair to `Folder`: with several connections working at once, "which
@@ -357,12 +369,12 @@ pub async fn sync_account(
         folders: folders.len(),
         fetched: 0,
         pushed: Default::default(),
-        arrived: Vec::new(),
         ingested: Vec::new(),
         reconciled: 0,
         account: config.name.clone(),
         removed,
         skipped: Vec::new(),
+        slowed: false,
     };
 
     // Before any fetching, and on the connection that was going to be opened
@@ -446,9 +458,9 @@ pub async fn sync_account(
     for partial in partials {
         report.fetched += partial.fetched;
         report.reconciled += partial.reconciled;
-        report.arrived.extend(partial.arrived);
         report.ingested.extend(partial.ingested);
         report.skipped.extend(partial.skipped);
+        report.slowed |= partial.slowed;
     }
     // What nobody got to: every connection died before the queue was empty.
     // Reported rather than quietly left out, because a folder that did not
@@ -457,9 +469,6 @@ pub async fn sync_account(
         report.skipped.push((folder.path, "no working connection was left".into()));
     }
 
-    // Each worker capped its own arrivals, so several of them together can
-    // still exceed what one notification run should describe.
-    report.arrived.truncate(MAX_ARRIVALS);
     // A first sync stores everything there has ever been, and handing all of
     // it to a rule as though it just landed is how somebody's inbox gets
     // classified twice. Past this it is a backfill, and a backfill is
@@ -528,9 +537,9 @@ fn worker_count(configured: usize, folders: usize) -> usize {
 struct Partial {
     fetched: usize,
     reconciled: usize,
-    arrived: Vec<Arrival>,
     ingested: Vec<MessageId>,
     skipped: Vec<(String, String)>,
+    slowed: bool,
 }
 
 /// One connection, working through the queue until it is empty.
@@ -579,18 +588,28 @@ async fn sync_folders(
             let _ = reports.try_send(update);
         };
 
+        let before = partial.reconciled;
         let result = sync_folder(
             store,
             &mut session,
             account_id,
             &folder,
             config,
-            &mut partial.arrived,
             &mut partial.ingested,
             &mut partial.reconciled,
             &mut send,
         )
         .await;
+
+        // Now, and not with the report: a message deleted on the phone stayed
+        // in the list until every other folder had been gone through as well.
+        if partial.reconciled > before {
+            let _ = reports.try_send(Progress::Changed);
+        }
+        if !partial.slowed && session.as_mut().is_throttled() {
+            partial.slowed = true;
+            let _ = reports.try_send(Progress::Slowed { host: config.imap_host.trim().into() });
+        }
 
         match result {
             Ok(count) => {
@@ -1064,7 +1083,19 @@ async fn connect_with(
 
 /// The greeting, the optional upgrade and the login — everything after the
 /// socket exists, which is the same whichever way it was opened.
+///
+/// Under one deadline. The connection's own is two minutes of silence, and half
+/// an hour for a watcher's, which is a long time to say "Connecting".
 async fn finish_connecting(
+    stream: Transport,
+    config: &AccountConfig,
+    credentials: &Credentials,
+) -> Result<Session> {
+    let limit = crate::stream::CONNECT_TIMEOUT;
+    crate::stream::within(limit, config.imap_host.trim(), greet_and_log_in(stream, config, credentials)).await
+}
+
+async fn greet_and_log_in(
     stream: Transport,
     config: &AccountConfig,
     credentials: &Credentials,
@@ -1298,7 +1329,6 @@ async fn sync_folder(
     account_id: AccountId,
     folder: &Folder,
     config: &AccountConfig,
-    arrived: &mut Vec<Arrival>,
     ingested: &mut Vec<MessageId>,
     reconciled: &mut usize,
     progress: &mut impl FnMut(Progress),
@@ -1342,7 +1372,10 @@ async fn sync_folder(
         // been cleared elsewhere gets cleared here.
         match store.clear_mailbox(mailbox_id, &folder.path) {
             Ok(0) => {}
-            Ok(n) => log::info!("{} is empty on the server; dropped {n} here", folder.path),
+            Ok(n) => {
+                *reconciled += n;
+                log::info!("{} is empty on the server; dropped {n} here", folder.path)
+            }
             Err(e) => log::warn!("could not empty {}: {e:#}", folder.path),
         }
         *reconciled += settle_moves(store, folder, &moved_here);
@@ -1360,11 +1393,15 @@ async fn sync_folder(
             let found = session.uid_search(format!("UID {}:*", since + 1)).await?;
             later_ranges(since, found.into_iter().collect())
         }
+        // The next message to arrive would be the first since: none has. What
+        // brought us here was one deleted, or read, somewhere else.
+        (1.., Some(next)) if next == since + 1 => Vec::new(),
         _ => fetch_ranges(since, status.exists, config.initial_limit),
     };
 
     let gmail = is_gmail(config);
 
+    let mut arrived: Vec<Arrival> = Vec::new();
     let mut stored = 0usize;
     for range in ranges {
         let before = stored;
@@ -1432,6 +1469,9 @@ async fn sync_folder(
             progress(Progress::Fetched { folder: folder.path.clone(), count: stored });
         }
     }
+    if !arrived.is_empty() {
+        progress(Progress::Arrived { mail: arrived, count: stored });
+    }
 
     // A folder that was first synced under a cap that has since been lifted
     // still has a hole below what it holds. Filled here, on the session
@@ -1443,7 +1483,7 @@ async fn sync_folder(
 
     // Everything above was about mail that is new here. This is the other
     // direction: mail that is already here and has changed elsewhere.
-    match refresh_flags(store, session, mailbox_id, &folder.path).await {
+    match refresh_flags(store, session, mailbox_id, &folder.path, status.highest_modseq).await {
         Ok((changed, missing)) => {
             *reconciled += changed;
             stored += fill_holes(store, session, account_id, mailbox_id, folder, gmail, &missing, progress).await?;
@@ -1688,6 +1728,12 @@ const BACKFILL_BATCH: usize = 500;
 /// it, sync only ever looks above the highest UID it has, so a message keeps
 /// whatever flags it had on the day it arrived — for ever.
 ///
+/// Whole only the first time, where the server numbers its changes
+/// (`CONDSTORE`, RFC 7162, which Gmail has): after that only what changed since
+/// is asked for. An inbox of fifty thousand took ten seconds to compare, for
+/// every message that came in. `modseq` is the number of the last change when
+/// the folder was opened.
+///
 /// Returns how many messages changed, and the UIDs the server listed that are
 /// not here; see `fill_holes`.
 async fn refresh_flags(
@@ -1695,12 +1741,67 @@ async fn refresh_flags(
     session: &mut Session,
     mailbox_id: MailboxId,
     folder: &str,
+    modseq: Option<u64>,
 ) -> Result<(usize, Vec<u32>)> {
     let Some((low, high)) = store.uid_range(mailbox_id)? else { return Ok((0, Vec::new())) };
+    let modseq = modseq.filter(|&now| now > 0);
+    let followed = store.followed_to(mailbox_id)?;
 
+    let mut changed = 0;
+    let present: Vec<u32> = match (followed, modseq) {
+        (Some(followed), Some(now)) => {
+            if now > followed {
+                let since = format!("(UID FLAGS) (CHANGEDSINCE {followed})");
+                let seen = fetch_flags(session, low, high, &since).await?;
+                changed += store.apply_server_flags(mailbox_id, folder, &seen)?;
+            }
+            // Deletions are not among the changes, and show in the count. Which
+            // they were takes the UIDs, and nothing else about any message.
+            match store.holds_what_the_server_does(mailbox_id)? {
+                true => Vec::new(),
+                false => session.uid_search(format!("UID {low}:{high}")).await?.into_iter().collect(),
+            }
+        }
+        _ => {
+            let seen = fetch_flags(session, low, high, "(UID FLAGS)").await?;
+            changed += store.apply_server_flags(mailbox_id, folder, &seen)?;
+            seen.into_iter().map(|(uid, _)| uid).collect()
+        }
+    };
+
+    // The same answer read the other way round. It names every message that
+    // exists in the range, so a UID this copy holds and the server did not
+    // mention has been expunged somewhere else — and the question has already
+    // been asked and paid for above.
+    //
+    // Guarded on the reply not being empty. An empty one is indistinguishable
+    // from a folder somebody emptied, and this is not where that is decided:
+    // `sync_folder` knows what the server said the folder holds, and handles
+    // it there where the count is beside the claim.
+    let present: Vec<u32> =
+        present.into_iter().filter(|uid| (low..=high).contains(uid)).collect();
+    let mut missing = Vec::new();
+    if !present.is_empty() {
+        changed += store.remove_expunged(mailbox_id, folder, low, high, &present)?;
+        missing = store.missing_uids(mailbox_id, folder, &present)?;
+    }
+    if let Some(now) = modseq {
+        store.set_followed_to(mailbox_id, now)?;
+    }
+
+    Ok((changed, missing))
+}
+
+/// The flags of the messages between two UIDs, as `query` asks for them.
+async fn fetch_flags(
+    session: &mut Session,
+    low: u32,
+    high: u32,
+    query: &str,
+) -> Result<Vec<(u32, Flags)>> {
     let mut seen: Vec<(u32, Flags)> = Vec::new();
     {
-        let responses = session.uid_fetch(format!("{low}:{high}"), "(UID FLAGS)").await?;
+        let responses = session.uid_fetch(format!("{low}:{high}"), query).await?;
         futures::pin_mut!(responses);
 
         while let Some(response) = responses.next().await {
@@ -1711,26 +1812,7 @@ async fn refresh_flags(
             seen.push((uid, flags_of(&response)));
         }
     }
-
-    let mut changed = store.apply_server_flags(mailbox_id, folder, &seen)?;
-
-    // The same answer read the other way round. A `UID FETCH` over a range
-    // returns every message that exists in it, so a UID this copy holds and
-    // the server did not mention has been expunged somewhere else — and the
-    // question has already been asked and paid for above.
-    //
-    // Guarded on the reply not being empty. An empty one is indistinguishable
-    // from a folder somebody emptied, and this is not where that is decided:
-    // `sync_folder` knows what the server said the folder holds, and handles
-    // it there where the count is beside the claim.
-    let present: Vec<u32> =
-        seen.iter().map(|(uid, _)| *uid).filter(|uid| (low..=high).contains(uid)).collect();
-    if !present.is_empty() {
-        changed += store.remove_expunged(mailbox_id, folder, low, high, &present)?;
-    }
-    let missing = store.missing_uids(mailbox_id, folder, &present)?;
-
-    Ok((changed, missing))
+    Ok(seen)
 }
 
 /// The flags on one FETCH response, in our packed form.
@@ -2095,12 +2177,12 @@ mod tests {
             folders: 3,
             fetched,
             pushed: Default::default(),
-            arrived: Vec::new(),
             ingested: Vec::new(),
             reconciled: 0,
             account: "Work".into(),
             removed: Vec::new(),
             skipped: Vec::new(),
+            slowed: false,
         };
         assert_eq!(report(0).summary(), "Work: up to date");
         assert_eq!(report(1).summary(), "Work: 1 new message");

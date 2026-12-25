@@ -203,6 +203,7 @@ fn mailbox(id: i64, name: &str, role: MailboxRole) -> Mailbox {
         total: 0,
         unread: 0,
         server_total: 0,
+        synced: true,
     }
 }
 

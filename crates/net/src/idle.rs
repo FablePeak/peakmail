@@ -112,13 +112,21 @@ pub async fn watch(
     sleep: impl Fn(Duration) -> futures::future::BoxFuture<'static, ()>,
 ) {
     let mut waited: Option<Duration> = None;
+    // Whatever happened while nobody was listening was said to nobody.
+    let mut missed = false;
 
     loop {
-        match watch_once(&config, &mut on_event, &sleep).await {
+        let began = std::time::Instant::now();
+        match watch_once(&config, missed, &mut on_event, &sleep).await {
             // A clean return means the loop inside stopped for a reason it
             // has already reported; go straight back to connecting.
             Ok(()) => waited = None,
             Err(e) => {
+                // One that lasted is not the last failure again.
+                if began.elapsed() > BACKOFF_LIMIT {
+                    waited = None;
+                }
+                missed = true;
                 let event = after_failure(&e, &mut waited);
                 let after = match &event {
                     WatchEvent::Retrying { after, .. } | WatchEvent::Refused { after, .. } => *after,
@@ -151,6 +159,7 @@ fn after_failure(error: &anyhow::Error, waited: &mut Option<Duration>) -> WatchE
 /// something goes wrong.
 async fn watch_once(
     config: &AccountConfig,
+    missed: bool,
     on_event: &mut impl FnMut(WatchEvent),
     sleep: &impl Fn(Duration) -> futures::future::BoxFuture<'static, ()>,
 ) -> Result<()> {
@@ -177,10 +186,21 @@ async fn watch_once(
         }
     }
 
+    // What the server says while it is being asked to go on, or to stop, is no
+    // answer to either, and the IMAP client puts it aside here.
+    let beside = session.unsolicited_responses.clone();
+    while beside.try_recv().is_ok() {}
+    if missed {
+        on_event(WatchEvent::Changed);
+    }
+
     loop {
         let mut handle = session.idle();
         handle.init().await?;
         on_event(WatchEvent::Watching);
+        if says_of_mail(std::iter::from_fn(|| beside.try_recv().ok())) {
+            on_event(WatchEvent::Changed);
+        }
 
         let outcome = {
             let (wait, _interrupt) = handle.wait_with_timeout(IDLE_INTERVAL);
@@ -208,9 +228,39 @@ async fn watch_once(
     }
 }
 
+/// Whether anything put aside is about the messages in the folder. Goes through
+/// all of it.
+fn says_of_mail(beside: impl Iterator<Item = async_imap::types::UnsolicitedResponse>) -> bool {
+    use async_imap::types::UnsolicitedResponse as Said;
+
+    let mut mail = false;
+    for said in beside {
+        mail |= match said {
+            Said::Exists(_) | Said::Expunge(_) => true,
+            Said::Other(data) => matches!(
+                data.parsed(),
+                async_imap::imap_proto::Response::Fetch(..)
+                    | async_imap::imap_proto::Response::Expunge(_)
+            ),
+            _ => false,
+        };
+    }
+    mail
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mail_spoken_of_between_two_waits_is_not_missed() {
+        use async_imap::types::UnsolicitedResponse as Said;
+
+        assert!(!says_of_mail(std::iter::empty()));
+        assert!(!says_of_mail([Said::Recent(0)].into_iter()));
+        assert!(says_of_mail([Said::Expunge(3), Said::Recent(0)].into_iter()), "one deleted elsewhere");
+        assert!(says_of_mail([Said::Recent(1), Said::Exists(4)].into_iter()), "one that arrived");
+    }
 
     #[test]
     fn the_first_pause_is_short_because_the_usual_failure_is_brief() {

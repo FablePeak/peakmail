@@ -565,7 +565,7 @@ impl Store {
             "SELECT m.id, m.account_id, m.path, m.name, m.role,
                     COUNT(msg.id),
                     COALESCE(SUM(CASE WHEN msg.flags & ?1 = 0 THEN 1 ELSE 0 END), 0),
-                    m.server_total
+                    m.server_total, m.uid_validity IS NOT NULL
              FROM mailboxes m
              LEFT JOIN messages msg ON msg.mailbox_id = m.id
              GROUP BY m.id
@@ -583,6 +583,7 @@ impl Store {
                 total: r.get(5)?,
                 unread: r.get(6)?,
                 server_total: r.get(7)?,
+                synced: r.get(8)?,
             })
         })?;
 
@@ -623,6 +624,11 @@ impl Store {
         };
 
         for (position, msg) in messages.iter().enumerate() {
+            if let Some(uid) = msg.uid
+                && outbox::is_leaving(&tx, msg.mailbox_id, uid)?
+            {
+                continue;
+            }
             let refs: Vec<&str> = msg.references.iter().map(String::as_str).collect();
             let thread = threader.assign(ThreadKeys {
                 message_id: Some(&msg.rfc_message_id),
@@ -915,6 +921,10 @@ impl Store {
         let mut copied = Vec::new();
         let mut missing = Vec::new();
         for &(uid, flags, gm_msgid) in wanted {
+            // Neither copied nor asked for.
+            if outbox::is_leaving(&tx, mailbox, uid)? {
+                continue;
+            }
             let source: Option<i64> = tx
                 .prepare_cached(
                     "SELECT id FROM messages WHERE account_id = ?1 AND gm_msgid = ?2
@@ -1526,6 +1536,9 @@ impl Store {
         let mut this = self.lock();
         let tx = this.conn.transaction()?;
         Store::queue_move(&tx, id, to)?;
+        if mailbox_of(&tx, id)? != Some(to) {
+            forget_on_server(&tx, id)?;
+        }
         tx.execute(
             "UPDATE messages SET mailbox_id = ?2, uid = NULL WHERE id = ?1",
             params![id.0, to.0],
@@ -1538,6 +1551,7 @@ impl Store {
         let this = self.lock();
         let tx = this.conn.unchecked_transaction()?;
         Store::queue_delete(&tx, id)?;
+        forget_on_server(&tx, id)?;
         settle::forget_waiting_sent_copy(&tx, id)?;
         settle::unindex(&tx, id.0);
         tx.execute("DELETE FROM bodies WHERE message_id = ?1", [id.0])?;
@@ -1845,11 +1859,18 @@ impl Store {
     ///
     /// Written at the top of every folder sync, from the `SELECT` response,
     /// so it costs no round trip of its own.
+    ///
+    /// Less what has left the folder here and is still to leave it there: that
+    /// is not mail waiting to be downloaded.
     pub fn set_server_total(&self, mailbox: MailboxId, total: u32) -> Result<()> {
         let this = self.lock();
         this.conn.execute(
-            "UPDATE mailboxes SET server_total = ?2 WHERE id = ?1",
-            params![mailbox.0, total],
+            "UPDATE mailboxes SET server_total = MAX(0, ?2 - (
+                 SELECT COUNT(DISTINCT o.uid) FROM outbox o
+                 WHERE o.folder = mailboxes.path AND o.account_id = mailboxes.account_id
+                   AND o.uid > 0 AND o.kind IN ('move', 'delete') AND o.attempts < ?3))
+             WHERE id = ?1",
+            params![mailbox.0, total, outbox::MAX_ATTEMPTS],
         )?;
         Ok(())
     }
@@ -1941,6 +1962,43 @@ impl Store {
         Ok(changed)
     }
 
+    /// The last of the server's numbered changes (`HIGHESTMODSEQ`, RFC 7162)
+    /// this copy of a folder has, or `None` when it has to be compared whole.
+    pub fn followed_to(&self, mailbox: MailboxId) -> Result<Option<u64>> {
+        let this = self.lock();
+        let modseq: Option<i64> =
+            this.conn.query_row("SELECT modseq FROM mailboxes WHERE id = ?1", [mailbox.0], |r| r.get(0))?;
+        Ok(modseq.map(|n| n as u64))
+    }
+
+    /// Records that a folder has every change up to `modseq`.
+    ///
+    /// Not while something done here waits to be sent: what the server said
+    /// about those messages was passed over, and has to be asked again.
+    pub fn set_followed_to(&self, mailbox: MailboxId, modseq: u64) -> Result<()> {
+        let this = self.lock();
+        this.conn.execute(
+            "UPDATE mailboxes SET modseq = ?2
+             WHERE id = ?1 AND NOT EXISTS (
+                 SELECT 1 FROM outbox o
+                 WHERE o.folder = mailboxes.path AND o.account_id = mailboxes.account_id AND o.uid > 0)",
+            params![mailbox.0, modseq as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Whether a folder has as many messages here as the server said it holds,
+    /// so that none was deleted elsewhere and none is missing.
+    pub fn holds_what_the_server_does(&self, mailbox: MailboxId) -> Result<bool> {
+        let this = self.lock();
+        Ok(this.conn.query_row(
+            "SELECT server_total = (SELECT COUNT(*) FROM messages WHERE mailbox_id = ?1 AND uid IS NOT NULL)
+             FROM mailboxes WHERE id = ?1",
+            [mailbox.0],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Records what the server says this folder's UIDs are numbered against,
     /// and says whether they still mean what they used to.
     ///
@@ -1985,7 +2043,7 @@ impl Store {
         tx.execute("DELETE FROM bodies WHERE message_id IN (SELECT id FROM messages WHERE mailbox_id = ?1)", [mailbox.0])?;
         tx.execute("DELETE FROM messages WHERE mailbox_id = ?1", [mailbox.0])?;
         tx.execute(
-            "UPDATE mailboxes SET uid_validity = ?2 WHERE id = ?1",
+            "UPDATE mailboxes SET uid_validity = ?2, modseq = NULL WHERE id = ?1",
             params![mailbox.0, validity],
         )?;
         tx.commit()?;
@@ -2087,6 +2145,21 @@ impl Store {
         )?;
         Ok(uid.unwrap_or(0))
     }
+}
+
+/// Takes a message that is leaving its folder off what the server is said to
+/// hold there, or the folder would seem to have one more to download.
+///
+/// Only one with a UID: the others came here since the server was last asked,
+/// and are not in its number.
+fn forget_on_server(conn: &Connection, id: MessageId) -> Result<()> {
+    conn.execute(
+        "UPDATE mailboxes SET server_total = server_total - 1
+         WHERE server_total > 0
+           AND id = (SELECT mailbox_id FROM messages WHERE id = ?1 AND uid IS NOT NULL)",
+        [id.0],
+    )?;
+    Ok(())
 }
 
 /// The first `limit` conversations, as the whole list would have them.
@@ -2660,7 +2733,7 @@ fn decode_attachments(encoded: &str) -> Vec<Attachment> {
 ///
 /// Every `if version < n` block below has to leave the database at this
 /// number; they are applied in order for exactly that reason.
-pub const SCHEMA_VERSION: u32 = 26;
+pub const SCHEMA_VERSION: u32 = 27;
 
 impl Inner {
     fn migrate(&mut self) -> Result<()> {
@@ -3237,6 +3310,15 @@ impl Inner {
                 log::warn!("could not take deleted mail out of the search index: {e}");
             }
             self.conn.execute_batch("PRAGMA user_version = 26;")?;
+        }
+
+        if version < 27 {
+            // How far this copy has followed the changes the server numbers,
+            // so that it can be asked for the ones after.
+            if !self.has_column("mailboxes", "modseq")? {
+                self.conn.execute("ALTER TABLE mailboxes ADD COLUMN modseq INTEGER", [])?;
+            }
+            self.conn.execute_batch("PRAGMA user_version = 27;")?;
         }
 
         Ok(())

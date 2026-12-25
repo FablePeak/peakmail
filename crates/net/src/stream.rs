@@ -41,6 +41,23 @@ pub const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// do anything at all.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Runs one step of getting connected, and fails if it is not done in time.
+///
+/// For what is a few small messages each way whatever the account holds: a
+/// handshake, a login, a token. Never for a transfer, which may take as long
+/// as it likes while something is still arriving.
+pub(crate) async fn within<T>(
+    limit: Duration,
+    host: &str,
+    step: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    smol::future::or(step, async {
+        smol::Timer::after(limit).await;
+        bail!("{host} is too slow or not answering: gave up after {limit:?}")
+    })
+    .await
+}
+
 #[derive(Debug)]
 enum Socket {
     Tls(Box<async_native_tls::TlsStream<smol::net::TcpStream>>),
@@ -62,9 +79,22 @@ pub struct Stream {
     /// sees a parsed message arrive all at once, and a 16 MB fetch that
     /// reports nothing until it is finished is a progress bar with two states.
     meter: Option<Arc<AtomicU64>>,
+    /// The server has said that it is holding its answers back.
+    throttled: bool,
 }
 
+/// How Gmail ends an answer it has kept waiting, about ten seconds each, for
+/// an account that has asked for more than its share: `Success [THROTTLED]`.
+const THROTTLED: &[u8] = b"[THROTTLED]\r\n";
+
 impl Stream {
+    /// Whether the server has said that it is slowing this account down.
+    ///
+    /// Read here because the IMAP client drops the words after an `OK`.
+    pub fn is_throttled(&self) -> bool {
+        self.throttled
+    }
+
     /// Opens a connection with the requested protection.
     ///
     /// `Starttls` returns a *plaintext* stream: the upgrade is a protocol
@@ -107,35 +137,33 @@ impl Stream {
         security: Security,
         idle: Duration,
     ) -> Result<Self> {
-        let connecting = smol::net::TcpStream::connect((host, port));
-        let tcp = smol::future::or(async { Some(connecting.await) }, async {
-            smol::Timer::after(CONNECT_TIMEOUT).await;
-            None
+        let tcp = within(CONNECT_TIMEOUT, host, async {
+            Ok(smol::net::TcpStream::connect((host, port)).await?)
         })
         .await
-        .with_context(|| format!("{host}:{port} did not answer within {CONNECT_TIMEOUT:?}"))?
         .with_context(|| format!("connecting to {host}:{port}"))?;
 
         let socket = match security {
-            Security::Tls => Socket::Tls(Box::new(handshake(tcp, host).await?)),
+            Security::Tls => Socket::Tls(Box::new(handshake(tcp, host, CONNECT_TIMEOUT).await?)),
             Security::Starttls | Security::Plaintext => Socket::Plain(tcp),
         };
-        Ok(Self { socket, idle, timer: None, meter: None })
+        Ok(Self { socket, idle, timer: None, meter: None, throttled: false })
     }
 
     /// Wraps an established plaintext connection in TLS, after the server has
     /// agreed to `STARTTLS`.
     pub async fn upgrade(self, host: &str) -> Result<Self> {
-        let Self { socket, idle, meter, .. } = self;
+        let Self { socket, idle, meter, throttled, .. } = self;
         match socket {
             // Upgrading twice would be a bug in the caller's state machine,
             // and silently succeeding would hide it.
             Socket::Tls(_) => bail!("the connection to {host} is already encrypted"),
             Socket::Plain(tcp) => Ok(Self {
-                socket: Socket::Tls(Box::new(handshake(tcp, host).await?)),
+                socket: Socket::Tls(Box::new(handshake(tcp, host, CONNECT_TIMEOUT).await?)),
                 idle,
                 timer: None,
                 meter,
+                throttled,
             }),
         }
     }
@@ -148,9 +176,9 @@ impl Stream {
 async fn handshake(
     tcp: smol::net::TcpStream,
     host: &str,
+    limit: Duration,
 ) -> Result<async_native_tls::TlsStream<smol::net::TcpStream>> {
-    async_native_tls::TlsConnector::new()
-        .connect(host, tcp)
+    within(limit, host, async { Ok(async_native_tls::TlsConnector::new().connect(host, tcp).await?) })
         .await
         .with_context(|| format!("TLS handshake with {host}"))
 }
@@ -187,8 +215,11 @@ impl AsyncRead for Stream {
         match this.socket.poll_read(cx, buf) {
             Poll::Ready(result) => {
                 this.timer = None;
-                if let (Ok(read), Some(meter)) = (&result, &this.meter) {
-                    meter.fetch_add(*read as u64, Ordering::Relaxed);
+                if let Ok(read) = result {
+                    this.throttled |= buf[..read].ends_with(THROTTLED);
+                    if let Some(meter) = &this.meter {
+                        meter.fetch_add(read as u64, Ordering::Relaxed);
+                    }
                 }
                 Poll::Ready(result)
             }
@@ -291,6 +322,33 @@ mod tests {
     }
 
     #[test]
+    fn a_server_that_says_it_is_holding_back_is_heard() {
+        smol::block_on(async {
+            use futures::io::AsyncWriteExt as _;
+
+            let (listener, port) = listener().await;
+            let answers = smol::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                socket.write_all(b"A1 OK Success\r\n").await.unwrap();
+                let mut asked = [0u8; 1];
+                socket.read_exact(&mut asked).await.unwrap();
+                socket.write_all(b"A2 OK Success [THROTTLED]\r\n").await.unwrap();
+            });
+
+            let limit = Duration::from_secs(5);
+            let mut stream =
+                Stream::connect_with("127.0.0.1", port, Security::Plaintext, limit).await.unwrap();
+            stream.read_exact(&mut [0u8; 15]).await.unwrap();
+            assert!(!stream.is_throttled());
+
+            stream.write_all(b"?").await.unwrap();
+            stream.read_exact(&mut [0u8; 27]).await.unwrap();
+            assert!(stream.is_throttled());
+            answers.await;
+        });
+    }
+
+    #[test]
     fn a_slow_but_moving_transfer_is_left_alone() {
         // The deadline is between bytes, not across a command. A large folder
         // arriving slowly must never be mistaken for a dead connection —
@@ -302,9 +360,9 @@ mod tests {
             let (listener, port) = listener().await;
             let feeding = smol::spawn(async move {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                // Eight sends, each well inside the deadline, but together
-                // four times longer than it.
-                for _ in 0..8 {
+                // Each send is well inside the deadline, on a busy machine too,
+                // and together they are twice as long as it.
+                for _ in 0..16 {
                     smol::Timer::after(Duration::from_millis(50)).await;
                     if socket.write_all(b"x").await.is_err() {
                         return;
@@ -317,22 +375,41 @@ mod tests {
                 "127.0.0.1",
                 port,
                 Security::Plaintext,
-                Duration::from_millis(100),
+                Duration::from_millis(400),
             )
             .await
             .unwrap();
 
             let mut got = 0;
             let mut buf = [0u8; 1];
-            while got < 8 {
+            while got < 16 {
                 match stream.read(&mut buf).await {
                     Ok(0) => break,
                     Ok(n) => got += n,
                     Err(e) => panic!("gave up on a connection that was still sending: {e}"),
                 }
             }
-            assert_eq!(got, 8, "every byte arrived despite the total exceeding the deadline");
+            assert_eq!(got, 16, "every byte arrived despite the total exceeding the deadline");
             drop(feeding);
+        });
+    }
+
+    #[test]
+    fn a_handshake_nobody_answers_gives_up_and_says_who() {
+        smol::block_on(async {
+            let (listener, port) = listener().await;
+            let silent = smol::spawn(async move {
+                let _socket = listener.accept().await.unwrap();
+                smol::Timer::after(Duration::from_secs(30)).await;
+            });
+
+            let started = std::time::Instant::now();
+            let tcp = smol::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let error = handshake(tcp, "127.0.0.1", Duration::from_millis(150)).await.unwrap_err();
+            assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+            let said = format!("{error:#}");
+            assert!(said.contains("127.0.0.1") && said.contains("not answering"), "{said}");
+            drop(silent);
         });
     }
 

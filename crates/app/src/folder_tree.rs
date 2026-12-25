@@ -234,6 +234,7 @@ mod tests {
             total: 10,
             unread,
             server_total: 0,
+            synced: true,
         }
     }
 
