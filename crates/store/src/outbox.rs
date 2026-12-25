@@ -37,10 +37,11 @@ pub const MAX_ATTEMPTS: u32 = 5;
 /// What is owed to the server for one message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpKind {
-    /// Replace the server's flags with these. Not a delta: the local flags are
-    /// the whole truth about a message the user just changed, and `+FLAGS`
-    /// cannot express turning one off.
-    Flags(Flags),
+    /// Turn these flags on and those off, and no other: what the server has of
+    /// the rest may be newer than what is here. All of them used to be sent,
+    /// so reading a message here took off the star it had just been given on
+    /// a phone.
+    Flags { set: Flags, clear: Flags },
     /// Move to another folder in the same account, by path.
     Move { to: String },
     /// Really delete: `\Deleted` and an expunge.
@@ -52,7 +53,7 @@ impl OpKind {
     /// order of the enum.
     fn tag(&self) -> &'static str {
         match self {
-            OpKind::Flags(_) => "flags",
+            OpKind::Flags { .. } => "flags",
             OpKind::Move { .. } => "move",
             OpKind::Delete => "delete",
         }
@@ -94,9 +95,16 @@ impl Store {
     /// Called from inside the store's own writes rather than by the UI: the
     /// UID is read off the row being changed, and after `move_message` or
     /// `delete_message` there is no row left to read it from.
-    pub(crate) fn queue_flags(tx: &Transaction<'_>, id: MessageId, flags: Flags) -> Result<()> {
+    ///
+    /// `before` and `after` are the message's flags; what differs is owed.
+    pub(crate) fn queue_flags(tx: &Transaction<'_>, id: MessageId, before: Flags, after: Flags) -> Result<()> {
+        let set = Flags(after.0 & !before.0 & Flags::PUSHED);
+        let clear = Flags(before.0 & !after.0 & Flags::PUSHED);
+        if set.0 | clear.0 == 0 {
+            return Ok(());
+        }
         let Some(at) = coordinates(tx, id)?.filter(|at| at.uid > 0) else { return Ok(()) };
-        queue(tx, &at, OpKind::Flags(flags))
+        queue(tx, &at, OpKind::Flags { set, clear })
     }
 
     pub(crate) fn queue_move(tx: &Transaction<'_>, id: MessageId, to: MailboxId) -> Result<()> {
@@ -187,6 +195,14 @@ impl Store {
             "UPDATE outbox SET last_error = ?2 WHERE id = ?1",
             params![id, truncate(error)],
         )?;
+        Ok(())
+    }
+
+    /// The operation was not tried after all: the connection was gone before
+    /// its turn came.
+    pub fn op_untried(&self, id: i64) -> Result<()> {
+        let this = self.lock();
+        this.conn.execute("UPDATE outbox SET attempts = MAX(0, attempts - 1) WHERE id = ?1", [id])?;
         Ok(())
     }
 
@@ -286,24 +302,32 @@ pub(crate) fn is_leaving(conn: &Connection, mailbox: MailboxId, uid: u32) -> Res
 /// the destination folder and must not be folded back into the source.
 fn queue(tx: &Transaction<'_>, at: &Coordinates, kind: OpKind) -> Result<()> {
     let Coordinates { account_id, folder, uid, rfc_message_id } = at;
-    if let OpKind::Flags(flags) = &kind {
-        let folded = tx.execute(
-            "UPDATE outbox SET flags = ?3, queued_at = ?4
-             WHERE id = (
-                 SELECT id FROM outbox
-                 WHERE folder = ?1 AND uid = ?2 AND attempts = 0
-                 ORDER BY id DESC LIMIT 1
-             )
-             AND kind = 'flags'",
-            params![folder, uid, flags.0, now()],
-        )?;
-        if folded > 0 {
+    if let OpKind::Flags { set, clear } = &kind {
+        // By account as well: every account has an INBOX, and a message 42
+        // in it.
+        let last: Option<PendingOp> = tx
+            .query_row(
+                "SELECT id, account_id, folder, uid, kind, flags, target, attempts, rfc_message_id
+                 FROM outbox
+                 WHERE folder = ?1 AND uid = ?2 AND account_id = ?3 AND attempts = 0
+                 ORDER BY id DESC LIMIT 1",
+                params![folder, uid, account_id.0],
+                read_op,
+            )
+            .optional()?;
+        if let Some(PendingOp { id, kind: OpKind::Flags { set: was_set, clear: was_clear }, .. }) = last {
+            let both = (Flags(was_set.0 & !clear.0 | set.0), Flags(was_clear.0 & !set.0 | clear.0));
+            tx.execute(
+                "UPDATE outbox SET flags = ?2, target = ?3, queued_at = ?4 WHERE id = ?1",
+                params![id, both.0.0, both.1.0.to_string(), now()],
+            )?;
             return Ok(());
         }
     }
 
     let (flags, target) = match &kind {
-        OpKind::Flags(flags) => (flags.0 as i64, String::new()),
+        // What is turned off goes where a move has its folder.
+        OpKind::Flags { set, clear } => (set.0 as i64, clear.0.to_string()),
         OpKind::Move { to } => (0, to.clone()),
         OpKind::Delete => (0, String::new()),
     };
@@ -321,10 +345,12 @@ fn read_op(row: &Row<'_>) -> rusqlite::Result<PendingOp> {
     let kind = match tag.as_str() {
         "move" => OpKind::Move { to: row.get(6)? },
         "delete" => OpKind::Delete,
-        // Anything unrecognised reads as a flag change of exactly the flags
-        // stored, which is the harmless interpretation: a `STORE` that sets a
-        // message to what it already is.
-        _ => OpKind::Flags(Flags(row.get::<_, i64>(5)? as u32)),
+        // Queued by a version before 0.4.0, it says what all of the flags are.
+        _ => {
+            let set = Flags(row.get::<_, i64>(5)? as u32 & Flags::PUSHED);
+            let clear = row.get::<_, String>(6)?.parse().unwrap_or(Flags::PUSHED & !set.0);
+            OpKind::Flags { set, clear: Flags(clear) }
+        }
     };
 
     Ok(PendingOp {
@@ -386,6 +412,10 @@ mod tests {
         (store, account, inbox, archive, id)
     }
 
+    fn turned(set: u32, clear: u32) -> OpKind {
+        OpKind::Flags { set: Flags(set), clear: Flags(clear) }
+    }
+
     fn claim(store: &Store, account: AccountId) -> Vec<PendingOp> {
         store.claim_pending(account, 100).unwrap()
     }
@@ -399,7 +429,7 @@ mod tests {
         assert_eq!(ops.len(), 1);
         assert_eq!(ops[0].folder, "INBOX");
         assert_eq!(ops[0].uid, 42);
-        assert_eq!(ops[0].kind, OpKind::Flags(Flags(Flags::SEEN)));
+        assert_eq!(ops[0].kind, turned(Flags::SEEN, 0));
     }
 
     #[test]
@@ -411,10 +441,58 @@ mod tests {
 
         let ops = claim(&store, account);
         assert_eq!(ops.len(), 1);
-        assert_eq!(ops[0].kind, OpKind::Flags(Flags(Flags::FLAGGED | Flags::SEEN)));
+        assert_eq!(ops[0].kind, turned(Flags::FLAGGED | Flags::SEEN, Flags::ANSWERED));
 
         // A message that has gone since is nothing to change.
         store.change_flags(MessageId(987_654), Flags::SEEN, 0).unwrap();
+    }
+
+    #[test]
+    fn two_accounts_with_the_same_numbers_do_not_share_a_change() {
+        let (store, account, _, _, id) = store();
+        let other = store.add_account("Other", "other@example.com", 1).unwrap();
+        let inbox = store.upsert_mailbox(other, "INBOX", MailboxRole::Inbox).unwrap();
+        store.ingest(&[IncomingMessage {
+            account_id: other,
+            mailbox_id: inbox,
+            uid: Some(42),
+            rfc_message_id: "<theirs@example.com>".into(),
+            date: 1,
+            ..Default::default()
+        }]).unwrap();
+        let theirs = store.envelopes(crate::Scope::Mailbox(inbox), &Default::default(), 10).unwrap()[0].id;
+
+        store.change_flags(theirs, Flags::SEEN, 0).unwrap();
+        store.change_flags(id, Flags::FLAGGED, 0).unwrap();
+        // What the server says of one is not held back by the other's.
+        assert_eq!(claim(&store, other)[0].kind, turned(Flags::SEEN, 0));
+        assert_eq!(claim(&store, account)[0].kind, turned(Flags::FLAGGED, 0));
+    }
+
+    #[test]
+    fn a_change_nobody_got_to_is_not_counted_as_tried() {
+        let (store, account, _, _, id) = store();
+        store.change_flags(id, Flags::SEEN, 0).unwrap();
+        for _ in 0..3 * MAX_ATTEMPTS {
+            let op = claim(&store, account).pop().expect("still owed");
+            store.op_untried(op.id).unwrap();
+        }
+        assert_eq!(store.pending_count(account).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_change_queued_before_0_3_6_says_all_of_the_flags() {
+        let (store, account, ..) = store();
+        store
+            .lock()
+            .conn
+            .execute(
+                "INSERT INTO outbox (account_id, folder, uid, kind, flags, target, queued_at)
+                 VALUES (?1, 'INBOX', 42, 'flags', ?2, '', 1)",
+                params![account.0, Flags::SEEN],
+            )
+            .unwrap();
+        assert_eq!(claim(&store, account)[0].kind, turned(Flags::SEEN, Flags::FLAGGED | Flags::ANSWERED));
     }
 
     #[test]
@@ -433,8 +511,8 @@ mod tests {
         store.change_flags_batch(&[first, MessageId(-1), second], Flags::SEEN, Flags::ANSWERED).unwrap();
         let ops = claim(&store, account);
         assert_eq!(ops.len(), 2);
-        assert!(ops.iter().any(|op| op.uid == 42 && op.kind == OpKind::Flags(Flags(Flags::SEEN | Flags::FLAGGED))));
-        assert!(ops.iter().any(|op| op.uid == 43 && op.kind == OpKind::Flags(Flags(Flags::SEEN))));
+        assert!(ops.iter().any(|op| op.uid == 42 && op.kind == turned(Flags::SEEN | Flags::FLAGGED, Flags::ANSWERED)));
+        assert!(ops.iter().any(|op| op.uid == 43 && op.kind == turned(Flags::SEEN, 0)));
     }
 
     #[test]
@@ -459,7 +537,7 @@ mod tests {
 
         let ops = claim(&store, account);
         assert_eq!(ops.len(), 1, "one message, one pending flag change");
-        assert_eq!(ops[0].kind, OpKind::Flags(Flags(Flags::FLAGGED)));
+        assert_eq!(ops[0].kind, turned(Flags::FLAGGED, Flags::SEEN));
     }
 
     #[test]
@@ -474,7 +552,7 @@ mod tests {
 
         let ops = claim(&store, account);
         assert_eq!(ops.len(), 2);
-        assert_eq!(ops[0].kind, OpKind::Flags(Flags(Flags::SEEN)));
+        assert_eq!(ops[0].kind, turned(Flags::SEEN, 0));
         assert_eq!(ops[1].kind, OpKind::Move { to: "Archive".into() });
         assert_eq!(ops[1].folder, "INBOX", "moves are addressed from the source");
     }
@@ -692,7 +770,7 @@ mod tests {
 
         let ops = claim(&store, account);
         assert_eq!(ops.len(), 1, "the second change survived the first completing");
-        assert_eq!(ops[0].kind, OpKind::Flags(Flags(Flags::FLAGGED)));
+        assert_eq!(ops[0].kind, turned(Flags::FLAGGED, Flags::SEEN));
     }
 
     #[test]
@@ -718,7 +796,7 @@ mod tests {
         let ops = claim(&store, account);
         assert_eq!(ops.len(), 1, "only the unread one owes the server anything");
         assert_eq!(ops[0].uid, 42);
-        assert_eq!(ops[0].kind, OpKind::Flags(Flags(Flags::SEEN)));
+        assert_eq!(ops[0].kind, turned(Flags::SEEN, 0));
     }
 
     #[test]

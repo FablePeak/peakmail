@@ -775,6 +775,7 @@ fn content(id: WindowId, changed: Signal<u64>) -> AnyElement {
                     if keys == "backspace" && super::keys::rewrote_a_letter() {
                         return;
                     }
+                    super::keys::end_the_word(&keys);
                     let keys = keys.clone();
                     run_soon(move |app| super::keys::pressed(app, id, &keys));
                 },

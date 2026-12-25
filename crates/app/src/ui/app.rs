@@ -89,8 +89,15 @@ thread_local! {
     static APP: RefCell<Option<Box<App>>> = const { RefCell::new(None) };
     static ROOT: Cell<Option<Owner>> = const { Cell::new(None) };
     static NEXT_ID: Cell<u64> = const { Cell::new(1) };
-    static PUMP: RefCell<Option<smol::channel::Sender<async_task::Runnable>>> = const { RefCell::new(None) };
+    static PUMP: RefCell<Option<smol::channel::Sender<Woken>>> = const { RefCell::new(None) };
 }
+
+/// A task on its way to the UI thread.
+///
+/// Not dropped if it never gets there, which is when the app is quitting: it
+/// may only be dropped by the thread that made it, and is wherever its waker
+/// was, whose thread panicked. The program is about to end, and it with it.
+type Woken = std::mem::ManuallyDrop<async_task::Runnable>;
 
 pub(super) fn next_id() -> u64 {
     NEXT_ID.with(|n| {
@@ -133,12 +140,12 @@ pub fn app_signal<T: PartialEq + 'static>(value: T) -> Signal<T> {
 /// starts is what runs every [`spawn_local`] future: a waker on any thread
 /// sends the task here, and NSH's engine thread polls it.
 pub(super) fn install() {
-    let (tx, rx) = smol::channel::unbounded::<async_task::Runnable>();
+    let (tx, rx) = smol::channel::unbounded::<Woken>();
     PUMP.with(|pump| *pump.borrow_mut() = Some(tx));
     root_owner().run(|| {
         drop(nsh_core::element::spawn(async move {
             while let Ok(runnable) = rx.recv().await {
-                runnable.run();
+                Woken::into_inner(runnable).run();
             }
         }));
     });
@@ -164,7 +171,7 @@ pub fn spawn_local<R: 'static>(future: impl Future<Output = R> + 'static) -> Tas
     let sender = PUMP.with(|pump| pump.borrow().clone()).expect("the UI is running");
     let (runnable, task) = async_task::spawn_local(future, move |runnable| {
         // Only fails once the app is going away.
-        let _ = sender.try_send(runnable);
+        let _ = sender.try_send(Woken::new(runnable));
     });
     runnable.schedule();
     task
@@ -771,5 +778,27 @@ impl<T: 'static> Context<'_, T> {
         self.app.observe_global::<G>(move |app| {
             let _ = this.update(app, |value, cx| f(value, cx));
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a background thread finishes while the app quits wakes a task that
+    /// nobody will run any more.
+    #[test]
+    fn a_task_woken_after_the_app_is_gone_is_left_alone() {
+        let (tx, rx) = smol::channel::unbounded::<Woken>();
+        PUMP.with(|pump| *pump.borrow_mut() = Some(tx));
+        let (answer, wait) = smol::channel::bounded::<()>(1);
+        spawn_local(async move { wait.recv().await.ok() }).detach();
+        // Once, up to where it waits.
+        Woken::into_inner(rx.try_recv().unwrap()).run();
+
+        drop(rx);
+        PUMP.with(|pump| pump.borrow_mut().take());
+        let woken = std::thread::spawn(move || answer.try_send(()).ok()).join();
+        assert!(woken.is_ok(), "the thread that woke it carries on");
     }
 }

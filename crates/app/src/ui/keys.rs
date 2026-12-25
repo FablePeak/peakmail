@@ -103,16 +103,23 @@ fn edits(stroke: &str, multiline: bool) -> bool {
     }
 }
 
+/// The contexts to look a key up in, nearest first.
+fn chain(focused: Option<&'static str>, window: &'static str) -> Vec<Option<&'static str>> {
+    let mut chain: Vec<_> = focused.into_iter().map(Some).collect();
+    // Pressing a folder takes the keyboard to the folders and shows a message
+    // selected: a key the folders have no use for, like Delete, is for it.
+    if focused == Some("Sidebar") {
+        chain.push(Some("MessageList"));
+    }
+    chain.extend([Some(window), None]);
+    chain
+}
+
 /// The contexts in force in a window, nearest first, and whether the keyboard
 /// is in a text field, and if so whether one of many lines.
 fn contexts(window: WindowId) -> (Vec<Option<&'static str>>, Option<bool>) {
     let focused = window::focused(window);
-    let mut chain = Vec::new();
-    if let Some(context) = focused.as_ref().and_then(|f| f.context()) {
-        chain.push(Some(context));
-    }
-    chain.push(Some(window::window_context(window)));
-    chain.push(None);
+    let chain = chain(focused.as_ref().and_then(|f| f.context()), window::window_context(window));
     (chain, focused.filter(|f| f.editable()).map(|f| f.multiline()))
 }
 
@@ -173,6 +180,45 @@ pub(super) fn rewrote_a_letter() -> bool {
     return REWROTE.swap(false, std::sync::atomic::Ordering::Relaxed);
     #[cfg(not(windows))]
     false
+}
+
+/// Has an input method forget the letter that was just a shortcut.
+///
+/// It took it for the start of a word, and would put the next one together
+/// with it: the second `e` never came. A key that is none, which nothing binds
+/// and which types nothing, ends the word.
+#[cfg(windows)]
+pub(super) fn end_the_word(stroke: &str) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+    };
+
+    /// Unassigned, and left alone by everyone for this.
+    const NO_KEY: u16 = 0xE8;
+
+    if !types_a_letter(stroke) {
+        return;
+    }
+    let press = |flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT { wVk: NO_KEY, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 },
+        },
+    };
+    let presses = [press(0), press(KEYEVENTF_KEYUP)];
+    // SAFETY: two whole events, and their size as the call wants it.
+    unsafe { SendInput(2, presses.as_ptr(), size_of::<INPUT>() as i32) };
+}
+
+/// See the other one.
+#[cfg(not(windows))]
+pub(super) fn end_the_word(_: &str) {}
+
+/// Whether a key would type a letter, if it were not a shortcut.
+#[cfg(any(windows, test))]
+fn types_a_letter(stroke: &str) -> bool {
+    let key = stroke.strip_prefix("shift+").unwrap_or(stroke);
+    key.len() == 1 && key.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
 /// Starts looking at each Backspace as a window takes it, which is the only
@@ -314,7 +360,18 @@ pub(super) fn dispatch(app: &mut App, window: WindowId, action: &dyn Action) {
 
 #[cfg(test)]
 mod tests {
-    use super::edits;
+    use super::{chain, edits};
+
+    #[test]
+    fn delete_reaches_the_selected_message_from_the_folders() {
+        assert_eq!(
+            chain(Some("Sidebar"), "PeakMail"),
+            [Some("Sidebar"), Some("MessageList"), Some("PeakMail"), None],
+            "after what the folders do with it themselves"
+        );
+        assert_eq!(chain(Some("MessageList"), "PeakMail"), [Some("MessageList"), Some("PeakMail"), None]);
+        assert_eq!(chain(None, "PeakMail"), [Some("PeakMail"), None], "nowhere in particular, no message goes");
+    }
 
     #[test]
     fn a_field_keeps_its_own_keys_and_leaves_the_apps() {
@@ -324,6 +381,14 @@ mod tests {
         // Discarding a draft, opening Clients, sending.
         for given in ["mod+shift+backspace", "mod+shift+c", "mod+enter"] {
             assert!(!edits(given, true), "{given}");
+        }
+    }
+
+    #[test]
+    fn only_a_letter_starts_a_word() {
+        assert!(super::types_a_letter("e") && super::types_a_letter("shift+g"));
+        for none in ["mod+a", "delete", "1", "/", "shift+down"] {
+            assert!(!super::types_a_letter(none), "{none}");
         }
     }
 

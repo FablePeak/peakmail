@@ -11,6 +11,7 @@
 //! why queries come back in single-digit milliseconds.
 
 pub mod book;
+pub mod changes;
 pub mod demo;
 pub mod drafts;
 pub mod follow_up;
@@ -291,6 +292,9 @@ pub struct Copied {
     pub id: MessageId,
     pub from: Address,
     pub subject: String,
+    pub date: i64,
+    pub flags: Flags,
+    pub rfc_message_id: String,
 }
 
 impl Store {
@@ -353,6 +357,7 @@ impl Store {
 
         let mut store = Inner { conn, threader: None, people: false };
         store.migrate()?;
+        changes::watch(&store.conn)?;
 
         Ok(Self { inner: Arc::new(Mutex::new(store)), path: None })
     }
@@ -996,7 +1001,7 @@ impl Store {
 
             // The search index is contentless, so what it is given comes from
             // the row and the body just copied, as `ingest` gives it.
-            let (subject, from_name, from_addr, to, cc, reply_to, date, snippet, plain): (
+            let (subject, from_name, from_addr, to, cc, reply_to, date, snippet, plain, rfc_message_id): (
                 String,
                 String,
                 String,
@@ -1006,9 +1011,10 @@ impl Store {
                 i64,
                 String,
                 Option<String>,
+                String,
             ) = tx.query_row(
                 "SELECT m.subject, m.from_name, m.from_addr, m.to_addrs, m.cc_addrs, m.reply_to,
-                        m.date_ts, m.snippet, b.plain
+                        m.date_ts, m.snippet, b.plain, m.rfc_message_id
                  FROM messages m LEFT JOIN bodies b ON b.message_id = m.id
                  WHERE m.id = ?1",
                 [id],
@@ -1023,6 +1029,7 @@ impl Store {
                         r.get(6)?,
                         r.get(7)?,
                         r.get(8)?,
+                        r.get(9)?,
                     ))
                 },
             )?;
@@ -1057,7 +1064,7 @@ impl Store {
                     true,
                 )?;
             }
-            copied.push(Copied { id: MessageId(id), from, subject });
+            copied.push(Copied { id: MessageId(id), from, subject, date, flags, rfc_message_id });
         }
 
         tx.commit()?;
@@ -1244,6 +1251,40 @@ impl Store {
             .optional()?)
     }
 
+    /// The message a notification was about, as it said which: its row, and
+    /// the date and Message-ID that say whether the row still holds it.
+    ///
+    /// The row alone does not. SQLite gives a deleted row's number to the next
+    /// message, so an old notification could name somebody else's mail. And a
+    /// message filed on another device has gone to another row: that is looked
+    /// for by its Message-ID, in the inbox before anywhere else.
+    pub fn notified(&self, id: MessageId, date: i64, rfc_message_id: &str) -> Result<Option<Envelope>> {
+        let found: Option<i64> = self
+            .lock()
+            .conn
+            .query_row(
+                "SELECT m.id FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id
+                 WHERE (m.id = ?1 AND m.rfc_message_id = ?3 AND m.date_ts = ?2)
+                    OR (?3 != '' AND m.rfc_message_id = ?3)
+                 ORDER BY m.id != ?1, b.role != 'inbox', b.role = 'trash', m.id DESC LIMIT 1",
+                params![id.0, date, rfc_message_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        found.map_or(Ok(None), |id| self.envelope(MessageId(id)))
+    }
+
+    /// Whether a folder has been opened on the server before. What a first
+    /// sync brings is not mail that has just arrived.
+    pub fn is_known(&self, mailbox: MailboxId) -> Result<bool> {
+        Ok(self.lock().conn.query_row(
+            "SELECT uid_validity IS NOT NULL OR EXISTS (SELECT 1 FROM messages WHERE mailbox_id = ?1)
+             FROM mailboxes WHERE id = ?1",
+            [mailbox.0],
+            |r| r.get(0),
+        )?)
+    }
+
     /// One of the headers this store keeps a column for, by name.
     ///
     /// Answers for the parsed headers that have a column and for nothing else.
@@ -1411,7 +1452,9 @@ impl Store {
     pub fn set_flags(&self, id: MessageId, flags: Flags) -> Result<()> {
         let mut this = self.lock();
         let tx = this.conn.transaction()?;
-        Store::queue_flags(&tx, id, flags)?;
+        let before = tx.query_row("SELECT flags FROM messages WHERE id = ?1", [id.0], |r| r.get(0)).optional()?;
+        let Some(before) = before else { return Ok(()) };
+        Store::queue_flags(&tx, id, Flags(before), flags)?;
         tx.execute("UPDATE messages SET flags = ?2 WHERE id = ?1", params![id.0, flags.0])?;
         tx.commit()?;
         Ok(())
@@ -1439,8 +1482,9 @@ impl Store {
                 let Some(flags) = read.query_row([id.0], |r| r.get::<_, u32>(0)).optional()? else {
                     continue;
                 };
+                let before = Flags(flags);
                 let flags = Flags((flags | set) & !clear);
-                Store::queue_flags(&tx, id, flags)?;
+                Store::queue_flags(&tx, id, before, flags)?;
                 write.execute(params![id.0, flags.0])?;
             }
         }
@@ -1507,7 +1551,7 @@ impl Store {
         tx.execute(
             &format!(
                 "INSERT INTO outbox (account_id, folder, uid, kind, flags, target, queued_at)
-                 SELECT m.account_id, b.path, m.uid, 'flags', m.flags | ?1, '', ?3
+                 SELECT m.account_id, b.path, m.uid, 'flags', ?1, '0', ?3
                  FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id
                  WHERE m.uid IS NOT NULL AND m.flags & ?1 = 0 AND {joined}"
             ),
@@ -1950,6 +1994,7 @@ impl Store {
                    AND NOT EXISTS (
                        SELECT 1 FROM outbox
                        WHERE outbox.folder = ?4 AND outbox.uid = ?2
+                         AND outbox.account_id = messages.account_id
                    )",
             )?;
             for (uid, server) in flags {
@@ -2093,6 +2138,7 @@ impl Store {
                    AND NOT EXISTS (
                        SELECT 1 FROM outbox
                        WHERE outbox.folder = ?4 AND outbox.uid = m.uid
+                         AND outbox.account_id = m.account_id
                    )",
             )?;
             stmt.query_map(params![mailbox.0, low, high, folder], |r| {
@@ -5181,6 +5227,38 @@ pub(crate) mod tests {
         assert_eq!(store.ext_clear("scorer").unwrap(), 5);
         assert_eq!(store.ext_get("scorer", "v1.0").unwrap(), None);
         assert_eq!(store.ext_get("stats", "kept").unwrap().as_deref(), Some("yes"));
+    }
+
+    #[test]
+    fn a_notification_leads_to_its_message_and_no_other() {
+        let store = Store::in_memory().unwrap();
+        let account = store.add_account("Work", "me@example.com", 0).unwrap();
+        let inbox = store.upsert_mailbox(account, "INBOX", MailboxRole::Inbox).unwrap();
+        let receipts = store.upsert_mailbox(account, "Receipts", MailboxRole::Other).unwrap();
+        let mail = |mailbox_id, uid, id: &str, date| IncomingMessage {
+            account_id: account,
+            mailbox_id,
+            uid: Some(uid),
+            rfc_message_id: id.into(),
+            date,
+            ..Default::default()
+        };
+        let first = store.ingest(&[mail(inbox, 1, "<a@example.com>", 10)]).unwrap()[0].id;
+        let at = |store: &Store, id, date, rfc| store.notified(id, date, rfc).unwrap().map(|e| (e.id, e.mailbox_id));
+        assert_eq!(at(&store, first, 10, "<a@example.com>"), Some((first, inbox)));
+
+        // Deleted, and its number given to the next message.
+        store.clear_mailbox(inbox, "INBOX").unwrap();
+        let next = store.ingest(&[mail(inbox, 2, "<b@example.com>", 20), mail(inbox, 3, "", 30)]).unwrap();
+        assert_eq!(next[0].id, first, "the number is used again");
+        assert_eq!(at(&store, first, 10, "<a@example.com>"), None);
+        // Without a Message-ID, its date has to be right as well.
+        assert_eq!(at(&store, next[1].id, 30, ""), Some((next[1].id, inbox)));
+        assert_eq!(at(&store, next[1].id, 10, ""), None);
+
+        // Filed elsewhere, it is found where it went.
+        let filed = store.ingest(&[mail(receipts, 1, "<a@example.com>", 10)]).unwrap()[0].id;
+        assert_eq!(at(&store, first, 10, "<a@example.com>"), Some((filed, receipts)));
     }
 
     #[test]

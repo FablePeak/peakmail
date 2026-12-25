@@ -416,7 +416,7 @@ fn list_marker(line: &str) -> Option<(bool, usize, &str)> {
 }
 
 /// Splits text into spans, promoting anything that looks like a URL to a link.
-fn linkify(text: &str, style: SpanStyle) -> Vec<Span> {
+pub(crate) fn linkify(text: &str, style: SpanStyle) -> Vec<Span> {
     let mut spans = Vec::new();
     let mut rest = text;
 
@@ -972,7 +972,7 @@ fn collapse_ws(text: &str) -> String {
 /// `hidden` attribute, and `data-src` as `src`.
 ///
 /// Names come back lowercased; a valueless attribute comes back as `None`.
-fn attributes(raw: &str) -> Vec<(String, Option<String>)> {
+pub(crate) fn attributes(raw: &str) -> Vec<(String, Option<String>)> {
     let chars: Vec<char> = raw.chars().collect();
     let mut out = Vec::new();
     let mut i = 0;
@@ -1372,7 +1372,7 @@ fn is_monospace(value: &str) -> bool {
 ///
 /// `transparent` and anything unparseable yield `None`, which means "the
 /// sender did not say", not "black".
-fn parse_color(raw: &str) -> Option<Rgba> {
+pub(crate) fn parse_color(raw: &str) -> Option<Rgba> {
     let value = raw.trim().to_ascii_lowercase();
 
     if let Some(hex) = value.strip_prefix('#') {
@@ -1457,7 +1457,7 @@ fn parse_color(raw: &str) -> Option<Rgba> {
 }
 
 /// Elements with no closing tag, which therefore have no subtree to skip.
-fn is_void(name: &str) -> bool {
+pub(crate) fn is_void(name: &str) -> bool {
     matches!(
         name,
         "br" | "hr" | "img" | "input" | "meta" | "link" | "area" | "base" | "col"
@@ -1533,7 +1533,7 @@ fn is_spacer(width: Option<u32>, height: Option<u32>) -> bool {
 ///
 /// Anything not recognised — `about:`, a bare filename, a `javascript:` URL —
 /// yields `None`, and the image falls back to its alt text.
-fn parse_image_source(src: &str) -> Option<ImageSource> {
+pub(crate) fn parse_image_source(src: &str) -> Option<ImageSource> {
     let src = src.trim();
     if src.is_empty() {
         return None;
@@ -1575,11 +1575,11 @@ fn parse_image_source(src: &str) -> Option<ImageSource> {
     None
 }
 
-fn find_sub(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+pub(crate) fn find_sub(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn find_sub_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+pub(crate) fn find_sub_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .position(|w| w.eq_ignore_ascii_case(needle))
@@ -1689,7 +1689,7 @@ pub fn decode_entities(text: &str) -> String {
 /// grapheme joiners — to pad the preview line so the client shows the sender's
 /// chosen teaser instead of the start of the body. Left in, they are thousands
 /// of characters of nothing to shape.
-fn is_invisible(ch: char) -> bool {
+pub(crate) fn is_invisible(ch: char) -> bool {
     matches!(
         ch,
         '\u{ad}'      // soft hyphen

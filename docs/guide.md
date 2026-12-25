@@ -8,9 +8,11 @@ What each part of the window does. Accounts and signing in are in
 Two shapes, switched in Settings → General → Message list or with
 `ctrl-shift-l`.
 
-**Detail** is the default: a badge with the sender's initials, then the sender,
-the subject with its time, and a preview of the body. Unread mail has a bar at
-its left edge and its subject in the accent colour.
+**Detail** is the default: the sender's logo, or a badge with their initials,
+then the sender, the subject with its time, and a preview of the body. Unread
+mail has a bar at its left edge and its subject in the accent colour. Logos are
+the companies' own, asked for once and kept; turn them off in Settings → General
+→ Reading.
 
 **Slim** is one line per message, laid out in columns — unread indicator,
 sender, subject, attachment, date. Each column can be turned off except the
@@ -155,6 +157,12 @@ Settings. The command bar runs across the top of the panes with the buttons
 that act on mail; when the window is narrow they shrink to their icons. Every
 button dispatches the same action its keystroke does. The flag also *reports*:
 it is lit when the selected message is flagged.
+
+### Conversations
+
+A conversation opens with its older messages folded to a line each and the
+newest open. Press a line to open that message, and its header to fold it again.
+The button beside the subject opens all of them, or folds all.
 
 ## Themes
 

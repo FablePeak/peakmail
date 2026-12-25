@@ -85,6 +85,9 @@ pub struct Position {
 #[derive(Debug, Clone, Copy)]
 pub struct ClickEvent {
     pub position: Position,
+    /// How far into the element, from its left. `None` for a press that was
+    /// not made with a pointer.
+    pub across: Option<f32>,
     pub modifiers: Modifiers,
 }
 
@@ -426,6 +429,13 @@ impl Div {
         self
     }
 
+    /// Lets every press on it through, on what is in it as well: it is only
+    /// there to be seen.
+    pub fn only_shown(mut self) -> Self {
+        self.style = self.style.pointer_events(nsh_core::PointerEvents::None);
+        self
+    }
+
     pub fn tooltip(mut self, text: impl Into<SharedString>) -> Self {
         self.tooltip = Some(text.into());
         self
@@ -564,6 +574,7 @@ where
                 native = native.on_press(move |e: &PressEvent| {
                     let click = ClickEvent {
                         position: at(e.page_position),
+                        across: (e.clicks > 0).then_some(e.position.x.0),
                         modifiers: e.modifiers.into(),
                     };
                     let f = f.clone();
@@ -702,7 +713,7 @@ where
 }
 
 /// What a tooltip is drawn as: a dark label, on either theme.
-fn tooltip_box(words: SharedString) -> AnyElement {
+pub fn tooltip_box(words: SharedString) -> AnyElement {
     element::view()
         .max_w(px(360.))
         .px(px(8.))
@@ -950,13 +961,35 @@ impl Image {
 pub struct Picture {
     source: element::ImageSrc,
     held: usize,
+    size: Option<(f32, f32)>,
+    dark_on_clear: bool,
 }
 
 impl Picture {
     /// Best made off the thread that draws: it reads all of `bytes`.
     pub fn new(format: ImageFormat, bytes: &[u8]) -> Self {
         let uri = data_uri(format.mime_type(), bytes);
-        Self { held: uri.len(), source: element::ImageSrc::from(uri) }
+        Self { held: uri.len(), source: element::ImageSrc::from(uri), size: None, dark_on_clear: false }
+    }
+
+    /// Notes how many pixels wide and high it is.
+    pub fn sized(mut self, size: Option<(u32, u32)>) -> Self {
+        self.size = size.map(|(w, h)| (w as f32, h as f32));
+        self
+    }
+
+    pub fn size(&self) -> Option<(f32, f32)> {
+        self.size
+    }
+
+    /// Notes that what is drawn in it is dark, and there is nothing behind it.
+    pub fn dark_on_clear(mut self, dark: bool) -> Self {
+        self.dark_on_clear = dark;
+        self
+    }
+
+    pub fn is_dark_on_clear(&self) -> bool {
+        self.dark_on_clear
     }
 
     /// The picture as something an image element draws.

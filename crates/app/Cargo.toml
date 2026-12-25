@@ -28,6 +28,10 @@ nsh-base = { version = "=0.11.0", default-features = false }
 libc = "0.2"
 smol.workspace = true
 async-task = "4"
+futures.workspace = true
+# Whether a sender's logo is dark on nothing, which a dark theme has to know.
+# Already here with the UI, which draws PNGs with it.
+png = "0.18"
 
 # Replacing the program with a newer download; see `update_windows.rs`.
 [target.'cfg(windows)'.dependencies]

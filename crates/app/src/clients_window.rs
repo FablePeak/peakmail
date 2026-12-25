@@ -2170,6 +2170,8 @@ impl Workspace {
         self.filter = crate::workspace::Filter::All;
         self.select_mailbox(envelope.mailbox_id, cx);
         self.chosen = Some(envelope.id);
+        self.revealing = Some(envelope.id);
+        self.thread_at.set(Some(envelope.id));
         self.reload(cx);
     }
 

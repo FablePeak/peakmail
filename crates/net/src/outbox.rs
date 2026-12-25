@@ -171,26 +171,17 @@ const PUSHED_FLAGS: [(u32, &str); 3] = [
     (Flags::FLAGGED, "\\Flagged"),
 ];
 
-/// The flags to add and the flags to remove, as `STORE` wants them.
+/// The names of flags to add, or to remove, as `STORE` wants them.
 ///
-/// Two `+FLAGS`/`-FLAGS` commands rather than one `FLAGS`, and the extra round
-/// trip buys something specific: `FLAGS` *replaces* everything the server
+/// They go in `+FLAGS` and `-FLAGS` commands rather than one `FLAGS`, for this: `FLAGS` *replaces* everything the server
 /// holds for that message, so sending only the flags this client knows about
 /// would silently delete every keyword another client had set — a junk
 /// classification, a mail rule's tag, anything. A delta touches exactly what
 /// changed and leaves the rest of the message alone.
-pub fn flag_delta(flags: Flags) -> (String, String) {
-    let mut add = Vec::new();
-    let mut remove = Vec::new();
-
-    for (bit, name) in PUSHED_FLAGS {
-        match flags.has(bit) {
-            true => add.push(name),
-            false => remove.push(name),
-        }
-    }
-
-    (add.join(" "), remove.join(" "))
+fn names(flags: Flags) -> String {
+    let named: Vec<&str> =
+        PUSHED_FLAGS.iter().filter(|(bit, _)| flags.has(*bit)).map(|(_, name)| *name).collect();
+    named.join(" ")
 }
 
 /// What the server can do, as far as this matters here.
@@ -240,7 +231,8 @@ pub async fn push_pending(
     // that waits for it: run now, an undo would come before the move it undoes.
     let mut stuck: HashSet<String> = HashSet::new();
 
-    for batch in group(&ops) {
+    let mut batches = group(&ops).into_iter();
+    while let Some(batch) = batches.next() {
         let outcome = match batch.sought() {
             Some(message) if stuck.contains(message) => Err(anyhow!("waiting for an earlier change")),
             _ => run_batch(session, &batch, abilities, &mut selected).await,
@@ -262,6 +254,14 @@ pub async fn push_pending(
                 }
                 stuck.extend(batch.messages.iter().filter(|id| !id.is_empty()).cloned());
                 report.failed += batch.ids.len();
+                // A line that went down fails everything after it as well,
+                // and five times of that and none of it was tried again.
+                if session.noop().await.is_err() {
+                    for id in batches.flat_map(|batch| batch.ids) {
+                        store.op_untried(id)?;
+                    }
+                    return Err(anyhow!("the connection was lost: {message}"));
+                }
             }
         }
     }
@@ -271,7 +271,7 @@ pub async fn push_pending(
 
 fn describe(kind: &OpKind) -> &'static str {
     match kind {
-        OpKind::Flags(_) => "a flag change",
+        OpKind::Flags { .. } => "a flag change",
         OpKind::Move { .. } => "a move",
         OpKind::Delete => "a delete",
     }
@@ -324,15 +324,15 @@ async fn run_batch(
                     None => Err(anyhow!("the message is not in {}", batch.folder)),
                 };
             }
-            (None, OpKind::Flags(_)) => return Err(anyhow!("the message is not in {}", batch.folder)),
+            (None, OpKind::Flags { .. }) => return Err(anyhow!("the message is not in {}", batch.folder)),
         },
     };
 
     match &batch.kind {
-        OpKind::Flags(flags) => {
+        OpKind::Flags { set: on, clear: off } => {
             // `.SILENT` on both: the reply would be a FETCH of what was just
             // sent, and there is nothing to learn from it.
-            let (add, remove) = flag_delta(*flags);
+            let (add, remove) = (names(*on), names(*off));
             if !add.is_empty() {
                 store_flags(session, &set, &format!("+FLAGS.SILENT ({add})")).await?;
             }
@@ -490,7 +490,7 @@ mod tests {
         // The guarantee the queue exists for. Merging the two flag changes
         // across the move would replay them in the wrong order, against a UID
         // the source folder no longer has.
-        let seen = OpKind::Flags(Flags(Flags::SEEN));
+        let seen = OpKind::Flags { set: Flags(Flags::SEEN), clear: Flags::default() };
         let ops = [
             op(1, "INBOX", 1, seen.clone()),
             op(2, "INBOX", 2, archive()),
@@ -523,13 +523,8 @@ mod tests {
 
     #[test]
     fn a_flag_change_is_sent_as_what_changed() {
-        let (add, remove) = flag_delta(Flags(Flags::SEEN | Flags::FLAGGED));
-        assert_eq!(add, "\\Seen \\Flagged");
-        assert_eq!(remove, "\\Answered");
-
-        let (add, remove) = flag_delta(Flags::default());
-        assert_eq!(add, "");
-        assert_eq!(remove, "\\Seen \\Answered \\Flagged");
+        assert_eq!(names(Flags(Flags::SEEN | Flags::FLAGGED)), "\\Seen \\Flagged");
+        assert_eq!(names(Flags::default()), "");
     }
 
     #[test]
@@ -538,11 +533,7 @@ mod tests {
         // operation and its expunge, and marking a message unread must never
         // be a way to un-delete one.
         let everything = Flags(Flags::SEEN | Flags::FLAGGED | Flags::ANSWERED | Flags::DELETED);
-        let (add, remove) = flag_delta(everything);
-        for command in [add, remove] {
-            assert!(!command.contains("Deleted"), "{command}");
-            assert!(!command.contains("Draft"), "{command}");
-        }
+        assert_eq!(names(everything), "\\Seen \\Answered \\Flagged");
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::ops::Index;
 use std::sync::Arc;
 
-use peakmail_core::{Envelope, MessageId};
+use peakmail_core::{Envelope, MessageId, ThreadId};
 
 /// A selection uses the same key set as the index. Only the index reads
 /// positions. Select All shares it until either side is edited.
@@ -186,6 +186,43 @@ impl MessageRows {
         }
         *self = Self::from(all);
         self.reversed = reversed;
+    }
+
+    /// Brings the rows up to date: those of `threads` go, and `fresh` come,
+    /// which are newest first. Only for a list that runs that way.
+    pub fn patch(&mut self, threads: &[ThreadId], fresh: Vec<Envelope>) {
+        debug_assert!(!self.reversed);
+        if threads.is_empty() {
+            return;
+        }
+        let mut threads = threads.to_vec();
+        threads.sort_unstable();
+        let goes = |row: &Envelope| threads.binary_search(&row.thread_id).is_ok();
+        // Read, or flagged: the same rows in the same places.
+        let going = self.rows.iter().filter(|row| goes(row)).count();
+        let stays = |row: &Envelope| self.by_id(row.id).is_some_and(|old| old.date == row.date);
+        if going == fresh.len() && fresh.iter().all(stays) {
+            for row in fresh {
+                let at = self.positions[&row.id];
+                self.rows[at] = row;
+            }
+            self.summary = None;
+            return;
+        }
+        let old = std::mem::take(&mut self.rows);
+        let mut all = Vec::with_capacity(old.len() - going + fresh.len());
+        let mut fresh = fresh.into_iter().peekable();
+        for row in old {
+            if goes(&row) {
+                continue;
+            }
+            while let Some(new) = fresh.next_if(|new| new.date >= row.date) {
+                all.push(new);
+            }
+            all.push(row);
+        }
+        all.extend(fresh);
+        *self = Self::from(all);
     }
 
     /// Keep list order, including when stale marks are outside the filter.

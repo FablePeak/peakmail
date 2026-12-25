@@ -25,18 +25,21 @@ pub struct Banner {
 }
 
 /// What pressing a notification leads to, besides PeakMail itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Opens {
     Mailbox,
-    Message(MessageId),
+    Message(Notified),
     /// The Updates page of Settings.
     Updates,
 }
 
-impl From<Option<MessageId>> for Opens {
-    fn from(message: Option<MessageId>) -> Self {
-        message.map_or(Self::Mailbox, Self::Message)
-    }
+/// Which message a notification is about. It can be pressed days later, when
+/// the row may be another message's: see [`peakmail_store::Store::notified`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notified {
+    pub id: MessageId,
+    pub date: i64,
+    pub rfc_message_id: String,
 }
 
 /// Turns what arrived into what to show.
@@ -68,7 +71,11 @@ pub fn banners(arrived: &[Arrival], total: usize) -> Vec<Banner> {
                 true => crate::i18n::tr("(no subject)").to_string(),
                 false => arrival.subject.clone(),
             },
-            opens: Opens::Message(arrival.message),
+            opens: Opens::Message(Notified {
+                id: arrival.message,
+                date: arrival.date,
+                rfc_message_id: arrival.rfc_message_id.clone(),
+            }),
         })
         .collect()
 }
@@ -226,14 +233,14 @@ fn escape_markup(text: &str) -> String {
 /// Posts the banners as Windows' own notifications, which stay in the
 /// notification centre until they are seen to.
 ///
-/// Not while PeakMail is what is being looked at: Windows shows them over the
-/// very list the mail has just appeared in, where the Mac holds them back.
+/// Also while PeakMail is in front. They were held back then, as the Mac does,
+/// and that was taken for notifications that did not work.
 #[cfg(windows)]
 pub fn post(banners: &[Banner]) {
     use std::sync::atomic::{AtomicU32, Ordering};
     static POSTED: AtomicU32 = AtomicU32::new(0);
 
-    if banners.is_empty() || in_front() {
+    if banners.is_empty() {
         return;
     }
     let banners = banners.to_vec();
@@ -242,7 +249,7 @@ pub fn post(banners: &[Banner]) {
             // One with the name of another takes its place, so each has its
             // own: this run, and how many it has shown.
             let nth = POSTED.fetch_add(1, Ordering::Relaxed);
-            let id = pressed_id(banner.opens, std::process::id(), nth);
+            let id = pressed_id(&banner.opens, std::process::id(), nth);
             let shown = nsh_core::element::show_notification(
                 nsh_core::notifications::Notification::new(id, banner.title, banner.body),
             );
@@ -254,24 +261,15 @@ pub fn post(banners: &[Banner]) {
     .detach();
 }
 
-/// Whether the window in front is one of PeakMail's.
-#[cfg(windows)]
-fn in_front() -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
-    let mut process = 0;
-    // SAFETY: no window in front is a null handle, which the second call
-    // answers by leaving `process` at zero.
-    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
-    process == std::process::id()
-}
-
 /// What a notification is called, which is all that comes back when it is
 /// pressed. So it says what to open.
 #[cfg(windows)]
-fn pressed_id(opens: Opens, run: u32, nth: u32) -> String {
+fn pressed_id(opens: &Opens, run: u32, nth: u32) -> String {
     match opens {
         Opens::Mailbox => format!("mail-0-{run}-{nth}"),
-        Opens::Message(id) => format!("mail-{}-{run}-{nth}", id.0),
+        Opens::Message(Notified { id, date, rfc_message_id }) => {
+            format!("mail-{}-{run}-{nth} {date} {rfc_message_id}", id.0)
+        }
         Opens::Updates => format!("update-{run}-{nth}"),
     }
 }
@@ -282,8 +280,15 @@ pub fn pressed(id: &str) -> Opens {
     if id.starts_with("update-") {
         return Opens::Updates;
     }
-    let message = id.strip_prefix("mail-").and_then(|id| id.split('-').next()?.parse().ok());
-    message.filter(|id| *id > 0).map(MessageId).into()
+    // One left by a version before 0.4.0 has only the row, which is no longer
+    // taken at its word.
+    let message = || {
+        let mut parts = id.strip_prefix("mail-")?.splitn(3, ' ');
+        let row = parts.next()?.split('-').next()?.parse().ok().filter(|row| *row > 0)?;
+        let date = parts.next()?.parse().ok()?;
+        Some(Notified { id: MessageId(row), date, rfc_message_id: parts.next()?.into() })
+    };
+    message().map_or(Opens::Mailbox, Opens::Message)
 }
 
 #[cfg(test)]
@@ -296,6 +301,8 @@ mod tests {
             from: from.into(),
             subject: subject.into(),
             message: MessageId(7),
+            date: -5,
+            rfc_message_id: "<a b-1@example.com>".into(),
         }
     }
 
@@ -303,12 +310,14 @@ mod tests {
     #[test]
     fn a_pressed_notification_says_what_it_was_about() {
         let one = banners(&[arrival("Ana", "One")], 1);
-        assert_eq!(pressed(&pressed_id(one[0].opens, 4321, 0)), Opens::Message(MessageId(7)));
+        assert!(matches!(&one[0].opens, Opens::Message(about) if about.id == MessageId(7)));
+        assert_eq!(pressed(&pressed_id(&one[0].opens, 4321, 0)), one[0].opens);
         let many = banners(&[arrival("Ana", "One")], 40);
-        assert_eq!(pressed(&pressed_id(many[0].opens, 4321, 1)), Opens::Mailbox);
-        assert_eq!(pressed(&pressed_id(Opens::Updates, 4321, 2)), Opens::Updates);
+        assert_eq!(pressed(&pressed_id(&many[0].opens, 4321, 1)), Opens::Mailbox);
+        assert_eq!(pressed(&pressed_id(&Opens::Updates, 4321, 2)), Opens::Updates);
         assert_eq!(pressed("something else"), Opens::Mailbox);
         assert_eq!(pressed("mail-x-1-2"), Opens::Mailbox);
+        assert_eq!(pressed("mail-7-1-2"), Opens::Mailbox, "from before it said which message");
     }
 
     #[test]

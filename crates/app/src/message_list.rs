@@ -16,7 +16,7 @@ use crate::ui::{
     MouseDownEvent, SharedString, StyleRefinement, WeakEntity, Window, boxed_words, div, px, region, svg,
     virtual_list_by_key,
 };
-use crate::ui::{pane, panes};
+use crate::ui::{Picture, pane, panes};
 use nsh_core::element::dynamic;
 use peakmail_core::{Envelope, MailboxRole, MessageId};
 
@@ -35,6 +35,7 @@ use crate::{
 #[derive(PartialEq)]
 struct RowInputs {
     revision: u64,
+    logos: u64,
     selected: usize,
     focused: bool,
     width: f32,
@@ -76,6 +77,11 @@ fn detail_text_width(list_width: f32) -> f32 {
 const ROW_LEFT: f32 = 24.;
 const ROW_RIGHT: f32 = 20.;
 const ROW_GAP: f32 = 12.;
+
+/// Whether a press that far into a detail row is on its avatar.
+fn on_tick(across: f32) -> bool {
+    (ROW_LEFT..ROW_LEFT + tokens::AVATAR).contains(&across)
+}
 
 /// The column the avatars are in, for what lines up with them.
 fn lead() -> Div {
@@ -211,6 +217,7 @@ impl Workspace {
         let now = now_seconds();
         let state = RowInputs {
             revision: self.row_revision,
+            logos: self.logos.revision,
             selected: self.selected,
             focused: self.list_focus.is_focused(&Window::drawing()),
             width: self.list_width(),
@@ -768,6 +775,8 @@ impl Workspace {
         let selected = self.is_selected(index);
         let settings = &self.settings.messages;
         let list_width = self.list_width();
+        // The avatar gives way to a box to tick under the pointer.
+        let boxed = settings.density == Density::Detail;
 
         // Everything common to both shapes: the hit target, the selection
         // background, and the fixed height.
@@ -799,7 +808,11 @@ impl Workspace {
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 window.focus(&this.list_focus);
                 let modifiers = event.modifiers();
-                if modifiers.shift {
+                if boxed && event.across.is_some_and(on_tick) {
+                    if let Some(id) = this.envelopes.get(index).map(|row| row.id) {
+                        this.tick(id, cx);
+                    }
+                } else if modifiers.shift {
                     this.extend_to(index, cx);
                 } else if modifiers.secondary() {
                     this.toggle_mark(index, cx);
@@ -846,7 +859,14 @@ impl Workspace {
             Density::Slim => slim_row(row, envelope, now, &settings.columns, list_width, theme, marks),
             Density::Detail => {
                 let ticked = self.is_ticked(envelope);
-                detail_row(row, envelope, now, settings.preview, selected, ticked, list_width, theme, marks)
+                // Beside the name it belongs to, which in a conversation may be
+                // another than who wrote last.
+                let logo = (!ticked && first_sender(envelope) == envelope.from.short())
+                    .then(|| self.sender_logo(envelope, cx))
+                    .flatten();
+                detail_row(
+                    row, envelope, now, settings.preview, selected, ticked, logo, list_width, theme, marks,
+                )
             }
         };
         // Last, so that they lie over what the row says.
@@ -955,23 +975,19 @@ fn row_tools(
     look: ToolsLook,
     workspace: &WeakEntity<Workspace>,
 ) -> AnyElement {
-    // Over the avatar, which gives way to it as in every mail app.
+    // Over the avatar, which gives way to it as in every mail app. The row
+    // takes the press, by where it is (`on_tick`): this is gone once the
+    // pointer leaves the row, and a drag that began on it would be too.
     let tick = look.tick.map(|on| {
-        let workspace = workspace.clone();
         div()
             .id("row-tick")
+            .only_shown()
             .absolute()
             .left(px(ROW_LEFT))
             .top_0()
             .bottom_0()
             .flex()
             .items_center()
-            .cursor_pointer()
-            .on_click(move |_, _, app| {
-                if let Some(workspace) = workspace.upgrade() {
-                    workspace.update(app, |this, cx| this.tick(id, cx));
-                }
-            })
             .child(lead().h(px(tokens::AVATAR)).rounded_full().bg(look.fill).child(tick_box(
                 on,
                 look.accent,
@@ -1286,6 +1302,7 @@ fn detail_row(
     preview: Preview,
     selected: bool,
     ticked: bool,
+    logo: Option<std::sync::Arc<Picture>>,
     list_width: f32,
     theme: &Theme,
     marks: Vec<AnyElement>,
@@ -1333,7 +1350,8 @@ fn detail_row(
         .children(ticked.then(|| {
             lead().child(tick_box(true, theme.accent, theme.text_on_accent, theme.text_muted))
         }))
-        .children((!ticked).then(|| {
+        .children(logo.as_ref().map(|logo| crate::logos::round(logo, tokens::AVATAR)))
+        .children((!ticked && logo.is_none()).then(|| {
             div()
                 .flex_shrink_0()
                 .size(px(tokens::AVATAR))

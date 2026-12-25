@@ -27,12 +27,15 @@ use crate::{
     icons,
     images::{Embedded, ImageStore, Remote},
     theme::{self, Theme, ThemeAccess as _, tokens},
-    workspace::{AttachmentLoad, AttachmentNote, NoteTone, OpenMessage, Workspace},
+    workspace::{AttachmentLoad, AttachmentNote, OPEN_MESSAGE, NoteTone, OpenMessage, Workspace},
 };
 
 /// What a message in a conversation is taken to be tall, before it is laid
 /// out.
-const ESTIMATED_MESSAGE: f32 = 260.;
+const ESTIMATED_MESSAGE: f32 = 120.;
+
+/// One that is folded to a line.
+const FOLDED_MESSAGE: f32 = 40.;
 
 /// Where a message's words start: under the sender's name, past the avatar.
 const BODY_INDENT: f32 = 16. + tokens::AVATAR + 12.;
@@ -97,12 +100,27 @@ impl Workspace {
                     // thread is twenty or thirty messages, nearly all of them
                     // below the fold, and laying every one of them out was
                     // most of what opening it cost.
-                    let key = (focused_id, self.thread.len());
-                    if self.reader_list_key.get() != Some(key) {
-                        // A different conversation, or this one grew: from the
-                        // top, oldest first, as it always opened.
-                        self.reader_list.scroll_to_item(0, crate::ui::ScrollStrategy::Top);
-                        self.reader_list_key.set(Some(key));
+                    if self.reader_list_new.take() {
+                        // Another conversation: at the first that is open,
+                        // with a line or two of what came before it.
+                        let first = self
+                            .thread
+                            .iter()
+                            .position(|m| self.thread_folds.is_open(m.envelope.id))
+                            .unwrap_or_default();
+                        match first.saturating_sub(2) {
+                            0 => self.reader_list.scroll_to_item(0, crate::ui::ScrollStrategy::Top),
+                            at => self.reader_list.open_at(at),
+                        }
+                    }
+                    // Unless it was opened for one of its messages.
+                    if let Some(at) = self
+                        .thread_at
+                        .get()
+                        .and_then(|id| self.thread.iter().position(|m| m.envelope.id == id))
+                    {
+                        self.reader_list.open_at(at);
+                        self.thread_at.set(None);
                     }
                     let keys: Rc<Vec<u64>> =
                         Rc::new(self.thread.iter().map(|m| m.envelope.id.0 as u64).collect());
@@ -121,7 +139,11 @@ impl Workspace {
                                 return div().into_any_element();
                             };
                             let focused = message.envelope.id == open.envelope.id;
-                            this.render_message(message, true, focused, &theme, cx)
+                            if this.thread_folds.is_open(message.envelope.id) {
+                                this.render_message(message, true, focused, &theme, cx)
+                            } else {
+                                this.render_folded(message, focused, &theme, cx)
+                            }
                         })
                     })
                     .flex_1()
@@ -275,7 +297,12 @@ impl Workspace {
         let files: Vec<(usize, peakmail_core::Attachment)> =
             message.body.files().map(|(index, a)| (index, a.clone())).collect();
 
-        let body = div()
+        // A designed letter has the card's whole width, as its sender counted
+        // on; words start under the sender's name.
+        let designed = message.page.as_ref().filter(|page| page.designed);
+        let body = match designed {
+            Some(page) => div().w_full().selectable().child(crate::page_view::render(page, theme, &images)),
+            None => div()
             .flex()
             .flex_col()
             .gap_2()
@@ -288,6 +315,9 @@ impl Workspace {
             // one paragraph into the next and copied.
             .selectable()
             .map(|this| match message.source {
+                html::Source::Rich if message.page.is_some() => this.children(
+                    message.page.as_ref().map(|page| crate::page_view::render(page, theme, &images)),
+                ),
                 html::Source::Plain => this.child(plain_body_area(&message.blocks, theme)),
                 html::Source::Rich => this.children(
                     message
@@ -299,7 +329,8 @@ impl Workspace {
                         .enumerate()
                         .filter_map(|(ix, block)| render_block(ix, block, theme, &images)),
                 ),
-            });
+            }),
+        };
 
         // What answers the message again, where the reader has got to the end
         // of it. These act on the selected message, so only its card has them.
@@ -361,7 +392,7 @@ impl Workspace {
             .when(in_thread && focused, |s| {
                 s.border_l(px(2.)).border_color(theme.accent)
             })
-            .child(self.render_header(envelope, &message.body, focused, theme, cx))
+            .child(self.render_header(envelope, &message.body, in_thread, focused, theme, cx))
             // Directly under who sent it, where it is seen; at the foot of a
             // long newsletter it was easy to never scroll to.
             .children((!files.is_empty()).then(|| {
@@ -396,6 +427,106 @@ impl Workspace {
             .into_any_element()
     }
 
+    pub(crate) fn toggle_message_fold(&mut self, id: MessageId, cx: &mut Context<Self>) {
+        self.thread_folds.toggle(id);
+        cx.notify_panes(OPEN_MESSAGE);
+    }
+
+    /// A message of a conversation as one line: who, how it starts, and when.
+    fn render_folded(
+        &self,
+        message: &OpenMessage,
+        focused: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let envelope = &message.envelope;
+        let id = envelope.id;
+        let (circle, letters) = theme.badge(envelope.from.short());
+        let offset = crate::clock::local_offset(envelope.date);
+        let line = div()
+            .id(("message-line", id.0))
+            .flex()
+            .items_center()
+            .gap_3()
+            .mx_3()
+            .mb_1()
+            .px_4()
+            .h(px(FOLDED_MESSAGE))
+            .rounded(px(tokens::PANE_RADIUS))
+            .overflow_hidden()
+            .bg(theme.background)
+            .when(focused, |s| s.border_l(px(2.)).border_color(theme.accent))
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.hover))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_message_fold(id, cx)))
+            .child(match self.sender_logo(envelope, cx) {
+                Some(logo) => crate::logos::round(&logo, 24.)
+                    .mx(px((tokens::AVATAR - 24.) / 2.))
+                    .into_any_element(),
+                None => div()
+                    .flex_shrink_0()
+                    .size(px(24.))
+                    .ml(px((tokens::AVATAR - 24.) / 2.))
+                    .mr(px((tokens::AVATAR - 24.) / 2.))
+                    .rounded_full()
+                    .bg(circle)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(letters)
+                    .child(SharedString::from(envelope.from.initials()))
+                    .into_any_element(),
+            })
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .max_w(relative(0.4))
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text)
+                    .child(envelope.from.short().to_string()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(theme.text_muted)
+                    .child(envelope.snippet.clone()),
+            )
+            .children(message.body.files().next().map(|_| {
+                svg().path(icons::PAPERCLIP).size(px(14.)).flex_shrink_0().text_color(theme.text_faint)
+            }))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(theme.small_text_size)
+                    .text_color(theme.text_faint)
+                    .child(crate::dates::short(envelope.date, crate::clock::now_seconds(), offset)),
+            );
+        // The list lays each out on its own; see `render_message`.
+        div().flex().flex_col().w_full().child(line).into_any_element()
+    }
+
+    /// Opens or folds the whole conversation, on its subject's line.
+    fn fold_all_mark(&self, theme: &Theme, cx: &mut Context<Self>) -> crate::ui::Div {
+        let all = self.thread_folds.all_open();
+        let (icon, tip) = match all {
+            true => (icons::COLLAPSE_ALL, tr("Collapse all")),
+            false => (icons::EXPAND_ALL, tr("Expand all")),
+        };
+        mark(("fold-all", 0), icon, tip, theme.text_faint, theme).on_click(cx.listener(
+            move |this, _: &ClickEvent, _, cx| {
+                let last = this.thread.last().map(|m| m.envelope.id);
+                this.thread_folds.set_all(!all, last);
+                cx.notify_panes(OPEN_MESSAGE);
+            },
+        ))
+    }
+
     /// The subject over the cards, with what extensions say in a word.
     fn render_subject(
         &self,
@@ -403,7 +534,13 @@ impl Workspace {
         answers: Option<&mut Context<Self>>,
         theme: &Theme,
     ) -> AnyElement {
-        let answers = answers.map(|cx| answer_marks(envelope.id, theme, cx));
+        // Given for a conversation only.
+        let answers = answers.map(|cx| {
+            let fold = self.fold_all_mark(theme, cx);
+            let mut marks = vec![fold];
+            marks.extend(answer_marks(envelope.id, theme, cx));
+            marks
+        });
         // It can be selected and copied, the way the body can.
         let subject = div()
             .selectable()
@@ -434,6 +571,7 @@ impl Workspace {
         &self,
         envelope: &Envelope,
         body: &peakmail_core::Body,
+        in_thread: bool,
         focused: bool,
         theme: &Theme,
         cx: &mut Context<Self>,
@@ -469,15 +607,21 @@ impl Workspace {
         let answers = focused.then(|| answer_marks(id, theme, cx));
 
         div()
+            .id(("message-head", id.0))
             .flex()
             .items_start()
             .gap_3()
             .px_4()
             .py_3()
-            .child(
-                // Initials rather than a fetched avatar: no network request,
-                // no tracking pixel, and it is legible at this size.
-                div()
+            // One of several folds back to its line.
+            .when(in_thread, |s| {
+                s.cursor_pointer().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.toggle_message_fold(id, cx)
+                }))
+            })
+            .child(match self.sender_logo(envelope, cx) {
+                Some(logo) => crate::logos::round(&logo, tokens::AVATAR).into_any_element(),
+                None => div()
                     .flex_shrink_0()
                     .size(px(tokens::AVATAR))
                     .rounded_full()
@@ -488,8 +632,9 @@ impl Workspace {
                     .text_size(theme.small_text_size)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(letters)
-                    .child(SharedString::from(envelope.from.initials())),
-            )
+                    .child(SharedString::from(envelope.from.initials()))
+                    .into_any_element(),
+            })
             // Two lines beside the picture, each giving the address all the
             // width that what stands at its right leaves.
             .child(
@@ -528,8 +673,8 @@ impl Workspace {
                                             theme,
                                         )
                                         .when(flagged, |s| s.bg(theme.selected))
-                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                            this.toggle_flag_on_selected(cx)
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                            this.toggle_flag_on_card(id, cx)
                                         })),
                                     ),
                             ),
@@ -1173,6 +1318,18 @@ impl PictureOpener<'_> {
                 file.content_id.as_deref().is_some_and(|id| peakmail_core::normalize_content_id(id) == wanted)
             })
             .map(|(index, file)| (index, file.name.clone()))
+    }
+
+    /// What a press on a picture that came with the letter does.
+    pub fn press(&self, source: &html::ImageSource) -> Option<Rc<dyn Fn()>> {
+        let (index, name) = self.file_of(source)?;
+        let (message, workspace) = (self.message, self.workspace.clone());
+        Some(Rc::new(move || {
+            let (workspace, name) = (workspace.clone(), name.clone());
+            crate::ui::with_app_soon(move |app| {
+                workspace.update(app, |this, cx| this.preview_attachment(message, index, name, cx)).ok();
+            });
+        }))
     }
 
     /// Makes `element` open the picture in it. One that links somewhere goes

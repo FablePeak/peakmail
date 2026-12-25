@@ -14,6 +14,7 @@ pub mod follow_up;
 pub mod html;
 pub mod mailto;
 pub mod markup;
+pub mod page;
 pub mod paths;
 pub mod priority;
 pub mod sanitize;
@@ -76,6 +77,9 @@ impl Flags {
     /// these. They are kept across that, so a message you forwarded still
     /// says so tomorrow.
     pub const LOCAL_ONLY: u32 = Self::TRIAGED | Self::FORWARDED;
+
+    /// The flags a reader changes, which are the ones the server is told of.
+    pub const PUSHED: u32 = Self::SEEN | Self::ANSWERED | Self::FLAGGED;
 
     pub fn is_seen(self) -> bool {
         self.has(Self::SEEN)

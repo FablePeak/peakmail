@@ -88,11 +88,12 @@ pub struct Stream {
 const THROTTLED: &[u8] = b"[THROTTLED]\r\n";
 
 impl Stream {
-    /// Whether the server has said that it is slowing this account down.
+    /// Whether the server has said that it is slowing this account down since
+    /// this was last asked. A connection can outlast the slowing by hours.
     ///
     /// Read here because the IMAP client drops the words after an `OK`.
-    pub fn is_throttled(&self) -> bool {
-        self.throttled
+    pub fn take_throttled(&mut self) -> bool {
+        std::mem::take(&mut self.throttled)
     }
 
     /// Opens a connection with the requested protection.
@@ -142,6 +143,8 @@ impl Stream {
         })
         .await
         .with_context(|| format!("connecting to {host}:{port}"))?;
+        #[cfg(windows)]
+        keep_to_ourselves(&tcp);
 
         let socket = match security {
             Security::Tls => Socket::Tls(Box::new(handshake(tcp, host, CONNECT_TIMEOUT).await?)),
@@ -170,6 +173,22 @@ impl Stream {
 
     pub fn is_encrypted(&self) -> bool {
         matches!(self.socket, Socket::Tls(_))
+    }
+}
+
+/// Keeps a connection from being handed to every program started from here.
+///
+/// Windows does that with a socket unless told otherwise. An update starts the
+/// new version from the old, and the old one's connections to the mail server
+/// stayed open for as long as the new one ran: a server allows an account only
+/// so many.
+#[cfg(windows)]
+fn keep_to_ourselves(tcp: &smol::net::TcpStream) {
+    use std::os::windows::io::AsRawSocket as _;
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    // SAFETY: the socket is open for as long as it is borrowed.
+    if unsafe { SetHandleInformation(tcp.as_raw_socket() as _, HANDLE_FLAG_INHERIT, 0) } == 0 {
+        log::warn!("a connection may outlive this program: {}", std::io::Error::last_os_error());
     }
 }
 
@@ -339,12 +358,30 @@ mod tests {
             let mut stream =
                 Stream::connect_with("127.0.0.1", port, Security::Plaintext, limit).await.unwrap();
             stream.read_exact(&mut [0u8; 15]).await.unwrap();
-            assert!(!stream.is_throttled());
+            assert!(!stream.take_throttled());
 
             stream.write_all(b"?").await.unwrap();
             stream.read_exact(&mut [0u8; 27]).await.unwrap();
-            assert!(stream.is_throttled());
+            assert!(stream.take_throttled());
+            assert!(!stream.take_throttled(), "said once");
             answers.await;
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_program_started_from_here_does_not_get_the_connection() {
+        use std::os::windows::io::AsRawSocket as _;
+        use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
+        smol::block_on(async {
+            let listener = smol::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let stream = Stream::connect("127.0.0.1", port, Security::Plaintext).await.unwrap();
+            let Socket::Plain(tcp) = &stream.socket else { unreachable!() };
+            let mut flags = u32::MAX;
+            // SAFETY: an open socket and a place for the answer.
+            assert_ne!(unsafe { GetHandleInformation(tcp.as_raw_socket() as _, &mut flags) }, 0);
+            assert_eq!(flags & HANDLE_FLAG_INHERIT, 0);
         });
     }
 

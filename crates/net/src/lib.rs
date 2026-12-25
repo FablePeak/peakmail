@@ -14,6 +14,7 @@ pub mod encoding;
 pub mod http;
 pub mod idle;
 pub mod imap;
+pub mod logo;
 pub mod oauth;
 pub mod outbox;
 pub mod parse;
@@ -24,7 +25,7 @@ pub mod stream;
 pub mod unsubscribe;
 
 pub use config::{AccountConfig, Auth, Config, Credentials, Provider, ProviderId, Security};
-pub use imap::{
+pub use imap::{News, 
     Arrival, BackfillReport, FolderOp, LoginRefused, Progress, SyncMode, SyncReport, append_all,
     append_to_folder, backfill, fetch_attachment, fetch_list_unsubscribe, folder_op,
     hierarchy_delimiter, is_login_refused, push_account, sync_account,

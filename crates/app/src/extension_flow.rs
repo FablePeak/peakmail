@@ -661,7 +661,17 @@ impl Workspace {
             Effect::Notify { title, body, message } => {
                 // Opened when it is pressed on Windows. Nothing hears of a
                 // press on the other systems yet.
-                crate::notify::post(&[crate::notify::Banner { title, body, opens: message.into() }]);
+                let opens = message
+                    .and_then(|id| self.store.envelope(id).ok().flatten())
+                    .map_or(crate::notify::Opens::Mailbox, |envelope| {
+                        let rfc_message_id = self.store.header(envelope.id, "message-id").ok().flatten();
+                        crate::notify::Opens::Message(crate::notify::Notified {
+                            id: envelope.id,
+                            date: envelope.date,
+                            rfc_message_id: rfc_message_id.unwrap_or_default(),
+                        })
+                    });
+                crate::notify::post(&[crate::notify::Banner { title, body, opens }]);
                 None
             }
             Effect::Status(line) => Some(line),

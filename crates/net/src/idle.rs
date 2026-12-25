@@ -19,28 +19,42 @@
 //! So this is a loop that reconnects, backs off when it cannot, and says what
 //! it is doing rather than failing silently.
 
-use std::time::Duration;
+use std::{pin::pin, time::Duration};
 
 use anyhow::Result;
+use futures::future::{Either, select};
+use peakmail_store::Store;
 
 use crate::config::AccountConfig;
-use crate::imap::connect_idle_session;
+use crate::imap::{Arrival, Follower, News, Session, connect_idle_session};
+use crate::stream::within;
 
 /// How long to wait before re-issuing `IDLE`.
 ///
-/// Under the 29 minutes RFC 2177 gives as the limit, because the limit is
-/// where servers *start* being entitled to hang up and there is nothing to be
-/// gained from the last minute of it.
-const IDLE_INTERVAL: Duration = Duration::from_secs(25 * 60);
+/// RFC 2177 allows 29 minutes. A connection that a router has forgotten is as
+/// silent as one with nothing to say, though, and this is when the difference
+/// is found out: at 25 minutes, mail could be that late.
+///
+/// It is also when the other folders are asked about, all in one question,
+/// which `IDLE` on the inbox says nothing of: what a filter files straight into
+/// a folder, or what was deleted elsewhere out of one.
+const IDLE_INTERVAL: Duration = Duration::from_secs(2 * 60);
+
+/// How long the inbox has to be quiet after something came or went before the
+/// other folders are asked about. What was archived on the phone is in another
+/// folder now, but whatever comes next to the inbox is waited for more.
+const SETTLED: Duration = Duration::from_secs(20);
+
+/// How long a server has to answer the end of a wait.
+const DONE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long a watcher's socket may hear nothing before it is called dead.
 ///
 /// Longer than [`IDLE_INTERVAL`], and it has to be: `IDLE` produces no bytes
 /// at all until either something arrives or the wait is up, so the transport's
 /// ordinary two-minute patience would tear down every watcher on the machine
-/// once a minute. The margin covers a server that is slow to answer the
-/// `DONE`.
-const IDLE_SILENCE: Duration = Duration::from_secs(30 * 60);
+/// again and again.
+const IDLE_SILENCE: Duration = Duration::from_secs(5 * 60);
 
 /// How often to look when the server has no `IDLE` to offer.
 ///
@@ -73,13 +87,16 @@ pub const REFUSED_PAUSE: Duration = Duration::from_secs(60 * 60);
 pub enum WatchEvent {
     /// Connected, and now waiting on the server.
     Watching,
-    /// The server reported activity in the watched folder.
-    ///
-    /// Deliberately not "new mail": `IDLE` says something changed, which may
-    /// be a message arriving, one being deleted from another client, or a flag
-    /// moving. What to do about it is a sync, and the sync is what finds out
-    /// which it was.
+    /// Mail came to the inbox and is here now. Said before anything else about
+    /// the folder is asked; `Caught` follows.
+    Arrived { mail: Vec<Arrival>, count: usize },
+    /// The watcher has brought here what changed.
+    Caught(News),
+    /// Something changed in an inbox that was never synced, which is not the
+    /// watcher's to do.
     Changed,
+    /// Folders were made, renamed or deleted elsewhere.
+    FoldersChanged,
     /// This server offers no `IDLE`, so the watcher is on a timer instead.
     Polling,
     /// The connection failed and the watcher is waiting before trying again.
@@ -108,16 +125,18 @@ pub fn backoff(previous: Option<Duration>) -> Duration {
 /// the alternative is a watcher that quietly stops watching.
 pub async fn watch(
     config: AccountConfig,
+    store: Store,
     mut on_event: impl FnMut(WatchEvent),
     sleep: impl Fn(Duration) -> futures::future::BoxFuture<'static, ()>,
 ) {
     let mut waited: Option<Duration> = None;
     // Whatever happened while nobody was listening was said to nobody.
     let mut missed = false;
+    let mut follower = Follower::new(store, config.clone());
 
     loop {
         let began = std::time::Instant::now();
-        match watch_once(&config, missed, &mut on_event, &sleep).await {
+        match watch_once(&config, &mut follower, missed, &mut on_event, &sleep).await {
             // A clean return means the loop inside stopped for a reason it
             // has already reported; go straight back to connecting.
             Ok(()) => waited = None,
@@ -159,73 +178,114 @@ fn after_failure(error: &anyhow::Error, waited: &mut Option<Duration>) -> WatchE
 /// something goes wrong.
 async fn watch_once(
     config: &AccountConfig,
+    follower: &mut Follower,
     missed: bool,
     on_event: &mut impl FnMut(WatchEvent),
     sleep: &impl Fn(Duration) -> futures::future::BoxFuture<'static, ()>,
 ) -> Result<()> {
     let credentials = config.credentials().await?;
     let mut session = connect_idle_session(config, &credentials, IDLE_SILENCE).await?;
-    session.select("INBOX").await?;
 
-    let idles = session
-        .capabilities()
-        .await
-        .map(|caps| caps.has_str("IDLE"))
-        // A server that will not say is a server to treat as the lesser of the
-        // two: polling works everywhere, and `IDLE` against a server that does
-        // not have it fails every 25 minutes for ever.
-        .unwrap_or(false);
+    // A server that will not say is a server to treat as the lesser of the
+    // two: polling works everywhere, and `IDLE` against a server that does
+    // not have it fails every few minutes for ever.
+    let (idles, lists) = match session.capabilities().await {
+        Ok(caps) => (caps.has_str("IDLE"), caps.has_str("LIST-STATUS")),
+        Err(_) => (false, false),
+    };
+
+    // What the server says while it is being asked to go on, or to stop, is no
+    // answer to either, and the IMAP client puts it aside here.
+    let beside = session.unsolicited_responses.clone();
+    // What came while nobody was listening, at the start as well: the sync the
+    // app starts with may have a whole mailbox to go through first.
+    catch_up(follower, &mut session, missed, on_event).await?;
 
     if !idles {
         on_event(WatchEvent::Polling);
         loop {
             sleep(POLL_INTERVAL).await;
-            // A poll cannot tell whether anything changed, so it says so
-            // unconditionally and lets the sync find out.
-            on_event(WatchEvent::Changed);
+            // A poll cannot tell whether anything changed, and looks.
+            while beside.try_recv().is_ok() {}
+            catch_up(follower, &mut session, true, on_event).await?;
         }
     }
 
-    // What the server says while it is being asked to go on, or to stop, is no
-    // answer to either, and the IMAP client puts it aside here.
-    let beside = session.unsolicited_responses.clone();
-    while beside.try_recv().is_ok() {}
-    if missed {
-        on_event(WatchEvent::Changed);
-    }
+    // Whether the other folders are to be asked about once the inbox is quiet.
+    let mut around = missed && lists;
 
     loop {
         let mut handle = session.idle();
         handle.init().await?;
         on_event(WatchEvent::Watching);
-        if says_of_mail(std::iter::from_fn(|| beside.try_recv().ok())) {
-            on_event(WatchEvent::Changed);
+
+        // Said between two waits, and so not to be waited for.
+        let mut changed = says_of_mail(std::iter::from_fn(|| beside.try_recv().ok()));
+        if !changed {
+            let limit = if around { SETTLED } else { IDLE_INTERVAL };
+            // By a clock of its own: the client's starts over whenever the
+            // server says that it is still there.
+            let (wait, _interrupt) = handle.wait_with_timeout(IDLE_SILENCE);
+            changed = match select(pin!(wait), sleep(limit)).await {
+                // The re-issue RFC 2177 asks for.
+                Either::Right(_) => false,
+                Either::Left((outcome, _)) => match outcome? {
+                    async_imap::extensions::idle::IdleResponse::NewData(_) => true,
+                    async_imap::extensions::idle::IdleResponse::Timeout => false,
+                    // Nothing interrupts this handle — the stop source lives
+                    // as long as the wait does — so this is a connection that
+                    // has gone away.
+                    async_imap::extensions::idle::IdleResponse::ManualInterrupt => {
+                        anyhow::bail!("the idle connection closed")
+                    }
+                },
+            };
         }
+        session = within(DONE_TIMEOUT, config.imap_host.trim(), async { Ok(handle.done().await?) }).await?;
 
-        let outcome = {
-            let (wait, _interrupt) = handle.wait_with_timeout(IDLE_INTERVAL);
-            wait.await
-        };
-
-        // The session comes back whatever happened, and it has to: the next
-        // `IDLE` goes out on it. `done()` consumes the handle either way, so
-        // the error is read first.
-        let outcome = outcome?;
-        session = handle.done().await?;
-
-        match outcome {
-            async_imap::extensions::idle::IdleResponse::NewData(_) => {
-                on_event(WatchEvent::Changed)
+        if changed {
+            // All that was said so far is in the answer to come.
+            while beside.try_recv().is_ok() {}
+            catch_up(follower, &mut session, true, on_event).await?;
+            around = lists;
+        } else if lists {
+            around = false;
+            let found = follower.look_around(&mut session).await?;
+            // Nothing new as well: it says that the server no longer keeps
+            // its answers back.
+            on_event(WatchEvent::Caught(found.news));
+            if found.folders_changed {
+                on_event(WatchEvent::FoldersChanged);
             }
-            // The re-issue RFC 2177 asks for. Nothing has happened; go round.
-            async_imap::extensions::idle::IdleResponse::Timeout => {}
-            // Nothing interrupts this handle — the stop source is dropped
-            // immediately above — so this is a connection that has gone away.
-            async_imap::extensions::idle::IdleResponse::ManualInterrupt => {
-                anyhow::bail!("the idle connection closed")
+            if found.moved {
+                while beside.try_recv().is_ok() {}
+                catch_up(follower, &mut session, false, on_event).await?;
             }
         }
     }
+}
+
+/// Selects the inbox and brings what is new in it. `changed`: the server spoke
+/// of something, so that a sync is asked for where this cannot do it.
+async fn catch_up(
+    follower: &Follower,
+    session: &mut Session,
+    changed: bool,
+    on_event: &mut impl FnMut(WatchEvent),
+) -> Result<()> {
+    let news = follower
+        .catch_up(session, &mut |mail, count| on_event(WatchEvent::Arrived { mail, count }))
+        .await?;
+    match news {
+        Some(news) => on_event(WatchEvent::Caught(news)),
+        None => {
+            session.select("INBOX").await?;
+            if changed {
+                on_event(WatchEvent::Changed);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether anything put aside is about the messages in the folder. Goes through

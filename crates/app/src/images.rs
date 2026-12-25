@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use crate::ui::{ImageFormat, Picture};
-use peakmail_core::{Body, MessageId, html};
+use peakmail_core::{Body, MessageId, html, page::Page};
 
 /// The largest remote image worth pulling down.
 ///
@@ -201,7 +201,7 @@ pub struct Embedded(HashMap<String, Arc<Picture>>);
 impl Embedded {
     /// Decodes every `cid:` part the body carries and every `data:` URL its
     /// HTML contains.
-    pub fn build(body: &Body, blocks: &[html::Block]) -> Self {
+    pub fn build(body: &Body, blocks: &[html::Block], page: Option<&Page>) -> Self {
         let mut map = HashMap::new();
 
         for image in &body.inline_images {
@@ -210,9 +210,16 @@ impl Embedded {
             }
         }
 
-        for block in blocks {
-            let html::Block::Image(image) = block else { continue };
-            let html::ImageSource::Data { mime, base64 } = &image.source else { continue };
+        let mut sources: Vec<&html::ImageSource> = Vec::new();
+        if let Some(page) = page {
+            page.each_image(&mut |source| sources.push(source));
+        }
+        sources.extend(blocks.iter().filter_map(|block| match block {
+            html::Block::Image(image) => Some(&image.source),
+            _ => None,
+        }));
+        for source in sources {
+            let html::ImageSource::Data { mime, base64 } = source else { continue };
             if map.contains_key(base64.as_str()) {
                 continue;
             }
@@ -252,7 +259,43 @@ pub fn decode(mime: &str, bytes: &[u8]) -> Option<Arc<Picture>> {
         return None;
     }
     let format = format_from_mime(mime).or_else(|| sniff(bytes))?;
-    Some(Arc::new(Picture::new(format, bytes)))
+    let dark = matches!(format, ImageFormat::Png) && dark_on_clear(bytes).unwrap_or(false);
+    Some(Arc::new(Picture::new(format, bytes).sized(dimensions(bytes)).dark_on_clear(dark)))
+}
+
+/// Whether a PNG is dark lines with nothing behind them, as most logos are,
+/// which on a dark theme would be dark on dark.
+fn dark_on_clear(bytes: &[u8]) -> Option<bool> {
+    // A logo is small; a photo is not worth the reading.
+    const MOST_PIXELS: u32 = 2_000_000;
+    let (width, height) = dimensions(bytes)?;
+    if width.checked_mul(height)? > MOST_PIXELS {
+        return None;
+    }
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().ok()?;
+    let mut pixels = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut pixels).ok()?;
+    let step = match info.color_type {
+        png::ColorType::Rgba => 4,
+        png::ColorType::GrayscaleAlpha => 2,
+        _ => return Some(false),
+    };
+    let (mut clear, mut dark, mut drawn) = (0usize, 0usize, 0usize);
+    for pixel in pixels[..info.buffer_size()].chunks_exact(step) {
+        let light = pixel[..step - 1].iter().copied().max().unwrap_or(0);
+        match pixel[step - 1] {
+            0..=40 => clear += 1,
+            41..=160 => {}
+            _ => {
+                drawn += 1;
+                dark += usize::from(light < 0x60);
+            }
+        }
+    }
+    // Some of it dark is enough: the name beside a coloured mark.
+    Some(drawn > 0 && clear * 10 > clear + drawn && dark * 4 > drawn)
 }
 
 fn format_from_mime(mime: &str) -> Option<ImageFormat> {
@@ -353,6 +396,25 @@ pub fn remote_urls(blocks: &[html::Block]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_dark_logo_on_nothing_is_told_from_other_pictures() {
+        let file = |pixel: &dyn Fn(u32) -> [u8; 4]| {
+            let mut out = Vec::new();
+            let mut encoder = png::Encoder::new(&mut out, 10, 10);
+            encoder.set_color(png::ColorType::Rgba);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&(0..100).flat_map(pixel).collect::<Vec<_>>()).unwrap();
+            writer.finish().unwrap();
+            out
+        };
+        let half = |ink: [u8; 4]| move |at: u32| if at % 2 == 0 { ink } else { [0, 0, 0, 0] };
+        let dark = |bytes: &[u8]| super::decode("image/png", bytes).unwrap().is_dark_on_clear();
+
+        assert!(dark(&file(&half([20, 20, 30, 255]))), "black letters");
+        assert!(!dark(&file(&half([240, 240, 240, 255]))), "white ones");
+        assert!(!dark(&file(&|_| [20, 20, 30, 255])), "with its own black behind it");
+    }
+
     #[test]
     fn the_preference_answers_for_every_message_at_once() {
         let mut store = ImageStore::default();
@@ -535,7 +597,7 @@ mod tests {
             ..Default::default()
         };
         let blocks = html::html_to_blocks(&body.html);
-        let embedded = Embedded::build(&body, &blocks);
+        let embedded = Embedded::build(&body, &blocks, None);
 
         let html::Block::Image(image) = &blocks[0] else { panic!("expected an image block") };
         let key = Embedded::key(&image.source).unwrap();

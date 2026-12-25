@@ -111,6 +111,19 @@ impl FakeServer {
                         // A two-folder account, which is what makes "did it
                         // walk the whole account or just the inbox" a
                         // question the tests can ask.
+                        // What each folder holds, all in one answer. Another
+                        // device has put a message in the archive.
+                        "LIST" if line.contains("STATUS") => format!(
+                            "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n\
+                             * STATUS \"INBOX\" (MESSAGES 3 UNSEEN 1 UIDNEXT 13 UIDVALIDITY 1 HIGHESTMODSEQ 700)\r\n\
+                             * LIST (\\HasNoChildren) \"/\" \"Archive\"\r\n\
+                             * STATUS \"Archive\" (MESSAGES 1 UNSEEN 1 UIDNEXT 13 UIDVALIDITY 1 HIGHESTMODSEQ 700)\r\n\
+                             {made}{tag} OK done\r\n",
+                            made = match capabilities.contains("X-MADE") {
+                                true => "* STATUS \"Made elsewhere\" (MESSAGES 0 UNSEEN 0)\r\n",
+                                false => "",
+                            },
+                        ),
                         "LIST" => format!(
                             "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n\
                              * LIST (\\HasNoChildren) \"/\" \"Archive\"\r\n\
@@ -203,6 +216,7 @@ impl FakeServer {
                         // happens straight away: an unsolicited `EXISTS`,
                         // which is exactly what a server sends when mail
                         // arrives in the selected folder.
+                        "IDLE" if capabilities.contains("X-QUIET") => "+ idling\r\n".to_string(),
                         "IDLE" => "+ idling\r\n* 4 EXISTS\r\n".to_string(),
                         // `DONE` is untagged and ends the idle; the tagged OK
                         // belongs to the IDLE command that started it.
@@ -234,7 +248,7 @@ impl FakeServer {
             .lock()
             .unwrap()
             .iter()
-            .map(|line| line.splitn(2, ' ').nth(1).unwrap_or_default().to_string())
+            .map(|line| line.split_once(' ').map_or("", |(_, rest)| rest).to_string())
             .collect()
     }
 }
@@ -378,12 +392,8 @@ fn a_flag_change_becomes_one_uid_store() {
         commands.iter().any(|c| c == "UID STORE 10 +FLAGS.SILENT (\\Seen \\Flagged)"),
         "{commands:?}"
     );
-    // A delta, not a replacement: the one flag that is off is turned off by
-    // name, and nothing else the server holds is mentioned at all.
-    assert!(
-        commands.iter().any(|c| c == "UID STORE 10 -FLAGS.SILENT (\\Answered)"),
-        "{commands:?}"
-    );
+    // What was not changed here is not mentioned: it may have been elsewhere.
+    assert!(!commands.iter().any(|c| c.contains("-FLAGS")), "{commands:?}");
     assert!(
         !commands.iter().any(|c| replaces_every_flag(c)),
         "a bare FLAGS would wipe every keyword another client set: {commands:?}"
@@ -945,6 +955,7 @@ fn a_watcher_idles_and_reports_what_the_server_pushes() {
     smol::block_on(async move {
         let watching = peakmail_net::watch(
             account,
+            Store::in_memory().unwrap(),
             move |event| recorder.lock().unwrap().push(format!("{event:?}")),
             |_| Box::pin(async { smol::Timer::after(TICK).await; }),
         );
@@ -976,6 +987,64 @@ fn a_watcher_idles_and_reports_what_the_server_pushes() {
     );
 }
 
+/// Watches for a moment, and what was said.
+fn watched(server: &FakeServer, store: &Store) -> Vec<peakmail_net::WatchEvent> {
+    let (account, store) = (account_at(server.port), store.clone());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorder = seen.clone();
+    smol::block_on(async move {
+        let watching = peakmail_net::watch(
+            account,
+            store,
+            move |event| recorder.lock().unwrap().push(event),
+            |_| Box::pin(async { smol::Timer::after(TICK).await; }),
+        );
+        futures::future::select(Box::pin(watching), smol::Timer::after(std::time::Duration::from_secs(1))).await;
+    });
+    seen.lock().unwrap().clone()
+}
+
+#[test]
+fn the_watcher_fetches_new_mail_itself() {
+    // The server takes one connection. Mail that waited for a sync waited for
+    // the one that was running, and then for another connection.
+    let server = FakeServer::start(" IDLE NEWMAIL CONDSTORE X-AT-700");
+    let (store, _, inbox, _) = store();
+    store.set_followed_to(inbox, 700).unwrap();
+
+    let events = watched(&server, &store);
+    let arrived: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            peakmail_net::WatchEvent::Arrived { mail, count } => Some((mail[0].subject.as_str(), *count)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(arrived, [("Lunch", 1)], "once, however often the server speaks: {events:?}");
+    assert!(!events.contains(&peakmail_net::WatchEvent::Changed), "nothing is left to a sync: {events:?}");
+    assert_eq!(store.max_uid(inbox).unwrap(), 12);
+}
+
+#[test]
+fn what_another_device_filed_is_fetched_while_the_inbox_is_quiet() {
+    let server = FakeServer::start(" IDLE X-QUIET LIST-STATUS NEWMAIL X-MADE CONDSTORE X-AT-700");
+    let (store, account, inbox, _) = store();
+    let archive = store.upsert_mailbox(account, "Archive", MailboxRole::Archive).unwrap();
+    store.set_followed_to(inbox, 700).unwrap();
+    store.set_followed_to(archive, 700).unwrap();
+
+    let events = watched(&server, &store);
+    assert_eq!(store.max_uid(archive).unwrap(), 12, "the message put there elsewhere: {events:?}");
+    let commands = server.commands();
+    let opened = commands.iter().filter(|c| *c == "SELECT \"Archive\"").count();
+    assert_eq!(opened, 1, "and once is enough: {commands:?}");
+    let told = events.iter().filter(|e| **e == peakmail_net::WatchEvent::FoldersChanged).count();
+    assert_eq!(told, 1, "a folder made elsewhere: {events:?}");
+    // Back on the inbox before it waits again.
+    let last = commands.iter().rposition(|c| c.starts_with("SELECT")).unwrap();
+    assert_eq!(commands[last], "SELECT \"INBOX\"");
+}
+
 #[test]
 fn a_server_without_idle_is_polled_instead_of_being_asked_to_idle() {
     // Issuing IDLE at a server that never offered it fails every twenty-five
@@ -989,6 +1058,7 @@ fn a_server_without_idle_is_polled_instead_of_being_asked_to_idle() {
     smol::block_on(async move {
         let watching = peakmail_net::watch(
             account,
+            Store::in_memory().unwrap(),
             move |event| recorder.lock().unwrap().push(format!("{event:?}")),
             // A tick instead of the real five minutes, so the poll loop comes
             // round while the test is still running. It has to actually

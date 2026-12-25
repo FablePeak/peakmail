@@ -1126,6 +1126,16 @@ impl Workspace {
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_remote_images_now(cx))),
             )
             .children(self.render_trusted_senders(theme, cx))
+            .child(heading(
+                theme,
+                tr("Sender logos"),
+                tr("A company's logo in place of its initials. It is asked for \
+                    from the company once and kept, never for each message."),
+            ))
+            .child(
+                checkbox("sender-logos", theme, self.settings.sender_logos, tr("Show the logos of senders").into())
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_sender_logos(cx))),
+            )
             .into_any_element()
     }
 

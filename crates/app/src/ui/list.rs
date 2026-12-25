@@ -143,6 +143,40 @@ impl ListHandle {
         .detach();
     }
 
+    /// Puts row `index` at the top of a list that is only now being drawn.
+    ///
+    /// There is nothing to scroll until it has been on screen for a frame, and
+    /// the rows above are as high as was guessed until they are measured, so
+    /// this keeps at it until the row is where it belongs.
+    pub fn open_at(&self, index: usize) {
+        const FRAMES: usize = 40;
+        self.bar.stop();
+        self.pending.set(None);
+        let handle = self.clone();
+        app::spawn_local(async move {
+            let mut there = 0;
+            for _ in 0..FRAMES {
+                element::next_frame().await;
+                // Sent somewhere else meanwhile.
+                if handle.pending.get().is_some() {
+                    return;
+                }
+                if handle.element.node().is_none() || handle.visible.get().is_none() {
+                    continue;
+                }
+                handle.element.scroll_to_index(index as u32, Percentage(0.), px(0.), false);
+                there = match handle.visible.get() {
+                    Some((first, _)) if first == index => there + 1,
+                    _ => 0,
+                };
+                if there == 3 {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn scroll_now(&self, index: usize, strategy: ScrollStrategy) {
         if self.keys.borrow().as_ref().is_none_or(|keys| index >= keys.len)
             || self.element.node().is_none()

@@ -29,6 +29,7 @@ use async_imap::types::{Fetch, Flag};
 use futures::Stream;
 use peakmail_store::{Copied, IncomingMessage, MessageOrigin, Store};
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::config::{AccountConfig, Auth, Credentials, MAX_SYNC_CONNECTIONS, Security};
@@ -120,8 +121,11 @@ pub struct Arrival {
     /// The sender's name, or their address when they gave no name.
     pub from: String,
     pub subject: String,
-    /// The message itself, for pressing the notification to open.
+    /// The message itself, for pressing the notification to open: the row it
+    /// is in, and what tells it from another message in that row later on.
     pub message: MessageId,
+    pub date: i64,
+    pub rfc_message_id: String,
 }
 
 /// How many arrivals a sync will describe.
@@ -303,7 +307,7 @@ pub async fn sync_account(
     };
 
     let listed = known_inboxes.is_empty();
-    let folders = match listed {
+    let mut folders = match listed {
         // Nothing known yet — a first sync, or an account whose folders have
         // never been listed. Ask, then keep the inboxes if that is all this
         // run wanted.
@@ -338,6 +342,8 @@ pub async fn sync_account(
     // long as the first sync takes.
     register(&store, account_id, &folders);
 
+    let listed_count = folders.len();
+
     // And drop what the server no longer lists. A folder renamed or moved in
     // another client comes back under a new path, and the row for the old one
     // would otherwise sit in the sidebar forever, holding the mail that was
@@ -359,14 +365,26 @@ pub async fn sync_account(
         log::info!("dropped {path}: the server no longer lists it");
     }
 
+    // Gmail says in one answer what every folder holds, and which of them are
+    // as they were left. Those are not opened, which is a dozen questions less
+    // for a server that slows down whoever asks too many.
+    if mode == SyncMode::Everything && is_gmail(&config) && store.pending_count(account_id)? == 0 {
+        match folder_counts(&mut session).await {
+            Ok(counts) => folders.retain(|folder| {
+                !counts.get(&folder.path).is_some_and(|counts| is_as_left(&store, account_id, folder, counts))
+            }),
+            Err(e) => log::warn!("{}: could not ask for the folders' counts: {e:#}", config.email),
+        }
+    }
+
     // Only when there was a listing to report. An inbox check that said
     // "Found 1 folders" would be describing its own shortcut as the account.
     if listed {
-        progress(Progress::FoldersListed { count: folders.len() });
+        progress(Progress::FoldersListed { count: listed_count });
     }
 
     let mut report = SyncReport {
-        folders: folders.len(),
+        folders: listed_count,
         fetched: 0,
         pushed: Default::default(),
         ingested: Vec::new(),
@@ -479,8 +497,8 @@ pub async fn sync_account(
     report.skipped.sort_by(|a, b| a.0.cmp(&b.0));
 
     // Only if it was never handed to a worker — a worker logs its own out.
-    if let Some(mut session) = session {
-        session.logout().await.ok();
+    if let Some(session) = session {
+        hang_up(session).await;
     }
     progress(Progress::Done(report.clone()));
     Ok(report)
@@ -518,6 +536,12 @@ async fn revive(
             false
         }
     }
+}
+
+/// Says goodbye and does not wait for the answer, which a server that is
+/// holding back its answers takes ten seconds over like any other.
+pub(crate) async fn hang_up(mut session: Session) {
+    session.run_command("LOGOUT").await.ok();
 }
 
 /// How many connections to actually open.
@@ -594,6 +618,7 @@ async fn sync_folders(
             &mut session,
             account_id,
             &folder,
+            Depth::Whole,
             config,
             &mut partial.ingested,
             &mut partial.reconciled,
@@ -606,7 +631,7 @@ async fn sync_folders(
         if partial.reconciled > before {
             let _ = reports.try_send(Progress::Changed);
         }
-        if !partial.slowed && session.as_mut().is_throttled() {
+        if session.as_mut().take_throttled() && !partial.slowed {
             partial.slowed = true;
             let _ = reports.try_send(Progress::Slowed { host: config.imap_host.trim().into() });
         }
@@ -649,7 +674,7 @@ async fn sync_folders(
         failed = false;
     }
 
-    session.logout().await.ok();
+    hang_up(session).await;
     partial
 }
 
@@ -663,6 +688,228 @@ pub enum SyncMode {
     /// rather than one per folder — which on a Gmail account is the
     /// difference between a dozen round trips and one.
     Inboxes,
+}
+
+/// What a server says a folder holds, without its being opened.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Counts {
+    messages: u32,
+    unseen: u32,
+    uid_next: u32,
+    uid_validity: u32,
+    modseq: u64,
+}
+
+impl Counts {
+    /// Whether a message came, went or was read since. Not the number of the
+    /// last change, which Gmail counts for the account and not for a folder.
+    fn differ(&self, other: &Counts) -> bool {
+        Counts { modseq: 0, ..*self } != Counts { modseq: 0, ..*other }
+    }
+}
+
+/// What every folder holds, in one question (`LIST-STATUS`, RFC 5819).
+async fn folder_counts(session: &mut Session) -> Result<HashMap<String, Counts>> {
+    use async_imap::imap_proto::{MailboxDatum, Response, Status, StatusAttribute};
+
+    let tag = session
+        .run_command("LIST \"\" \"*\" RETURN (STATUS (MESSAGES UNSEEN UIDNEXT UIDVALIDITY HIGHESTMODSEQ))")
+        .await?;
+    let mut all = HashMap::new();
+    loop {
+        let said = session.read_response().await?.context("the server closed the connection")?;
+        match said.parsed() {
+            Response::Done { tag: done, status, information, .. } if *done == tag => {
+                return match status {
+                    Status::Ok => Ok(all),
+                    _ => bail!("{}", information.as_deref().unwrap_or("the server refused")),
+                };
+            }
+            Response::MailboxData(MailboxDatum::Status { mailbox, status }) => {
+                let mut counts = Counts::default();
+                for attribute in status {
+                    match *attribute {
+                        StatusAttribute::Messages(n) => counts.messages = n,
+                        StatusAttribute::Unseen(n) => counts.unseen = n,
+                        StatusAttribute::UidNext(n) => counts.uid_next = n,
+                        StatusAttribute::UidValidity(n) => counts.uid_validity = n,
+                        StatusAttribute::HighestModSeq(n) => counts.modseq = n,
+                        _ => {}
+                    }
+                }
+                all.insert(mailbox.to_string(), counts);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether a folder here is all that the server's is, so that opening it
+/// would find nothing.
+fn is_as_left(store: &Store, account_id: AccountId, folder: &Folder, counts: &Counts) -> bool {
+    // The drafts here are compared with the folder every time.
+    if folder.role == MailboxRole::Drafts || counts.modseq == 0 {
+        return false;
+    }
+    let left = || -> Result<bool> {
+        let mailbox = store.upsert_mailbox(account_id, &folder.path, folder.role)?;
+        if store.followed_to(mailbox)? != Some(counts.modseq)
+            || !store.unconfirmed_moves(mailbox)?.is_empty()
+            || store.set_uid_validity(mailbox, counts.uid_validity)?
+        {
+            return Ok(false);
+        }
+        store.set_server_total(mailbox, counts.messages)?;
+        store.holds_what_the_server_does(mailbox)
+    };
+    left().unwrap_or(false)
+}
+
+/// What the connection that waits for mail brought in by itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct News {
+    pub fetched: usize,
+    pub reconciled: usize,
+    pub ingested: Vec<MessageId>,
+    /// The server said that it is holding back its answers.
+    pub slowed: bool,
+}
+
+impl News {
+    pub fn is_empty(&self) -> bool {
+        self.fetched == 0 && self.reconciled == 0
+    }
+}
+
+/// Keeps an account's folders up to date over the connection that waits for
+/// mail.
+///
+/// That connection is open, signed in and has the inbox selected, so what came
+/// is here two answers after the server spoke of it. Handed to a sync, it
+/// waited for a connection to be opened, and before that for the sync that was
+/// running, which on a Gmail account that is being slowed down takes minutes.
+pub(crate) struct Follower {
+    store: Store,
+    config: AccountConfig,
+    /// The folders as they were when last looked into.
+    seen: HashMap<String, Counts>,
+    /// The folders the server listed that are not the ones here, once told of.
+    told: Vec<String>,
+}
+
+/// What a look at all of the folders came to.
+pub(crate) struct Around {
+    pub news: News,
+    /// The inbox is not the selected folder any more.
+    pub moved: bool,
+    /// Folders were made, renamed or deleted elsewhere.
+    pub folders_changed: bool,
+}
+
+impl Follower {
+    pub fn new(store: Store, config: AccountConfig) -> Self {
+        Self { store, config, seen: HashMap::new(), told: Vec::new() }
+    }
+
+    fn account(&self) -> Option<AccountId> {
+        let accounts = self.store.accounts().ok()?;
+        accounts.into_iter().find(|a| a.email.eq_ignore_ascii_case(&self.config.email)).map(|a| a.id)
+    }
+
+    /// Selects the inbox and brings what is new in it. None where it was never
+    /// synced: all of it would be new, and that is a sync's work.
+    pub async fn catch_up(
+        &self,
+        session: &mut Session,
+        on_arrival: &mut impl FnMut(Vec<Arrival>, usize),
+    ) -> Result<Option<News>> {
+        let Some(account_id) = self.account() else { return Ok(None) };
+        let inbox = inboxes_of(&self.store, account_id)
+            .into_iter()
+            .find(|folder| folder.path.eq_ignore_ascii_case("INBOX"));
+        let Some(inbox) = inbox else { return Ok(None) };
+        let mailbox = self.store.upsert_mailbox(account_id, &inbox.path, inbox.role)?;
+        if self.store.max_uid(mailbox)? == 0 {
+            return Ok(None);
+        }
+        let mut news = News::default();
+        self.visit(session, account_id, &inbox, &mut news, on_arrival).await?;
+        Ok(Some(news))
+    }
+
+    async fn visit(
+        &self,
+        session: &mut Session,
+        account_id: AccountId,
+        folder: &Folder,
+        news: &mut News,
+        on_arrival: &mut impl FnMut(Vec<Arrival>, usize),
+    ) -> Result<()> {
+        news.fetched += sync_folder(
+            &self.store,
+            session,
+            account_id,
+            folder,
+            Depth::News,
+            &self.config,
+            &mut news.ingested,
+            &mut news.reconciled,
+            &mut |progress| {
+                if let Progress::Arrived { mail, count } = progress {
+                    on_arrival(mail, count);
+                }
+            },
+        )
+        .await?;
+        news.slowed |= session.as_mut().take_throttled();
+        Ok(())
+    }
+
+    /// Asks what every other folder holds, and looks into those where that is
+    /// not what is here.
+    ///
+    /// Only the inbox is waited on. What was sent, filed or thrown away on
+    /// another device was not here until the next full sync, which is when the
+    /// app is next started.
+    pub async fn look_around(&mut self, session: &mut Session) -> Result<Around> {
+        let mut around = Around { news: News::default(), moved: false, folders_changed: false };
+        let Some(account_id) = self.account() else { return Ok(around) };
+        let counts = folder_counts(session).await?;
+        let here: HashMap<String, peakmail_core::Mailbox> = self
+            .store
+            .mailboxes()?
+            .into_iter()
+            .filter(|mailbox| mailbox.account_id == account_id)
+            .map(|mailbox| (mailbox.path.clone(), mailbox))
+            .collect();
+
+        if self.config.folders.is_empty() {
+            let mut other: Vec<String> = counts.keys().filter(|path| !here.contains_key(*path)).cloned().collect();
+            other.extend(here.keys().filter(|path| !counts.contains_key(*path)).cloned());
+            other.sort();
+            around.folders_changed = !other.is_empty() && other != self.told;
+            self.told = other;
+        }
+
+        for (path, now) in counts {
+            let Some(mailbox) = here.get(&path) else { continue };
+            // The first comparison of a folder is a sync's to make.
+            if mailbox.role == MailboxRole::Inbox || self.store.followed_to(mailbox.id)?.is_none() {
+                continue;
+            }
+            let same = match self.seen.get(&path) {
+                Some(before) => !now.differ(before),
+                None => now.messages == mailbox.total && now.unseen == mailbox.unread,
+            };
+            if !same {
+                let folder = Folder { path: path.clone(), role: mailbox.role };
+                around.moved = true;
+                self.visit(session, account_id, &folder, &mut around.news, &mut |_, _| {}).await?;
+            }
+            self.seen.insert(path, now);
+        }
+        Ok(around)
+    }
 }
 
 /// Writes a folder listing into the store.
@@ -1321,6 +1568,16 @@ async fn list_folders(session: &mut Session, config: &AccountConfig) -> Result<V
     Ok(folders)
 }
 
+/// How much of a folder a sync looks into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Depth {
+    /// All of it: older mail not here yet, and a first comparison.
+    Whole,
+    /// What is new, and what changed since it was compared. For the connection
+    /// that waits for mail, which has to be back waiting soon.
+    News,
+}
+
 /// Syncs one folder, returning how many messages were stored.
 #[allow(clippy::too_many_arguments)]
 async fn sync_folder(
@@ -1328,6 +1585,7 @@ async fn sync_folder(
     session: &mut Session,
     account_id: AccountId,
     folder: &Folder,
+    depth: Depth,
     config: &AccountConfig,
     ingested: &mut Vec<MessageId>,
     reconciled: &mut usize,
@@ -1350,16 +1608,23 @@ async fn sync_folder(
         log::warn!("could not record the size of {}: {e:#}", folder.path);
     }
 
+    // Nobody is told of mail that was there before the folder was first looked
+    // into, nor of what is read again because the server renumbered it.
+    let mut announce = folder.role == MailboxRole::Inbox && store.is_known(mailbox_id)?;
+
     // Before anything is read or removed on the strength of a UID. If the
     // server has renumbered this folder, every UID here means something else
     // now, and the fetch below must start from an empty folder rather than
     // reconcile against rows that no longer refer to anything.
     if let Some(validity) = status.uid_validity {
         match store.set_uid_validity(mailbox_id, validity) {
-            Ok(true) => log::info!(
-                "{} was renumbered by the server; its local copy has been cleared",
-                folder.path
-            ),
+            Ok(true) => {
+                announce = false;
+                log::info!(
+                    "{} was renumbered by the server; its local copy has been cleared",
+                    folder.path
+                )
+            }
             Ok(false) => {}
             Err(e) => log::warn!("could not check the UIDVALIDITY of {}: {e:#}", folder.path),
         }
@@ -1402,6 +1667,8 @@ async fn sync_folder(
     let gmail = is_gmail(config);
 
     let mut arrived: Vec<Arrival> = Vec::new();
+    // Not what has been read already, on a phone say, before it came here.
+    let mut unread = 0;
     let mut stored = 0usize;
     for range in ranges {
         let before = stored;
@@ -1412,7 +1679,11 @@ async fn sync_folder(
             if ingested.len() < MAX_INGESTED {
                 ingested.push(copy.id);
             }
-            if folder.role == MailboxRole::Inbox && arrived.len() < MAX_ARRIVALS {
+            if !announce || copy.flags.is_seen() {
+                continue;
+            }
+            unread += 1;
+            if arrived.len() < MAX_ARRIVALS {
                 arrived.push(Arrival {
                     account: config.name.clone(),
                     from: match copy.from.name.trim().is_empty() {
@@ -1421,6 +1692,8 @@ async fn sync_folder(
                     },
                     subject: copy.subject.clone(),
                     message: copy.id,
+                    date: copy.date,
+                    rfc_message_id: copy.rfc_message_id.clone(),
                 });
             }
         }
@@ -1443,12 +1716,16 @@ async fn sync_folder(
             // folders are where mail is filed, not where it lands, and a
             // notification for every message a rule moved is a notification
             // for the filing rather than for the mail.
-            if folder.role == MailboxRole::Inbox {
+            if announce {
                 for ingested in &new {
-                    if arrived.len() >= MAX_ARRIVALS {
-                        break;
-                    }
                     let msg = &batch[ingested.position];
+                    if msg.flags.is_seen() {
+                        continue;
+                    }
+                    unread += 1;
+                    if arrived.len() >= MAX_ARRIVALS {
+                        continue;
+                    }
                     arrived.push(Arrival {
                         account: config.name.clone(),
                         from: match msg.from.name.trim().is_empty() {
@@ -1457,6 +1734,8 @@ async fn sync_folder(
                         },
                         subject: msg.subject.clone(),
                         message: ingested.id,
+                        date: msg.date,
+                        rfc_message_id: msg.rfc_message_id.clone(),
                     });
                 }
             }
@@ -1470,15 +1749,20 @@ async fn sync_folder(
         }
     }
     if !arrived.is_empty() {
-        progress(Progress::Arrived { mail: arrived, count: stored });
+        progress(Progress::Arrived { mail: arrived, count: unread });
     }
 
     // A folder that was first synced under a cap that has since been lifted
     // still has a hole below what it holds. Filled here, on the session
     // already open, and to completion — nothing waits for a button, and the
     // list grows underneath whoever is reading it.
-    if config.initial_limit == 0 {
+    if config.initial_limit == 0 && depth == Depth::Whole {
         stored += fill_backwards(store, session, account_id, mailbox_id, folder, progress).await?;
+    }
+
+    // A first comparison lists the whole folder, and is a sync's to make.
+    if depth == Depth::News && status.highest_modseq.is_some() && store.followed_to(mailbox_id)?.is_none() {
+        return Ok(stored);
     }
 
     // Everything above was about mail that is new here. This is the other
@@ -1495,9 +1779,11 @@ async fn sync_folder(
         Err(e) => log::warn!("could not refresh flags in {}: {e:#}", folder.path),
     }
 
-    match read_headers_again(store, session, account_id, mailbox_id).await {
-        Ok(changed) => *reconciled += changed,
-        Err(e) => log::warn!("could not read misread headers in {} again: {e:#}", folder.path),
+    if depth == Depth::Whole {
+        match read_headers_again(store, session, account_id, mailbox_id).await {
+            Ok(changed) => *reconciled += changed,
+            Err(e) => log::warn!("could not read misread headers in {} again: {e:#}", folder.path),
+        }
     }
 
     settle_drafts(store, mailbox_id, folder, status.uid_next);

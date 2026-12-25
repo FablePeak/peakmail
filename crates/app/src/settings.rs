@@ -96,6 +96,10 @@ pub struct Settings {
     /// arrives. Somebody who never wanted a CRM has a mail client that is
     /// exactly what it was before there was one.
     pub clients: bool,
+    /// Whether senders are shown by their company's logo, which is asked for
+    /// once for each company. Written only once changed, like those below.
+    #[serde(skip_serializing_if = "is_on")]
+    pub sender_logos: bool,
     /// Whether mail that arrives by itself is announced by the system.
     ///
     /// This and the three after it are written only once changed: a file with
@@ -169,6 +173,7 @@ impl Default for Settings {
             follow_ups: false,
             scanning: Vec::new(),
             clients: false,
+            sender_logos: true,
             notify_mail: true,
             notify_updates: true,
             check_updates: true,

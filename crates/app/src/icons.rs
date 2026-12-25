@@ -22,6 +22,8 @@ pub const PERSON: &str = "person";
 /// The sidebar's disclosure triangle, folded and open.
 pub const CHEVRON_RIGHT: &str = "chevron-right";
 pub const CHEVRON_DOWN: &str = "chevron-down";
+pub const EXPAND_ALL: &str = "expand-all";
+pub const COLLAPSE_ALL: &str = "collapse-all";
 
 /// The sidebar's folder marks, one for each role a folder can have, and one
 /// for the unified view above them. See `icons/folder-inbox.svg`.
@@ -126,6 +128,8 @@ const FILES: &[(&str, &str)] = &[
     (UPDATE, include_str!("../icons/update.svg")),
     (CHEVRON_RIGHT, include_str!("../icons/chevron-right.svg")),
     (CHEVRON_DOWN, include_str!("../icons/chevron-down.svg")),
+    (EXPAND_ALL, include_str!("../icons/expand-all.svg")),
+    (COLLAPSE_ALL, include_str!("../icons/collapse-all.svg")),
     (FOLDER_INBOX, include_str!("../icons/folder-inbox.svg")),
     (FOLDER_SENT, include_str!("../icons/folder-sent.svg")),
     (FOLDER_DRAFTS, include_str!("../icons/folder-drafts.svg")),

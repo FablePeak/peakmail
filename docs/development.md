@@ -155,11 +155,21 @@ page cache.
 
 ## Rendering HTML mail
 
-There is no embedded browser. HTML is parsed into a flat list of blocks —
-headings, paragraphs, quotes, lists, code, rules, images, tables — and laid out
-with the same text system as the rest of the window. A paragraph becomes one
-piece of text with styled runs, which is what makes wrapping work and long
-messages cheap to scroll.
+There is no embedded browser. `crates/core/src/page` reads a letter the way a
+browser would, as far as mail uses one: `dom.rs` makes the tree, `css.rs` reads
+its style sheets, `style.rs` works out what each element looks like, and
+`build.rs` turns that into boxes, texts, pictures, lines and grids for one
+width. The app's `page_view.rs` makes those with the same native views and the
+same text system as the rest of the window. A paragraph is one piece of text
+with styled runs, which is what makes wrapping work and long messages cheap to
+scroll. Nothing in a letter can run.
+
+Widths, columns, tables, padding, borders, rounded corners, backgrounds,
+buttons and media queries for narrow screens are kept. What is not: positioned
+layers, animations, forms, fonts to download, and SVG inside the letter.
+
+What is quoted, written as plain text, or taken apart for search and replies
+goes through the older reader in `html.rs`, which gives a flat list of blocks.
 
 The HTML part is what you see. Mail carries both bodies and the plain one is a
 lossy transcription of the other, usually automated, with the links torn out.
@@ -205,22 +215,13 @@ a layout row of short cells reads as one line, because those cells sat side by
 side: stacking them turns a band of stats into a column and a chart's day axis
 into seven paragraphs each saying one letter.
 
-**The sender's colours are kept, and adapted.** A green `RESOLVED` badge, a red
-error count, monospace on a service name — those carry meaning, and dropping
-them leaves a message that is structurally right and says nothing. But mail is
-designed against the sender's own background: `#5c554c` is a legible muted grey
-on near-black and invisible on white. So the parser keeps colours raw and the
-reader adapts them, moving only lightness until the colour clears the WCAG AA
-ratio against the surface it landed on, and falling back to the theme's own
-text when a colour cannot get there.
-
-A colour the sender put on a fill of their own is judged against that fill and
-against a much lower bar, because the pair was chosen together: white on a
-green badge is what every status page looks like and it does not clear AA.
-Translucent fills — `rgba(74,168,101,0.15)` is how mail tints a badge — are
-blended over this window's background rather than painted opaque, so a tint
-stays a tint. What is still dropped is presentation that carries no meaning:
-page backgrounds, fixed widths, and fonts nobody has.
+**The sender's colours are kept, and turned over in a dark theme.** In the light
+theme a letter is on white, in the colours it was sent in. In a dark one what
+is white or nearly so becomes the window's own background, dark words become
+light, and a colour that says something keeps its hue: a green `RESOLVED` badge
+stays green, a brand's blue button stays blue. Every pair is then judged by its
+contrast, which must not be less than the sender's readers had, up to the WCAG
+AA ratio. A dark logo with nothing behind it is put on a light plate.
 
 **Images arrive two ways, and the difference is the whole design.** An image
 attached to the message is already on disk, so it is decoded when the message
@@ -241,14 +242,23 @@ A blocked image draws a compact placeholder when it has alt text worth reading,
 and nothing at all when it does not — a sliced banner is forty unnamed images,
 and forty identical boxes are worse than the gap they would leave.
 
-SVG is deliberately not rendered: it is a document format with scripting and
-remote references, and displaying one from a stranger is a different decision
-than displaying a bitmap.
+SVG in a letter is deliberately not rendered: it is a document format with
+scripting and remote references, and displaying one from a stranger is a
+different decision than displaying a bitmap.
 
-This is still a real trade. Marketing mail loses its precise layout. In
-exchange, opening a message is instant, mail looks like it belongs in the
-window instead of like a web page bolted into it, nothing phones home
+The trade is that a letter made for one particular browser can differ in small
+things. In exchange, opening a message is instant, nothing in it phones home
 unasked, and there is no engine that can execute what a stranger sent you.
+
+**Senders' logos** are the one thing asked for without a click, and never from
+the letter. `crates/net/src/logo.rs` looks up the logo a company publishes for
+mail (BIMI, a DNS record) and, failing that, its website's icon, and only for a
+domain whose own policy (DMARC) has mail in its name that is not from it
+quarantined or refused. It asks once for a company, not for a message, says nothing about the
+reader, and keeps the answer beside the mailbox for weeks. Freemail addresses and
+Junk are never asked about. **Settings → General → Reading → Sender logos** turns
+it off. A published logo is an SVG: it is drawn to a bitmap once, by a renderer
+that runs no scripts and loads nothing.
 
 ## Extensions
 

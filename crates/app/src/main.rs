@@ -53,10 +53,12 @@ mod instance;
 mod instance;
 mod keys;
 mod links;
+mod logos;
 mod message_list;
 mod message_rows;
 mod menus;
 mod message_view;
+mod page_view;
 mod palette;
 mod perf;
 mod folds;
@@ -77,6 +79,7 @@ mod sync_flow;
 mod text_area;
 mod text_input;
 mod theme;
+mod thread_folds;
 mod unsubscribe;
 mod ui;
 // Most of it is how a Mac replaces itself, and on Windows only its tests use it.
@@ -377,7 +380,7 @@ fn main() -> Result<()> {
         AppSource::Rust(Root::of::<PeakMail>()),
         AppOptions {
             title: "PeakMail".into(),
-            app_id: frame::APP_ID.into(),
+            app_id: if named { frame::OTHER_APP_ID } else { frame::APP_ID }.into(),
             size: (1280, 820),
             icon,
             ..Default::default()
@@ -601,7 +604,7 @@ fn run(start: Start, cx: &mut App) {
                 let _ = cx.update(|cx| mailbox.update(cx, |_, window, _| window.activate_window()));
                 match notify::pressed(&pressed) {
                     notify::Opens::Message(message) => {
-                        workspace.update(cx, |workspace, cx| workspace.open_notified(message, cx));
+                        workspace.update(cx, |workspace, cx| workspace.open_notified(&message, cx));
                     }
                     notify::Opens::Updates => {
                         let _ = cx.update(|cx| {

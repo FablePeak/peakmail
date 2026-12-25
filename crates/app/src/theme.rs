@@ -43,10 +43,8 @@ pub struct Theme {
     ///
     /// Carried rather than re-derived from a luminance comparison, because a
     /// palette knows its own polarity and a comparison only guesses at it.
-    /// Nothing in the window branches on it today — the theme thumbnails were
-    /// the last thing that did — but the tests hold every theme to the rules
-    /// for its own polarity, and that is what says which rules apply.
-    #[allow(dead_code)]
+    /// It says whether a letter made for white paper is turned over, and the
+    /// tests hold every theme to the rules for its own polarity.
     pub is_light: bool,
 
     /// The window's base surface: the reading pane and message list.
@@ -528,14 +526,19 @@ pub fn readable_on_fill(color: html::Rgba, fill: Hsla) -> Hsla {
 }
 
 fn adjusted(color: html::Rgba, on: Hsla, target: f32) -> Hsla {
-    let mut adapted: Hsla = Rgba {
+    let own: Hsla = Rgba {
         r: color.r as f32 / 255.,
         g: color.g as f32 / 255.,
         b: color.b as f32 / 255.,
         a: 1.,
     }
     .into();
+    apart(own, on, target)
+}
 
+/// `color`, lighter or darker as far as it takes to have that much contrast
+/// with what it is on.
+pub fn apart(mut adapted: Hsla, on: Hsla, target: f32) -> Hsla {
     if contrast(adapted, on) >= target {
         return adapted;
     }

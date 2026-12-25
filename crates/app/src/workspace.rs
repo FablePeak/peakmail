@@ -22,9 +22,10 @@ use crate::ui::{
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollStrategy, SharedString,
     Hsla, Subscription, Task, Window, app_signal, div, pane, panes, px,
 };
-use peakmail_core::{folder_name, Account, Envelope, Flags, Mailbox, MailboxId, MailboxRole, MessageId, html};
+use peakmail_core::{folder_name, Account, Envelope, Flags, Mailbox, MailboxId, MailboxRole, MessageId, ThreadId, html};
 use anyhow::Context as _;
 use peakmail_net::{Config, Progress, SyncMode};
+use peakmail_store::changes::{ListChanges, ListMark};
 use peakmail_store::{Query, Scope, Store, search::Search};
 
 use crate::{
@@ -233,6 +234,9 @@ pub struct OpenMessage {
     pub envelope: Envelope,
     pub body: peakmail_core::Body,
     pub blocks: Vec<html::Block>,
+    /// The letter as its sender laid it out, when it is the HTML that is
+    /// read. Then there are no blocks.
+    pub page: Option<peakmail_core::page::Page>,
     /// Which of the two bodies these blocks came from.
     pub source: html::Source,
     /// Images that arrived with the message, decoded once when it opened.
@@ -286,9 +290,16 @@ impl OpenMessage {
         // What was actually used, not what was asked for: the reader labels
         // this, and a message with only one body ignores the preference.
         let source = html::effective_source(&body.plain, &body.html, requested);
-        let blocks = html::body_to_blocks(&body.plain, &body.html, source);
-        let embedded = Embedded::build(&body, &blocks);
-        Self { envelope, body, blocks, source, embedded, stored_attachments }
+        let page = match source {
+            html::Source::Rich => peakmail_core::page::page(&body.html),
+            html::Source::Plain => None,
+        };
+        let blocks = match page {
+            Some(_) => Vec::new(),
+            None => html::body_to_blocks(&body.plain, &body.html, source),
+        };
+        let embedded = Embedded::build(&body, &blocks, page.as_ref());
+        Self { envelope, body, blocks, page, source, embedded, stored_attachments }
     }
 
     /// Whether offering the other body would show anything different.
@@ -298,7 +309,10 @@ impl OpenMessage {
 
     /// Remote images this message wants, which is what the load bar counts.
     pub fn remote_images(&self) -> Vec<String> {
-        crate::images::remote_urls(&self.blocks)
+        match &self.page {
+            Some(page) => page.remote_images(),
+            None => crate::images::remote_urls(&self.blocks),
+        }
     }
 }
 
@@ -392,6 +406,11 @@ pub struct Workspace {
     /// not swap what you are reading, and mail arriving before you have
     /// chosen anything must not drag the cursor down the list away from it.
     pub(crate) chosen: Option<MessageId>,
+    /// A message to be shown as soon as the list has its row: a notification
+    /// about it was pressed. Until then nothing else is opened in its place.
+    pub(crate) revealing: Option<MessageId>,
+    /// The message a conversation is to open at, rather than at its oldest.
+    pub(crate) thread_at: std::cell::Cell<Option<MessageId>>,
     /// Rows explicitly marked beyond the cursor.
     ///
     /// Empty is the common case and means "just the cursor's message", so
@@ -410,9 +429,9 @@ pub struct Workspace {
     /// The reader's conversation view, to move it from outside. See
     /// `render_reader`.
     pub(crate) reader_list: ListHandle,
-    /// Which conversation `reader_list` was last reset for: the message
-    /// opened, and how many there were.
-    pub(crate) reader_list_key: std::cell::Cell<Option<(MessageId, usize)>>,
+    /// Another conversation is up, which `reader_list` has yet to start at.
+    pub(crate) reader_list_new: std::cell::Cell<bool>,
+    pub(crate) thread_folds: crate::thread_folds::ThreadFolds,
 
     pub open: Option<OpenMessage>,
     /// When set, the reader shows every message in the conversation.
@@ -424,6 +443,8 @@ pub struct Workspace {
     pub body_source: html::Source,
     /// Decoded remote images and the consent to fetch them.
     pub images: ImageStore,
+    /// The logos of the companies mail comes from.
+    pub(crate) logos: crate::logos::Logos,
 
     /// The draft being written, kept across closes so escape hides rather
     /// than destroys it.
@@ -537,6 +558,12 @@ pub struct Workspace {
     /// asking for something else is a new list, which `reload` shows a first
     /// page of before the rest.
     landed_query: Option<Listing>,
+    /// When the rows on screen were read, if what changed since is enough to
+    /// bring them up to date. See [`Store::list_changes`].
+    list_mark: Option<ListMark>,
+    /// Conversations whose rows were changed here before the store was. They
+    /// are read again whatever the store says, which may have refused.
+    recheck: HashSet<ThreadId>,
     /// Where the rows on screen are from. Another folder's stay up until those
     /// of the one just opened are read, and nothing may be done to them then.
     rows_of: Option<Scope>,
@@ -601,12 +628,6 @@ pub struct Workspace {
     /// The pending "this has been read". Replaced whenever the reader changes
     /// message, which is what cancels it.
     mark_read_task: Option<Task<()>>,
-    /// Whether the sync now running was asked for by a person.
-    ///
-    /// The difference decides whether mail arriving is news: a sync you
-    /// pressed and watched finish does not need a banner telling you what you
-    /// were looking at, and one that ran because the server spoke does.
-    pub(crate) asked_for_sync: bool,
     /// The debounced send of queued changes. Replacing it cancels the one it
     /// replaces, which is the whole debounce: archiving forty messages one
     /// keystroke at a time is one connection, not forty.
@@ -677,6 +698,10 @@ impl Workspace {
             this.search_text = event.0.to_string();
             this.selected = 0;
             this.chosen = None;
+            // Emptied to show a message, it still leads there.
+            if !this.search_text.is_empty() {
+                this.revealing = None;
+            }
             this.search_pause = None;
             match only_begun(&this.search_text) {
                 true => {
@@ -741,6 +766,8 @@ impl Workspace {
             envelopes: MessageRows::default(),
             selected: 0,
             chosen: None,
+            revealing: None,
+            thread_at: Default::default(),
             marked: Default::default(),
             ordered_marks: std::cell::OnceCell::new(),
             marked_summary: std::cell::OnceCell::new(),
@@ -749,7 +776,8 @@ impl Workspace {
             anchor: None,
             list_scroll: ListHandle::new(),
             reader_list: ListHandle::new(),
-            reader_list_key: std::cell::Cell::new(None),
+            reader_list_new: Default::default(),
+            thread_folds: Default::default(),
             open: None,
             thread_view: false,
             thread: Vec::new(),
@@ -762,6 +790,7 @@ impl Workspace {
                 store.set_domains(settings.image_domains.clone());
                 store
             },
+            logos: Default::default(),
             composers: Vec::new(),
             restored_draft: None,
             drafts: Default::default(),
@@ -800,6 +829,8 @@ impl Workspace {
             list_queries: QueryWorker::new(),
             list_reader,
             landed_query: None,
+            list_mark: None,
+            recheck: Default::default(),
             rows_of: None,
             writing: 0,
             written: 0,
@@ -820,7 +851,6 @@ impl Workspace {
             sync_again: false,
             account_problems: HashMap::new(),
             mark_read_task: None,
-            asked_for_sync: false,
             push_task: None,
             syncing: false,
             demo,
@@ -1189,6 +1219,16 @@ impl Workspace {
             && self.sort != SortOrder::Oldest
             && sort_now.is_none()
             && !counting;
+        // The list on screen, and nothing about it but its messages can have
+        // changed: only those conversations are read.
+        let changes_since = self.list_mark.filter(|_| {
+            self.landed_query.as_ref() == Some(&asked)
+                && self.sort == SortOrder::Newest
+                && sort_now.is_none()
+                && !counting
+                && self.envelopes.len() < LIST_LIMIT
+        });
+        let recheck = changes_since.map(|_| self.recheck.clone()).unwrap_or_default();
         let (page_tx, page_rx) = smol::channel::bounded::<Vec<Envelope>>(1);
 
         // Queued here, not from inside the task below: that task first runs
@@ -1205,6 +1245,11 @@ impl Workspace {
             reader.interrupt();
         }
         let query = self.list_queries.run(move || {
+            if let Some(since) = changes_since
+                && let Some(changes) = store.list_changes(scope, &query, grouped, since, &recheck)?
+            {
+                return anyhow::Ok(Reading::Changes(changes));
+            }
             if page_first {
                 let page = match (&reader, grouped) {
                     (Some(reader), true) => reader.conversations_page(scope, &query, FIRST_PAGE),
@@ -1219,6 +1264,8 @@ impl Workspace {
                     anyhow::bail!("superseded");
                 }
             }
+            // Before it is read, so that nothing falls in between.
+            let mark = sort_now.is_none().then(|| store.mark_list()).transpose()?;
             let mut envelopes = match (&reader, grouped) {
                 (Some(reader), true) => reader.conversations(scope, &query, LIST_LIMIT),
                 (Some(reader), false) => reader.envelopes(scope, &query, LIST_LIMIT),
@@ -1237,7 +1284,7 @@ impl Workspace {
                 anyhow::bail!("superseded");
             }
             let to_count = counting.then(|| envelopes.clone());
-            anyhow::Ok((MessageRows::from(envelopes), counts, to_count))
+            anyhow::Ok(Reading::Whole { rows: envelopes.into(), counts, to_count, mark })
         });
 
         self.reload_task = Some(cx.spawn(async move |this, cx| {
@@ -1255,7 +1302,9 @@ impl Workspace {
                     this.selected = this.chosen
                         .and_then(|id| row_for(&this.envelopes, id))
                         .unwrap_or(0);
-                    this.sync_open_message(Showing::Landed, cx);
+                    if this.revealing.is_none() {
+                        this.sync_open_message(Showing::Landed, cx);
+                    }
                     cx.notify();
                     true
                 });
@@ -1286,31 +1335,52 @@ impl Workspace {
                 }
                 this.list_landed = true;
                 this.rows_of = Some(scope);
+                let revealing = this.revealing.take();
+                let mut why = Showing::Landed;
 
                 match result {
-                    Ok((envelopes, counts, later)) => {
-                        this.perf.record_query(elapsed, envelopes.len());
-                        this.replace_rows(envelopes, cx);
-                        this.landed_query = Some(asked);
-                        // Counts still to come keep the last ones up until
-                        // they land, so a reload after new mail does not
-                        // empty the chips for a moment.
-                        match later {
-                            Some(later) => to_count = Some(later),
-                            None => this.label_counts = counts,
+                    Ok(reading) => {
+                        match reading {
+                            Reading::Changes(changes) => {
+                                this.perf.record_query(elapsed, changes.rows.len());
+                                this.envelopes.patch(&changes.threads, changes.rows);
+                                this.rows_changed();
+                                this.list_mark = Some(changes.mark);
+                            }
+                            Reading::Whole { rows, counts, to_count: later, mark } => {
+                                this.perf.record_query(elapsed, rows.len());
+                                this.replace_rows(rows, cx);
+                                this.landed_query = Some(asked);
+                                this.list_mark = mark;
+                                // Counts still to come keep the last ones up
+                                // until they land, so a reload after new mail
+                                // does not empty the chips for a moment.
+                                match later {
+                                    Some(later) => to_count = Some(later),
+                                    None => this.label_counts = counts,
+                                }
+                                if this.sort == SortOrder::Oldest {
+                                    this.envelopes.reverse();
+                                }
+                            }
                         }
-                        if this.sort == SortOrder::Oldest {
-                            this.envelopes.reverse();
-                        }
+                        this.recheck.clear();
 
                         // Keep the cursor on the chosen message where the new
                         // list still has it, so marking something read does
                         // not jump the selection somewhere else. Where nothing
                         // was chosen — at launch, after a filter change — the
                         // top is where it belongs.
-                        this.selected = this.chosen
-                            .and_then(|id| row_for(&this.envelopes, id))
-                            .unwrap_or(0);
+                        let shown = revealing
+                            .or(this.chosen)
+                            .and_then(|id| row_for(&this.envelopes, id));
+                        this.selected = shown.unwrap_or(0);
+                        if let (Some(at), Some(_)) = (shown, revealing) {
+                            this.chosen = this.envelopes.get(at).map(|e| e.id);
+                            this.scroll_to_message(at, ScrollStrategy::Center);
+                            // Asked for by name, so it is being read.
+                            why = Showing::Chosen;
+                        }
                         this.status = this.status_after_reload.take().unwrap_or_default();
                     }
                     Err(e) => {
@@ -1323,7 +1393,7 @@ impl Workspace {
                 // exists for. A reload is the list changing underneath the
                 // cursor — a background sync fetching mail, most often — and
                 // the message that ends up under it was chosen by nobody.
-                this.sync_open_message(Showing::Landed, cx);
+                this.sync_open_message(why, cx);
                 // What the rows should carry, worked out in the background
                 // against a cache. Costs nothing at all when nothing is
                 // installed, and nothing after the first pass over a page.
@@ -1360,6 +1430,7 @@ impl Workspace {
 
     fn replace_rows(&mut self, rows: MessageRows, cx: &mut Context<Self>) {
         let old = std::mem::replace(&mut self.envelopes, rows);
+        self.list_mark = None;
         self.rows_changed();
         // Freeing the strings of an entire mailbox on the UI thread can
         // stall the first scroll after a search or background refresh.
@@ -1635,6 +1706,10 @@ impl Workspace {
                 let (primary, others) = loaded;
                 this.open = Some(primary);
                 this.thread = others;
+                let messages = this.thread.iter().map(|m| (m.envelope.id, !m.envelope.flags.is_seen()));
+                if this.thread_folds.show(messages, this.thread_at.get()) {
+                    this.reader_list_new.set(true);
+                }
                 this.load_open_priority(cx);
 
                 // The preference can be toggled while a body is in flight, and
@@ -1673,6 +1748,8 @@ impl Workspace {
         let previous = self.selected_envelope().map(|e| e.id);
         self.selected = index.min(self.envelopes.len() - 1);
         self.chosen = self.selected_envelope().map(|e| e.id);
+        self.revealing = None;
+        self.thread_at.set(None);
         // Moving without a modifier collapses the selection: the alternative
         // is a set that silently outlives the intent that built it.
         let was_multi_select = self.is_multi_select();
@@ -1761,6 +1838,8 @@ impl Workspace {
         self.label_counts.clear();
         self.selected = 0;
         self.chosen = None;
+        self.revealing = None;
+        self.thread_at.set(None);
         self.clear_marks();
         self.open = None;
         self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -1804,6 +1883,7 @@ impl Workspace {
         let change = |flags: Flags| Flags((flags.0 | set) & !clear);
         let seen_changes = (set | clear) & Flags::SEEN != 0;
         if let Some(envelope) = self.envelopes.by_id_mut(id) {
+            self.recheck.insert(envelope.thread_id);
             let was = unread_in(envelope);
             let flags = change(envelope.flags);
             envelope.flags = flags;
@@ -1823,6 +1903,10 @@ impl Workspace {
         }
         if let Some(open) = self.open.as_mut().filter(|o| o.envelope.id == id) {
             open.envelope.flags = change(open.envelope.flags);
+        }
+        // Its card in the conversation is a copy of its own.
+        if let Some(card) = self.thread.iter_mut().find(|m| m.envelope.id == id) {
+            card.envelope.flags = change(card.envelope.flags);
         }
     }
 
@@ -1910,7 +1994,9 @@ impl Workspace {
             self.marked = self.envelopes.all_marks();
         }
         let Some((first_removed, mut removed)) = removed else { return Vec::new() };
+        self.recheck.extend(removed.iter().take(FIRST_PAGE).map(|row| row.thread_id));
         if removed.len() > FIRST_PAGE {
+            self.list_mark = None;
             let many = std::mem::take(&mut removed);
             cx.background_executor().spawn(async move { drop(many) }).detach();
         }
@@ -2210,6 +2296,22 @@ impl Workspace {
         self.toggle_flag_on_selected(cx);
     }
 
+    /// The flag on a card of a conversation: that message's, where it is not
+    /// the one the row stands for.
+    pub(crate) fn toggle_flag_on_card(&mut self, id: MessageId, cx: &mut Context<Self>) {
+        let selected = self.selected_envelope().is_none_or(|e| e.id == id);
+        let card = self.thread.iter().find(|m| m.envelope.id == id);
+        let Some(card) = card.filter(|_| !selected) else {
+            return self.toggle_flag_on_selected(cx);
+        };
+        let (set, clear) = match card.envelope.flags.is_flagged() {
+            true => (0, Flags::FLAGGED),
+            false => (Flags::FLAGGED, 0),
+        };
+        self.update_flags(id, &[id], set, clear, cx);
+        cx.notify_panes(OPEN_MESSAGE);
+    }
+
     pub fn toggle_flag_on_selected(&mut self, cx: &mut Context<Self>) {
         self.toggle_flag_across_selection(Flags::FLAGGED, cx);
     }
@@ -2465,6 +2567,7 @@ impl Workspace {
         // reload corrects.
         for (index, target) in staying {
             self.envelopes.set_mailbox(index, target);
+            self.recheck.insert(self.envelopes[index].thread_id);
         }
         let listing = self.landed_query.clone();
         let rows = self.remove_messages(&leaving, land, cx);
@@ -2655,6 +2758,7 @@ impl Workspace {
         for &(id, home) in moves {
             if let Some(row) = self.envelopes.by_id_mut(id) {
                 row.mailbox_id = home;
+                self.recheck.insert(row.thread_id);
                 if !scope_holds(listed, search.as_ref(), &self.mailboxes, home) {
                     leaving.push(id);
                 }
@@ -2667,6 +2771,7 @@ impl Workspace {
         if listing != now || self.landed_query.as_ref() != Some(&now) {
             return;
         }
+        self.recheck.extend(rows.iter().map(|row| row.thread_id));
         self.envelopes.put_back(rows);
         self.rows_changed();
         self.selected = self.chosen.and_then(|id| row_for(&self.envelopes, id)).unwrap_or(0);
@@ -2759,6 +2864,7 @@ impl Workspace {
         // other folders too.
         let mailboxes = &self.mailboxes;
         self.envelopes.mark_read(|e| scope_holds(scope, None, mailboxes, e.mailbox_id));
+        self.list_mark = None;
         self.row_revision += 1;
         let read: Vec<bool> =
             mailboxes.iter().map(|m| scope_holds(scope, None, mailboxes, m.id)).collect();
@@ -3325,11 +3431,12 @@ impl Workspace {
 
     /// Shows the message a pressed notification was about.
     #[cfg(windows)]
-    pub(crate) fn open_notified(&mut self, message: MessageId, cx: &mut Context<Self>) {
-        // Gone by now is an ordinary thing for it to be: the window coming
-        // forward is all there is to do.
-        if let Ok(Some(envelope)) = self.store.envelope(message) {
-            self.reveal_message(&envelope, cx);
+    pub(crate) fn open_notified(&mut self, about: &crate::notify::Notified, cx: &mut Context<Self>) {
+        match self.store.notified(about.id, about.date, &about.rfc_message_id) {
+            Ok(Some(envelope)) => self.reveal_message(&envelope, cx),
+            // Said, or the message that happens to be open would pass for it.
+            Ok(None) => self.say(tr("That message is no longer here"), cx),
+            Err(e) => log::warn!("could not look for the message of a notification: {e:#}"),
         }
     }
 
@@ -3523,6 +3630,7 @@ impl Workspace {
     /// Turns one flag bit on, in the row on screen and in the store.
     fn set_flag(&mut self, id: MessageId, bit: u32, cx: &mut Context<Self>) {
         let Some(envelope) = self.envelopes.by_id_mut(id) else { return };
+        self.recheck.insert(envelope.thread_id);
         let flags = envelope.flags.with(bit, true);
         envelope.flags = flags;
         cx.touch_rows([id.0 as u64]);
@@ -4882,14 +4990,11 @@ impl Workspace {
 
     /// Everything: the folder list, and every folder in it.
     fn sync(&mut self, _: &Sync, _: &mut Window, cx: &mut Context<Self>) {
-        // Pressed, so the result is being watched and needs no banner.
-        self.asked_for_sync = true;
         self.start_sync(SyncMode::Everything, cx);
     }
 
     /// Just the inboxes, which is what "is there anything new" means.
     fn get_new_mail(&mut self, _: &GetNewMail, _: &mut Window, cx: &mut Context<Self>) {
-        self.asked_for_sync = true;
         self.start_sync(SyncMode::Inboxes, cx);
     }
 
@@ -4918,6 +5023,8 @@ impl Workspace {
             // By address, which is what a sync is asked for by: an account's
             // name is a label and two accounts may share one.
             let name = account_key(&account.email);
+            let host = account.imap_host.clone();
+            let store = self.store.clone();
             let (tx, rx) = smol::channel::unbounded::<peakmail_net::WatchEvent>();
 
             self.watch_tasks.push(cx.spawn(async move |this, cx| {
@@ -4925,6 +5032,7 @@ impl Workspace {
                 let watcher = cx.background_executor().spawn(async move {
                     peakmail_net::watch(
                         account,
+                        store,
                         move |event| {
                             // Unbounded, so this only fails once the receiver
                             // is gone — which is the app shutting down.
@@ -4939,7 +5047,7 @@ impl Workspace {
                 });
 
                 while let Ok(event) = rx.recv().await {
-                    let handled = this.update(cx, |this, cx| this.watch_event(&name, event, cx));
+                    let handled = this.update(cx, |this, cx| this.watch_event(&name, &host, event, cx));
                     if handled.is_err() {
                         break;
                     }
@@ -4953,7 +5061,7 @@ impl Workspace {
     }
 
     /// What to do about something a watcher said.
-    fn watch_event(&mut self, account: &str, event: peakmail_net::WatchEvent, cx: &mut Context<Self>) {
+    fn watch_event(&mut self, account: &str, host: &str, event: peakmail_net::WatchEvent, cx: &mut Context<Self>) {
         use peakmail_net::WatchEvent;
 
         match event {
@@ -4966,6 +5074,32 @@ impl Workspace {
                 }
             }
             WatchEvent::Polling => {}
+
+            // Here already, and announced before the rest is looked into.
+            WatchEvent::Arrived { mail, count } => {
+                if self.settings.notify_mail {
+                    crate::notify::post(&crate::notify::banners(&mail, count));
+                }
+                self.refresh_folders_async(cx);
+                self.reload(cx);
+            }
+            WatchEvent::Caught(news) => {
+                let slowed = self.account_problems.get(account).is_some_and(|problem| problem.slowed);
+                if news.slowed {
+                    self.account_problems.insert(account.to_string(), AccountProblem::slowed(host.to_string()));
+                } else if slowed {
+                    self.account_problems.remove(account);
+                }
+                if news.slowed != slowed {
+                    cx.notify();
+                }
+                if !news.is_empty() {
+                    self.refresh_folders_async(cx);
+                    self.reload(cx);
+                    self.mail_came(news.ingested, cx);
+                }
+            }
+            WatchEvent::FoldersChanged => self.sync_everything_soon(cx),
 
             WatchEvent::Changed => self.sync_soon(account.to_string(), cx),
 
@@ -4991,6 +5125,23 @@ impl Workspace {
                 cx.notify();
             }
         }
+    }
+
+    /// What follows once mail, or word of what was done to it elsewhere, is
+    /// here: everything besides the list and the folders that is made of it.
+    fn mail_came(&mut self, ingested: Vec<MessageId>, cx: &mut Context<Self>) {
+        // Some may have been begun, sent or discarded elsewhere.
+        self.refresh_drafts(cx);
+        // The people index grew in the same transactions as the mail.
+        crate::clients::mail_changed(cx);
+        // Rules run whether or not the sync was asked for: an extension that
+        // classifies mail should classify the mail that arrived while you were
+        // watching it arrive.
+        self.extensions_on_messages(ingested, cx);
+        // And the Priority sort, on whatever came in, and the reminders, some
+        // of which it may have answered.
+        self.sort_new_mail(cx);
+        self.check_follow_ups(cx);
     }
 
     /// Syncs an account's inbox shortly, once, however many times this is
@@ -5034,7 +5185,6 @@ impl Workspace {
             self.sync_again = true;
             return;
         }
-        self.asked_for_sync = true;
         self.start_sync(SyncMode::Everything, cx);
     }
 
@@ -5349,9 +5499,12 @@ impl Workspace {
                         // Whether the server refused the login is decided
                         // here, while the error still has its type; past this
                         // it is a sentence.
-                        let result = result.map_err(|e| SyncFailure {
-                            refused: peakmail_net::is_login_refused(&e),
-                            message: format!("{name}: {e:#}"),
+                        let result = result.map_err(|e| {
+                            log::warn!("sync failed: {e:#}");
+                            SyncFailure {
+                                refused: peakmail_net::is_login_refused(&e),
+                                message: format!("{name}: {e:#}"),
+                            }
                         });
                         (key, result)
                     })
@@ -5404,10 +5557,9 @@ impl Workspace {
                         this.account_problems.insert(key, AccountProblem::slowed(host));
                         cx.notify();
                     }
-                    // Only for mail that turned up on its own. A sync somebody
-                    // asked for and is watching does not need a banner telling
-                    // them what they are looking at.
-                    if !this.asked_for_sync && this.settings.notify_mail {
+                    // Whoever asked for the sync, too: a long one was silent
+                    // about everything that arrived until it was over.
+                    if this.settings.notify_mail {
                         crate::notify::post(&update.banners);
                     }
 
@@ -5538,24 +5690,10 @@ impl Workspace {
 
                 this.refresh_folders_async(cx);
                 this.reload(cx);
-                // Some may have been begun, sent or discarded elsewhere.
-                this.refresh_drafts(cx);
-                // The people index grew in the same transactions as the mail.
-                crate::clients::mail_changed(cx);
                 // Accounts can be added and removed while the app is running,
                 // and the watchers have to follow.
                 this.start_watching(cx);
-
-                // Rules run whether or not the sync was asked for: an
-                // extension that classifies mail should classify the mail that
-                // arrived while you were watching it arrive.
-                this.extensions_on_messages(ingested, cx);
-                // And the Priority sort, on whatever came in, and the
-                // reminders, some of which it may have answered.
-                this.sort_new_mail(cx);
-                this.check_follow_ups(cx);
-
-                this.asked_for_sync = false;
+                this.mail_came(ingested, cx);
 
                 // Whatever the watchers asked for while this ran.
                 this.run_pending_syncs(cx);
@@ -5669,6 +5807,19 @@ fn mark_from_internet(path: &std::path::Path) {
     if let Err(e) = std::fs::write(&stream, "[ZoneTransfer]\r\nZoneId=3\r\n") {
         log::warn!("could not mark {} as downloaded: {e}", path.display());
     }
+}
+
+/// What reading the list came to.
+enum Reading {
+    Whole {
+        rows: MessageRows,
+        counts: Vec<(String, usize)>,
+        /// The rows again, for counting what filters they fall under.
+        to_count: Option<Vec<Envelope>>,
+        mark: Option<ListMark>,
+    },
+    /// The one on screen still stands, but for these.
+    Changes(ListChanges),
 }
 
 /// How many rows a new list shows before the rest of it has been read. More
@@ -5835,7 +5986,6 @@ pub(crate) fn sanitize_filename(name: &str) -> String {
     if device { format!("_{cleaned}") } else { cleaned.to_string() }
 }
 
-/// One step of a sync, on its way from the worker to the UI.
 /// An account that failed to sync, as the worker that ran it saw it.
 #[derive(Debug, Clone)]
 struct SyncFailure {
@@ -6697,7 +6847,7 @@ impl Workspace {
 }
 
 /// The parts that show which message is open and what is known about it.
-const OPEN_MESSAGE: u32 = panes::TOP
+pub(crate) const OPEN_MESSAGE: u32 = panes::TOP
     | panes::COMMAND
     | panes::READER
     | panes::STATUS
@@ -6898,6 +7048,41 @@ mod tests {
             size: 0,
             group: None,
         }
+    }
+
+    #[test]
+    fn changes_go_into_the_list_where_they_belong() {
+        let dated = |id: i64, date: i64| Envelope { date, ..envelope(id, 1, 1) };
+        let list = || super::MessageRows::from(vec![dated(1, 90), dated(2, 80), dated(3, 70), dated(4, 60)]);
+        let ids = |rows: &super::MessageRows| rows.iter().map(|e| e.id.0).collect::<Vec<_>>();
+        let thread = |ids: &[i64]| ids.iter().map(|&id| peakmail_core::ThreadId(id)).collect::<Vec<_>>();
+        let check = |rows: &super::MessageRows| {
+            for (index, row) in rows.iter().enumerate() {
+                assert_eq!(rows.position_of(row.id), Some(index));
+            }
+        };
+
+        let mut rows = list();
+        let read = Envelope { flags: peakmail_core::Flags(peakmail_core::Flags::SEEN), ..dated(2, 80) };
+        rows.patch(&thread(&[2]), vec![read]);
+        assert_eq!(ids(&rows), [1, 2, 3, 4]);
+        assert!(rows[1].flags.is_seen());
+
+        rows.patch(&thread(&[9]), vec![dated(9, 95)]);
+        assert_eq!(ids(&rows), [9, 1, 2, 3, 4], "new mail");
+        rows.patch(&thread(&[3]), Vec::new());
+        assert_eq!(ids(&rows), [9, 1, 2, 4], "one that went");
+        check(&rows);
+
+        // An answer: the conversation has another newest message, and moves up.
+        let answered = Envelope { thread_id: peakmail_core::ThreadId(4), ..dated(12, 99) };
+        rows.patch(&thread(&[4, 5]), vec![answered, dated(5, 10)]);
+        assert_eq!(ids(&rows), [12, 9, 1, 2, 5]);
+        check(&rows);
+
+        let mut none = super::MessageRows::default();
+        none.patch(&thread(&[1]), vec![dated(1, 5)]);
+        assert_eq!(ids(&none), [1]);
     }
 
     #[test]
