@@ -22,6 +22,7 @@ use crate::{
     settings::{Column, Density, Preview},
     text_input::TextInput,
     theme::{Theme, ThemeId, tokens},
+    update::Stage,
     workspace::Workspace,
 };
 
@@ -33,15 +34,24 @@ pub enum Section {
     #[default]
     Accounts,
     Appearance,
+    /// What the system says while you are looking at something else.
+    Notifications,
     /// The AI provider, and what uses it: the composer's writing tools, the
     /// Priority sort and quick replies.
     Ai,
     Extensions,
+    Updates,
 }
 
 impl Section {
-    pub const ALL: [Section; 4] =
-        [Section::Accounts, Section::Appearance, Section::Ai, Section::Extensions];
+    pub const ALL: [Section; 6] = [
+        Section::Accounts,
+        Section::Appearance,
+        Section::Notifications,
+        Section::Ai,
+        Section::Extensions,
+        Section::Updates,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -49,6 +59,8 @@ impl Section {
             Section::Appearance => crate::i18n::tr("General"),
             Section::Ai => crate::i18n::tr("AI"),
             Section::Extensions => crate::i18n::tr("Extensions"),
+            Section::Notifications => crate::i18n::tr("Notifications"),
+            Section::Updates => crate::i18n::tr("Updates"),
         }
     }
 
@@ -62,6 +74,8 @@ impl Section {
             }
             Section::Ai => vec![tr("AI")],
             Section::Extensions => vec![tr("Extensions")],
+            Section::Notifications => vec![tr("Notifications")],
+            Section::Updates => vec![tr("Updates")],
         }
     }
 
@@ -72,6 +86,8 @@ impl Section {
             Section::Appearance => icons::PALETTE,
             Section::Ai => icons::SPARKLE,
             Section::Extensions => icons::PUZZLE,
+            Section::Notifications => icons::BELL,
+            Section::Updates => icons::UPDATE,
         }
     }
 }
@@ -239,6 +255,8 @@ impl Workspace {
             Section::Appearance => self.render_general(page, theme, cx),
             Section::Ai => self.render_ai(theme, window, cx),
             Section::Extensions => self.render_extensions(theme, window, cx),
+            Section::Notifications => self.render_notification_settings(theme, cx),
+            Section::Updates => self.render_update_settings(theme, cx),
         };
 
         // The page's name, a rule, and what it holds.
@@ -309,6 +327,131 @@ impl Workspace {
                 .child(self.render_appearance(theme, cx))
                 .into_any_element(),
         }
+    }
+
+    fn render_notification_settings(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        page("settings-notifications")
+            .child(heading(
+                theme,
+                tr("Notify me about"),
+                tr("Shown by the system while you are in another app."),
+            ))
+            .child(
+                checkbox("notify-mail", theme, self.settings.notify_mail, tr("New mail").into())
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_mail_notifications(cx))),
+            )
+            .child(
+                checkbox(
+                    "notify-updates",
+                    theme,
+                    self.settings.notify_updates,
+                    tr("New versions of PeakMail").into(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_update_notifications(cx))),
+            )
+            .into_any_element()
+    }
+
+    /// Which version this is, the way to a newer one, and how much of that
+    /// happens by itself.
+    fn render_update_settings(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let state = self.update.as_ref();
+        let failed = state.is_some_and(|s| matches!(s.stage, Stage::Failed(_)));
+        let action = state.and_then(|s| s.action());
+        let release = state.and_then(|s| s.release());
+        let line: SharedString = match (state, self.update_checked) {
+            (Some(state), _) => state.label().into(),
+            (None, Some(at)) => {
+                let of_day = (at + crate::clock::local_offset(at)).rem_euclid(86_400);
+                let time = format!("{:02}:{:02}", of_day / 3600, of_day / 60 % 60);
+                trf("No newer version at {time}", &[("time", &time)]).into()
+            }
+            (None, None) => tr("Not looked for a newer version yet").into(),
+        };
+
+        page("settings-updates")
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_size(px(tokens::HEADING))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text)
+                                    .child(SharedString::from(format!("PeakMail {}", crate::update::current()))),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme.small_text_size)
+                                    .text_color(if failed { theme.red } else { theme.text_muted })
+                                    .child(line),
+                            ),
+                    )
+                    .children((release.is_none() && !failed && !state.is_some_and(|s| s.busy())).then(|| {
+                        toggle("update-check", theme, false)
+                            .on_click(cx.listener(|this, _, _, cx| this.check_for_updates(true, cx)))
+                            .child(tr("Check for Updates\u{2026}"))
+                    }))
+                    .children(action.map(|label| {
+                        toggle("update-advance", theme, true)
+                            .on_click(cx.listener(|this, _, _, cx| this.advance_update(cx)))
+                            .child(label)
+                    })),
+            )
+            .children(release.map(|release| {
+                let url = release.page_url.clone();
+                div()
+                    .id("update-notes")
+                    .cursor_pointer()
+                    .text_size(theme.small_text_size)
+                    .text_color(theme.accent)
+                    .hover(|s| s.underline())
+                    .on_click(move |_, _, cx| cx.open_url(&url))
+                    .child(tr("Release Notes"))
+            }))
+            .child(div().h(px(1.)).flex_shrink_0().my_2().bg(theme.border_subtle))
+            .child(heading(
+                theme,
+                tr("Automatically"),
+                tr("Nothing is installed until you press the button."),
+            ))
+            .child(
+                checkbox(
+                    "check-updates",
+                    theme,
+                    self.settings.check_updates,
+                    tr("Look for new versions every hour").into(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_update_checks(cx))),
+            )
+            .child(
+                checkbox(
+                    "download-updates",
+                    theme,
+                    self.settings.download_updates,
+                    tr("Download new versions as they are found").into(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_update_downloads(cx))),
+            )
+            .child(
+                checkbox(
+                    "announce-updates",
+                    theme,
+                    self.settings.notify_updates,
+                    tr("Notify me about new versions").into(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_update_notifications(cx))),
+            )
+            .into_any_element()
     }
 
     /// The theme, as three pictures to pick from, and the language. Both take
@@ -1210,6 +1353,11 @@ fn theme_card(
                 .when(on, |s| s.font_weight(FontWeight::SEMIBOLD))
                 .child(label),
         )
+}
+
+/// A page with nothing around its controls but room, which scrolls.
+fn page(id: &'static str) -> Stateful<Div> {
+    div().id(id).flex().flex_col().flex_1().min_w_0().gap_3().p_4().overflow_y_scroll()
 }
 
 /// A section's name, bold, and the one line that says what it is about.

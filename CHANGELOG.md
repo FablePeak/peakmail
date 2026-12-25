@@ -5,6 +5,39 @@ A section here for a version, if there is one, is its release notes;
 notes are the commit subjects since the last tag. Write for someone who has the
 app and not the source: what changed for them, not which files moved.
 
+## 0.3.2
+
+**You hear about new versions.** PeakMail looks for one every hour and when you
+come back to it, instead of every six hours, and says so in a Windows
+notification. The button that installs it stands out at the foot of the folder
+list.
+
+**Notifications and Updates in Settings.** Choose whether to be notified of new
+mail and of new versions, check for one and install it, and have new versions
+downloaded as they are found.
+
+**Less memory.** Pictures in messages you have read no longer pile up. Paging
+through 80 newsletters took PeakMail to 400 MB; it is 180 MB now.
+
+**Pictures open in PeakMail.** Press an attached picture, or one in the text, to
+see it large, with a button that saves it. On a Mac, Quick Look shows it as
+before. Other files are still saved to Downloads.
+
+**Fixed:**
+
+- A picture that is a link, such as the social icons at the foot of a newsletter,
+  opens it when pressed, loaded or not.
+- The description of a picture that is not loaded ran out of its frame.
+- Dragging the scroll bar of a long list quickly left the list blank until you let
+  go.
+- An account whose settings were lost kept its mail on screen and got no more,
+  without a word. PeakMail now says so, and how to sign in again.
+- "Load older" did nothing when what was missing was not older. It now says what
+  it found, and syncs the folder.
+- An inbox that could not be synced is shown as failing rather than up to date.
+- Long messages at the foot of the window ran out of their frame, and while one
+  was up the buttons in line with it, such as Settings, did nothing.
+
 ## 0.3.1
 
 **Drafts follow you.** A draft is kept in your account's Drafts folder as well as

@@ -184,6 +184,40 @@ impl Workspace {
         // width of the sidebar.
         let why: Option<SharedString> = state.filter(|_| failed).map(|s| s.label().into());
 
+        // A newer version is a line of its own and a button the width of the
+        // sidebar: a word beside the version number went unseen for days.
+        if let Some(state) = state.filter(|s| s.release().is_some()) {
+            return Some(
+                div()
+                    .id("update")
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .mx_2()
+                    .mb_2()
+                    .p_2p5()
+                    .rounded(px(tokens::CONTROL_RADIUS))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.panel)
+                    .text_size(theme.small_text_size)
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text)
+                            .child(SharedString::from(state.label())),
+                    )
+                    .children(action.map(|label| {
+                        crate::settings_ui::toggle("update-action", theme, true)
+                            .justify_center()
+                            .on_click(cx.listener(|workspace, _, _, cx| workspace.advance_update(cx)))
+                            .child(label)
+                    }))
+                    .into_any_element(),
+            );
+        }
+
         Some(
             div()
                 .id("update")

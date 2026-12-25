@@ -661,7 +661,7 @@ impl Workspace {
             Effect::Notify { title, body, message } => {
                 // Opened when it is pressed on Windows. Nothing hears of a
                 // press on the other systems yet.
-                crate::notify::post(&[crate::notify::Banner { title, body, message }]);
+                crate::notify::post(&[crate::notify::Banner { title, body, opens: message.into() }]);
                 None
             }
             Effect::Status(line) => Some(line),

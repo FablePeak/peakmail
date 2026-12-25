@@ -158,7 +158,9 @@ it is lit when the selected message is flagged.
 
 ## Themes
 
-`ctrl-,` opens Settings. General → Appearance has three choices: **Light**,
+`ctrl-,` opens Settings. **Notifications** chooses whether new mail and new
+versions of PeakMail are announced by the system, and **Updates** checks for a
+version, installs it, and says how much of that happens by itself. General → Appearance has three choices: **Light**,
 **Dark** and **Use system setting**. A choice applies at once and is written to
 `settings.toml`. Surfaces are neutral greys, so the only saturated things on
 screen are the ones carrying meaning.

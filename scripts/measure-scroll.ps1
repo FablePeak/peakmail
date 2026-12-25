@@ -33,7 +33,8 @@ $next = @{
     'select-all' = 'marked'
     marked = 'marked-redraw'
     'marked-redraw' = 'sort'
-    sort = 'done'
+    sort = 'search'
+    search = 'done'
 }
 # A sample straddling a phase boundary belongs to the phase it started in.
 $data = while (!$app.WaitForExit(200)) {

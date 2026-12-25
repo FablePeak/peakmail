@@ -2170,6 +2170,8 @@ fn fold_conversations(messages: impl IntoIterator<Item = Envelope>, limit: usize
         }
     }
 
+    // The list lives until the next one, and grew by doubling.
+    rows.shrink_to_fit();
     rows
 }
 
@@ -2181,7 +2183,11 @@ fn query_envelopes(
     threads: Option<&[i64]>,
     limit: usize,
 ) -> Result<Vec<Envelope>> {
-    with_envelopes(conn, scope, query, threads, limit, |rows| rows.collect())
+    with_envelopes(conn, scope, query, threads, limit, |rows| {
+        let mut rows: Vec<Envelope> = rows.collect();
+        rows.shrink_to_fit();
+        rows
+    })
 }
 
 /// The message list as conversations, folded as the rows arrive.
@@ -3224,11 +3230,9 @@ impl Inner {
 
             let mut seeded = 0u64;
             while let Some(row) = rows.next()? {
-                let message_id: String = row.get(0)?;
-                let subject: String = row.get(1)?;
                 let thread = ThreadId(row.get(2)?);
-                threader.seed(&message_id, thread);
-                threader.seed_subject(&subject, thread);
+                threader.seed(row.get_ref(0)?.as_str()?, thread);
+                threader.seed_subject(row.get_ref(1)?.as_str()?, thread);
                 seeded += 1;
             }
             self.threader = Some(threader);

@@ -166,6 +166,10 @@ const LINUX_TAG: Option<&str> = option_env!("PEAKMAIL_LINUX_TAG");
 /// release and so has a newer download to point at. Not a build of somebody's
 /// own.
 pub fn checks_by_itself() -> bool {
+    #[cfg(windows)]
+    if windows::rehearsal().is_some() {
+        return true;
+    }
     can_install()
         || (cfg!(target_os = "linux") && LINUX_TAG.is_some())
         || (cfg!(windows) && WINDOWS_TAG.is_some_and(|tag| !tag.is_empty()))
@@ -605,6 +609,19 @@ impl UpdateState {
             Stage::UpToDate => Some(crate::i18n::tr("Up to date")),
             Stage::Failed(_) => Some(crate::i18n::tr("Update failed")),
             Stage::Found(_) | Stage::Ready(_) => None,
+        }
+    }
+
+    /// Whether it is under way, with nothing to press until it is done.
+    pub fn busy(&self) -> bool {
+        matches!(self.stage, Stage::Checking | Stage::Downloading(_) | Stage::Installing(_))
+    }
+
+    /// The version it is about, when there is a newer one.
+    pub fn release(&self) -> Option<&Release> {
+        match &self.stage {
+            Stage::Found(r) | Stage::Downloading(r) | Stage::Ready(r) | Stage::Installing(r) => Some(r),
+            Stage::Checking | Stage::UpToDate | Stage::Failed(_) => None,
         }
     }
 

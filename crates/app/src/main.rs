@@ -436,7 +436,9 @@ fn run(start: Start, cx: &mut App) {
     menus::bind_keys(cx);
     menus::init(settings.clients, cx);
     let theme = ActiveTheme(Theme::new(settings.theme));
+    images::limit_memory();
     ui::set_field_colors(theme.field_colors());
+    ui::set_scrollbar_color(theme.0.text);
     ui::set_follow_system(settings.theme_follows_system);
     cx.set_global(theme);
     assist::init(&settings, cx);
@@ -597,8 +599,16 @@ fn run(start: Start, cx: &mut App) {
             loop {
                 let pressed = nsh_core::element::next_notification_press().await;
                 let _ = cx.update(|cx| mailbox.update(cx, |_, window, _| window.activate_window()));
-                if let Some(message) = notify::pressed_message(&pressed) {
-                    workspace.update(cx, |workspace, cx| workspace.open_notified(message, cx));
+                match notify::pressed(&pressed) {
+                    notify::Opens::Message(message) => {
+                        workspace.update(cx, |workspace, cx| workspace.open_notified(message, cx));
+                    }
+                    notify::Opens::Updates => {
+                        let _ = cx.update(|cx| {
+                            settings_window::open_at(workspace.clone(), settings_ui::Section::Updates, cx)
+                        });
+                    }
+                    notify::Opens::Mailbox => {}
                 }
             }
         }
@@ -619,7 +629,12 @@ fn run(start: Start, cx: &mut App) {
     workspace.update(cx, |workspace, cx| workspace.refresh_default_mail(cx));
     ui::on_window_activated(mailbox.window_id(), {
         let workspace = workspace.clone();
-        move |cx| workspace.update(cx, |workspace, cx| workspace.refresh_default_mail(cx))
+        move |cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.refresh_default_mail(cx);
+                workspace.check_for_updates_if_due(cx);
+            })
+        }
     });
 
     // About, like Settings, from whichever window is in front.

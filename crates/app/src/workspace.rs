@@ -52,8 +52,9 @@ use crate::{
 /// through all of them costs the same as scrolling through ten.
 pub(crate) const LIST_LIMIT: usize = 200_000;
 
-/// How often a copy left open asks whether there is a newer one.
-const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+/// How often a copy left open asks whether there is a newer one. It is one
+/// small file from the releases page.
+const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
 
 /// How long a search of a letter or two waits for the next one.
 const SEARCH_PAUSE: Duration = Duration::from_millis(150);
@@ -440,6 +441,8 @@ pub struct Workspace {
     pub folder_menu: Option<crate::folder_menu::FolderMenu>,
     /// The attached picture under the pointer.
     pub(crate) peek: crate::peek::Peek,
+    /// A picture of the open message, shown large over the window.
+    pub(crate) viewer: Option<crate::peek::Viewer>,
     /// The message whose row is under the pointer.
     pub(crate) hovered_row: Signal<Option<MessageId>>,
     /// The headings whose messages are folded away (see [`crate::folds`]).
@@ -484,6 +487,12 @@ pub struct Workspace {
     /// Where the search for a newer PeakMail has got to, once there is anything
     /// to say about it. `None` until a check finds something or fails.
     pub update: Option<UpdateState>,
+    /// When a newer version was last looked for, and an answer came.
+    pub(crate) update_checked: Option<i64>,
+    /// When it was last looked for, answer or not.
+    update_asked: Option<Instant>,
+    /// The version last announced: each is said once.
+    update_announced: Option<crate::update::Version>,
     /// Who opens `mailto:` links — PeakMail, or another app it could offer to
     /// take the job from.
     pub(crate) default_mail: crate::default_mail::Handler,
@@ -736,6 +745,7 @@ impl Workspace {
             folder_prompt: None,
             folder_menu: None,
             peek: Default::default(),
+            viewer: None,
             hovered_row: app_signal(None),
             folded: Default::default(),
             fold_cache: Default::default(),
@@ -750,6 +760,9 @@ impl Workspace {
             status: String::new(),
             activities: Activities::default(),
             update: None,
+            update_checked: None,
+            update_asked: None,
+            update_announced: None,
             default_mail: crate::default_mail::Handler::Unknown,
             claiming_default_mail: false,
             undo_stack: Vec::new(),
@@ -829,6 +842,7 @@ impl Workspace {
         // sync it with.
         this.has_accounts = Config::load(Config::default_path())
             .is_ok_and(|config| !config.accounts.is_empty());
+        this.note_missing_accounts(cx);
         if this.has_accounts && !this.demo {
             // Everything on the way in: a launch is where the folder list
             // gets built and reconciled, and it is the one sync nobody is
@@ -843,14 +857,15 @@ impl Workspace {
         // developer that their own working tree is out of date every time
         // they press run would be a notification with no action behind it.
         if crate::update::checks_by_itself() {
-            this.check_for_updates(false, cx);
-            // And again every few hours while it stays open: a Mac that is
-            // never quit is a copy that would otherwise never hear of a
-            // release. Quiet, like the one on launch.
+            this.check_for_updates_if_due(cx);
+            // And again every hour while it stays open: a copy that is never
+            // quit would otherwise never hear of a release. A computer that
+            // slept through the hour is asked for when the window comes
+            // forward, by `check_for_updates_if_due`.
             cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(UPDATE_CHECK_EVERY).await;
-                    if this.update(cx, |this, cx| this.check_for_updates(false, cx)).is_err() {
+                    if this.update(cx, |this, cx| this.check_for_updates_if_due(cx)).is_err() {
                         break;
                     }
                 }
@@ -872,6 +887,13 @@ impl Workspace {
                 Filter::Priority => Query::Priority,
             }
         }
+    }
+
+    /// Whether the list on screen is the answer to `text`.
+    #[cfg(debug_assertions)]
+    pub(crate) fn answered(&self, text: &str) -> bool {
+        let asked = if text.trim().is_empty() { Query::All } else { Query::Text(text.to_string()) };
+        self.landed_query.as_ref().is_some_and(|(_, query, _)| *query == asked)
     }
 
     /// What the search box asks for, when there is something in it.
@@ -2766,7 +2788,7 @@ impl Workspace {
                             // The declared type is not available here without
                             // keeping the headers, and senders mislabel images
                             // anyway; the bytes decide.
-                            crate::images::decode("", bytes)
+                            crate::images::decode("", &bytes)
                                 .ok_or_else(|| anyhow::anyhow!("not an image format we can draw"))
                         }
                     })
@@ -2827,6 +2849,10 @@ impl Workspace {
         // search, and finally back to the list.
         if self.folder_prompt.is_some() {
             self.close_folder_prompt(window, cx);
+            return;
+        }
+        if self.viewer.is_some() {
+            self.close_viewer(cx);
             return;
         }
         if self.folder_menu.take().is_some() {
@@ -3045,6 +3071,7 @@ impl Workspace {
         if cx.theme().id != id {
             let theme = ActiveTheme(Theme::new(id));
             crate::ui::set_field_colors(theme.field_colors());
+            crate::ui::set_scrollbar_color(theme.0.text);
             cx.set_global(theme);
             cx.refresh_windows();
             // After the windows have been drawn in the new theme.
@@ -3301,13 +3328,13 @@ impl Workspace {
         ) {
             return;
         }
-        // A background check has nothing to add once an update is known about
-        // — and replacing a downloaded, verified one with "found" again would
+        // Replacing a downloaded, verified update with "found" again would
         // throw the download away.
-        if !asked_for && matches!(self.update.as_ref().map(|u| &u.stage), Some(Stage::Found(_) | Stage::Ready(_))) {
+        if !asked_for && matches!(self.update.as_ref().map(|u| &u.stage), Some(Stage::Ready(_))) {
             return;
         }
 
+        self.update_asked = Some(Instant::now());
         if asked_for {
             self.update = Some(UpdateState::new(Stage::Checking));
             cx.notify();
@@ -3317,6 +3344,25 @@ impl Workspace {
             let found = crate::update::check().await;
 
             this.update(cx, |this, cx| {
+                if found.is_ok() {
+                    this.update_checked = Some(crate::clock::now_seconds());
+                }
+                // What a background check says of an update already offered
+                // counts only when it is of a newer one still. And one that
+                // was pressed meanwhile is past being found.
+                if !asked_for {
+                    let offered = match this.update.as_ref().map(|u| &u.stage) {
+                        Some(Stage::Found(release)) => Some(release.version),
+                        Some(Stage::Checking | Stage::Downloading(_) | Stage::Ready(_) | Stage::Installing(_)) => {
+                            return;
+                        }
+                        _ => None,
+                    };
+                    if offered.is_some() && !matches!(&found, Ok(Some(r)) if Some(r.version) > offered) {
+                        cx.notify();
+                        return;
+                    }
+                }
                 this.update = match found {
                     Ok(Some(release)) => Some(UpdateState::new(Stage::Found(release))),
                     Ok(None) if asked_for => Some(UpdateState::new(Stage::UpToDate)),
@@ -3330,11 +3376,80 @@ impl Workspace {
                         &[("error", &format!("{e:#}"))],
                     )))),
                 };
+                if !asked_for {
+                    this.offer_update(cx);
+                }
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Looks for a newer PeakMail by itself, when it is time to and that is
+    /// wanted.
+    pub(crate) fn check_for_updates_if_due(&mut self, cx: &mut Context<Self>) {
+        // A little early is on time: the hourly timer is not exact, and one
+        // that found it a moment short would wait another hour.
+        let recent = UPDATE_CHECK_EVERY - Duration::from_secs(60);
+        if self.settings.check_updates
+            && crate::update::checks_by_itself()
+            && self.update_asked.is_none_or(|asked| asked.elapsed() >= recent)
+        {
+            self.check_for_updates(false, cx);
+        }
+    }
+
+    /// Does what the settings say about an update that was just found:
+    /// downloads it, or says that it is there.
+    fn offer_update(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = &self.update else { return };
+        match &state.stage {
+            Stage::Found(release) if self.settings.download_updates && state.installable => {
+                self.download_update(release.clone(), false, cx);
+            }
+            Stage::Found(release) | Stage::Ready(release) => {
+                let news = (self.update_announced != Some(release.version)).then_some(release.version);
+                if self.settings.notify_updates && news.is_some() {
+                    self.update_announced = news;
+                    crate::notify::post(&[crate::notify::Banner {
+                        title: state.label(),
+                        body: tr("Press to see what is new and update.").into(),
+                        opens: crate::notify::Opens::Updates,
+                    }]);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn toggle_mail_notifications(&mut self, cx: &mut Context<Self>) {
+        self.settings.notify_mail = !self.settings.notify_mail;
+        self.persist_settings(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_update_notifications(&mut self, cx: &mut Context<Self>) {
+        self.settings.notify_updates = !self.settings.notify_updates;
+        self.persist_settings(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_update_checks(&mut self, cx: &mut Context<Self>) {
+        self.settings.check_updates = !self.settings.check_updates;
+        self.persist_settings(cx);
+        self.check_for_updates_if_due(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_update_downloads(&mut self, cx: &mut Context<Self>) {
+        self.settings.download_updates = !self.settings.download_updates;
+        self.persist_settings(cx);
+        // One already found is wanted too.
+        if self.settings.download_updates {
+            self.offer_update(cx);
+        }
+        cx.notify();
     }
 
     /// Pressing the row: downloads and verifies, or installs what is ready.
@@ -3362,7 +3477,8 @@ impl Workspace {
     ///
     /// With `then_install`, a verified download is installed straight away —
     /// what one press of Update Now means. Nothing is installed that did not
-    /// verify.
+    /// verify. Without it nobody asked, so a download that fails goes back to
+    /// being an update to press for, rather than an error out of nowhere.
     fn download_update(&mut self, release: crate::update::Release, then_install: bool, cx: &mut Context<Self>) {
         self.update = Some(UpdateState::new(Stage::Downloading(release.clone())));
         cx.notify();
@@ -3395,10 +3511,16 @@ impl Workspace {
                         mounted: Some(mounted),
                         ..UpdateState::new(Stage::Ready(release.clone()))
                     },
+                    Err(e) if !then_install => {
+                        log::warn!("could not download {} by itself: {e:#}", release.version);
+                        UpdateState::new(Stage::Found(release.clone()))
+                    }
                     Err(e) => UpdateState::new(Stage::Failed(format!("{e:#}"))),
                 });
-                if ready && then_install {
-                    this.install_update(release, cx);
+                match ready && then_install {
+                    true => this.install_update(release, cx),
+                    false if ready => this.offer_update(cx),
+                    false => {}
                 }
                 cx.notify();
             })
@@ -3747,9 +3869,10 @@ impl Workspace {
         }
         let Toast { text, undo, .. } = self.toast.as_ref()?;
         Some(
-            // The row it is centred in has no handlers, so it cannot swallow a
-            // click meant for the message underneath it.
+            // The row it is centred in is as wide as the window, and a click
+            // beside the toast is meant for what is underneath.
             div()
+                .lets_through()
                 .absolute()
                 .bottom(px(18.))
                 .left_0()
@@ -3773,7 +3896,9 @@ impl Workspace {
                         .border_1()
                         .border_color(theme.border_subtle)
                         .text_color(theme.text)
-                        .child(div().min_w_0().truncate().child(text.clone()))
+                        // A whole sentence when that is what there is to say.
+                        .py_2()
+                        .child(div().flex_shrink().min_w_0().overflow_hidden().line_clamp(3).child(text.clone()))
                         .children(undo.then(|| {
                             div()
                                 .id("toast-undo")
@@ -4009,7 +4134,6 @@ impl Workspace {
     }
 
     /// Clears a note, if it is still the one this attachment put there.
-    #[cfg(target_os = "macos")]
     fn clear_attachment_note(&mut self, message: MessageId, index: usize, cx: &mut Context<Self>) {
         if self
             .attachment_note
@@ -4119,9 +4243,10 @@ impl Workspace {
         });
     }
 
-    /// Saves it instead, where there is no Quick Look to show it with.
+    /// Shows a picture over the window, and saves anything else, where there is
+    /// no Quick Look to show it with.
     ///
-    /// The other way out would be `xdg-open`, and that is exactly the thing
+    /// The other way out for a file would be `xdg-open`, and that is exactly the thing
     /// [`Workspace::save_attachment`] is there not to do: it picks a program
     /// by what the attachment says it is. So a click puts the file in front of
     /// you, and opening it stays your decision.
@@ -4133,7 +4258,55 @@ impl Workspace {
         name: String,
         cx: &mut Context<Self>,
     ) {
-        self.save_attachment(message, index, name, cx);
+        let mime = self
+            .open
+            .iter()
+            .chain(self.thread.iter())
+            .find(|open| open.envelope.id == message)
+            .and_then(|open| open.body.attachments.get(index))
+            .map(|file| file.mime.clone())
+            .unwrap_or_default();
+        if !crate::peek::may_be_picture(&mime, &name) {
+            self.save_attachment(message, index, name, cx);
+            return;
+        }
+
+        // The small one under the pointer, which the large one replaces.
+        self.peek.close();
+        let store = self.store.clone();
+        let accounts = self.account_configs();
+        self.note_attachment(message, index, tr("Opening\u{2026}"), NoteTone::Working, cx);
+        self.with_attachment_progress(message, index, cx, move |cx, meter, _, claim| {
+            cx.spawn(async move |this, cx| {
+                let title = name.clone();
+                let opened = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let bytes =
+                            Self::attachment_bytes_anywhere(store, accounts, message, index, meter).await?;
+                        anyhow::Ok(crate::peek::Viewer::open(message, index, &mime, title, bytes))
+                    })
+                    .await;
+                match opened {
+                    Ok(viewer) => {
+                        this.update(cx, |this, cx| {
+                            this.release_attachment(message, index, claim, cx);
+                            this.clear_attachment_note(message, index, cx);
+                            match viewer {
+                                Some(viewer) => {
+                                    this.viewer = Some(viewer);
+                                    cx.notify_panes(panes::OVERLAY);
+                                }
+                                // Called a picture, and not one that can be drawn.
+                                None => this.save_attachment(message, index, name, cx),
+                            }
+                        })
+                        .ok();
+                    }
+                    Err(e) => Self::report_attachment_failure(&this, cx, message, index, e),
+                }
+            })
+        });
     }
 
     /// Says why an attachment did not open, on the chip and in the log.
@@ -4653,22 +4826,41 @@ impl Workspace {
         self.load_older(cx);
     }
 
+    /// Says which accounts have mail here and no settings to sync it with.
+    ///
+    /// The two are kept apart, so the settings can be lost and the mail not.
+    /// The app then looks as it always did and never hears from the server,
+    /// which nothing on screen would otherwise explain.
+    pub(crate) fn note_missing_accounts(&mut self, cx: &mut Context<Self>) {
+        if self.demo {
+            return;
+        }
+        let Ok(config) = Config::load(Config::default_path()) else { return };
+        let missing = accounts_without_settings(&self.accounts, &config.accounts);
+        if missing.is_empty() {
+            return;
+        }
+        for email in &missing {
+            log::warn!("an account with mail here is not in accounts.toml, so it is not synced");
+            self.account_problems.insert(account_key(email), AccountProblem::unreachable(not_set_up(email)));
+        }
+        self.say(not_set_up(&missing[0]), cx);
+    }
+
     /// Fetches the next batch of mail older than anything stored here.
     pub fn load_older(&mut self, cx: &mut Context<Self>) {
         if self.backfilling {
             return;
         }
         let Some(mailbox) = self.open_mailbox().cloned() else {
-            self.status = tr("Open a folder first \u{2014} \"older\" is per folder").into();
-            cx.notify();
+            self.say(tr("Open a folder first \u{2014} \"older\" is per folder"), cx);
             return;
         };
 
         let config = match Config::load(Config::default_path()) {
             Ok(config) => config,
             Err(e) => {
-                self.status = trf("Could not read accounts.toml: {e}", &[("e", &e)]);
-                cx.notify();
+                self.say(trf("Could not read accounts.toml: {e}", &[("e", &e)]), cx);
                 return;
             }
         };
@@ -4682,8 +4874,7 @@ impl Workspace {
             .into_iter()
             .find(|a| a.email.eq_ignore_ascii_case(&account.email))
         else {
-            self.status = trf("{email} is not in accounts.toml any more", &[("email", &account.email)]);
-            cx.notify();
+            self.say(not_set_up(&account.email), cx);
             return;
         };
 
@@ -4736,10 +4927,17 @@ impl Workspace {
             this.update(cx, |this, cx| {
                 this.backfilling = false;
                 this.activities.end(ActivityKind::Backfill);
-                this.status = match &result {
+                let said = match &result {
                     Ok(report) => describe_backfill(report),
                     Err(e) => trf("Could not fetch older mail: {error}", &[("error", &format!("{e:#}"))]),
                 };
+                this.say(said, cx);
+                // The folder is still short of what the server has, and none
+                // of it is older: it is newer, or in between, and a sync is
+                // what brings that.
+                if result.as_ref().is_ok_and(|report| report.fetched == 0) {
+                    this.sync_everything_soon(cx);
+                }
 
                 this.refresh_folders_async(cx);
                 // The cursor stays where it is: the new mail lands below
@@ -4972,9 +5170,16 @@ impl Workspace {
             let mut outcomes: Vec<(String, Option<SyncFailure>)> = Vec::new();
             for worker in workers {
                 let (key, result) = worker.await;
-                outcomes.push((key, result.as_ref().err().cloned()));
+                let failure = match &result {
+                    Ok(report) => {
+                        inbox_skipped(report).map(|message| SyncFailure { refused: false, message })
+                    }
+                    Err(failure) => Some(failure.clone()),
+                };
+                outcomes.push((key, failure));
                 match result {
                     Ok(report) => {
+                        failures.extend(inbox_skipped(&report));
                         fetched += report.fetched;
                         pushed.done += report.pushed.done;
                         pushed.failed += report.pushed.failed;
@@ -5060,7 +5265,7 @@ impl Workspace {
                 // Only for mail that turned up on its own. A sync somebody
                 // asked for and watched finish does not need a banner telling
                 // them what they were looking at.
-                if !this.asked_for_sync {
+                if !this.asked_for_sync && this.settings.notify_mail {
                     crate::notify::post(&crate::notify::banners(&arrived, fetched));
                 }
                 this.asked_for_sync = false;
@@ -5401,6 +5606,42 @@ fn accounts_to_sync(
             only.contains(&key) && !problems.get(&key).is_some_and(|p| p.refused_recently(now))
         })
         .collect()
+}
+
+/// What to say of an account that has mail here and no settings.
+fn not_set_up(email: &str) -> String {
+    trf(
+        "{email} is not set up on this computer any more, so it gets no mail. Sign in again in Settings \u{203a} Accounts.",
+        &[("email", &email)],
+    )
+}
+
+/// The addresses of the accounts with mail in the store that `configured`
+/// leaves out.
+fn accounts_without_settings(
+    stored: &[peakmail_core::Account],
+    configured: &[peakmail_net::AccountConfig],
+) -> Vec<String> {
+    stored
+        .iter()
+        .filter(|account| {
+            let key = account_key(&account.email);
+            !configured.iter().any(|config| account_key(&config.email) == key)
+        })
+        .map(|account| account.email.clone())
+        .collect()
+}
+
+/// Why an account's inbox was left out of a sync that otherwise worked. To the
+/// person waiting for mail it is a sync that failed.
+fn inbox_skipped(report: &peakmail_net::imap::SyncReport) -> Option<String> {
+    report
+        .skipped
+        .iter()
+        .find(|(folder, _)| folder.eq_ignore_ascii_case("INBOX"))
+        .map(|(folder, reason)| {
+            trf("Skipped {folder}: {reason}", &[("folder", &folder_name::decode(folder)), ("reason", reason)])
+        })
 }
 
 /// How an account is named in the sync bookkeeping: its address, compared as
@@ -6084,6 +6325,10 @@ impl Workspace {
             self.peek.close();
         }
         over.extend(self.peek.render(&theme));
+        if self.viewer.as_ref().is_some_and(|viewer| !self.shows(viewer.message())) {
+            self.viewer = None;
+        }
+        over.extend(self.render_viewer(&theme, cx));
         over.extend(self.render_toast(&theme, cx));
         over.extend(self.render_palette(&theme, cx).map(|e| e.into_any_element()));
         over.extend(self.render_folder_menu(&theme, cx).map(|e| e.into_any_element()));
@@ -6763,6 +7008,27 @@ mod tests {
         let report = peakmail_net::SyncReport { account: "Work".into(), ..Default::default() };
         let line = describe_progress(&Progress::Done(report), Some("Work"));
         assert_eq!(line, "Work: up to date");
+    }
+
+    #[test]
+    fn an_account_with_mail_and_no_settings_is_noticed() {
+        let config = |email: &str| peakmail_net::AccountConfig { email: email.into(), ..Default::default() };
+        let mut stored = account(1, "Home");
+        stored.email = "Wes@Example.com".into();
+        assert!(super::accounts_without_settings(std::slice::from_ref(&stored), &[config("wes@example.com")]).is_empty());
+        // The settings lost, or only another account's left.
+        assert_eq!(super::accounts_without_settings(std::slice::from_ref(&stored), &[]), ["Wes@Example.com"]);
+        assert_eq!(super::accounts_without_settings(&[stored], &[config("work@example.com")]), ["Wes@Example.com"]);
+    }
+
+    #[test]
+    fn a_sync_that_left_the_inbox_out_did_not_work() {
+        let mut report = peakmail_net::imap::SyncReport::default();
+        assert_eq!(super::inbox_skipped(&report), None);
+        report.skipped = vec![("Notes".into(), "cannot be selected".into())];
+        assert_eq!(super::inbox_skipped(&report), None, "a folder nobody waits on");
+        report.skipped.push(("INBOX".into(), "the connection closed".into()));
+        assert!(super::inbox_skipped(&report).is_some_and(|said| said.contains("the connection closed")));
     }
 
     #[test]

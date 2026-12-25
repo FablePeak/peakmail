@@ -76,7 +76,9 @@ try {
 This run places all the messages in one inbox with conversation grouping
 off. The first line reports the actual list length, capped at 200,000. A
 seven-second scroll measures frame cadence. The following phases exercise
-large jumps, header redraws, selection and sorting. The log includes row
+large jumps, header redraws, selection, sorting, and searches typed a letter
+at a time. For those the log says how long after the last letter the answer was
+on screen, and how long emptying the box took. The log also includes row
 builds, header builds, mean header construction time and intervals between
 NSH frame callbacks. `over25` counts intervals of at least 25 ms. The
 Select All line separates the action time from the next frame callback.

@@ -419,6 +419,13 @@ impl Div {
         self
     }
 
+    /// Lets a press beside what is in it through to what it lies over: a strip
+    /// that is only there to centre a note would take the presses along it.
+    pub fn lets_through(mut self) -> Self {
+        self.style = self.style.pointer_events(nsh_core::PointerEvents::BoxNone);
+        self
+    }
+
     pub fn tooltip(mut self, text: impl Into<SharedString>) -> Self {
         self.tooltip = Some(text.into());
         self
@@ -909,18 +916,42 @@ impl ImageFormat {
     }
 }
 
-/// A picture as bytes, not yet decoded.
+/// A picture as a file: its bytes, not yet decoded.
 #[derive(Debug, Clone)]
 pub struct Image {
     pub format: ImageFormat,
     pub bytes: Vec<u8>,
-    /// The address an image element is given, made once.
-    source: std::sync::OnceLock<element::ImageSrc>,
 }
 
 impl Image {
     pub fn from_bytes(format: ImageFormat, bytes: Vec<u8>) -> Self {
-        Self { format, bytes, source: std::sync::OnceLock::new() }
+        Self { format, bytes }
+    }
+}
+
+/// A picture to draw. Only what an image element is given is kept: the bytes
+/// it was made from would be the same picture in memory a second time.
+#[derive(Debug, Clone)]
+pub struct Picture {
+    source: element::ImageSrc,
+    held: usize,
+}
+
+impl Picture {
+    /// Best made off the thread that draws: it reads all of `bytes`.
+    pub fn new(format: ImageFormat, bytes: &[u8]) -> Self {
+        let uri = data_uri(format.mime_type(), bytes);
+        Self { held: uri.len(), source: element::ImageSrc::from(uri) }
+    }
+
+    /// The picture as something an image element draws.
+    pub fn source(&self) -> element::ImageSrc {
+        self.source.clone()
+    }
+
+    /// What it takes up in memory.
+    pub fn held(&self) -> usize {
+        self.held
     }
 }
 
@@ -941,15 +972,6 @@ pub fn data_uri(mime: &str, bytes: &[u8]) -> String {
         }
     }
     out
-}
-
-impl Image {
-    /// The picture as something an image element draws.
-    pub fn source(&self) -> element::ImageSrc {
-        self.source
-            .get_or_init(|| element::ImageSrc::from(data_uri(self.format.mime_type(), &self.bytes)))
-            .clone()
-    }
 }
 
 /// An image element.

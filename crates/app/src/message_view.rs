@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use crate::ui::prelude::*;
 use crate::ui::{
-    Action, AnyElement, ClickEvent, Context, FontWeight, Hsla, SharedString, Window, div, px, relative,
+    Action, AnyElement, ClickEvent, Context, Div, FontWeight, Hsla, SharedString, Stateful, Window, div, px, relative,
     svg, virtual_list,
 };
 use nsh_core::element::{self, ParentElement as _};
@@ -260,6 +260,11 @@ impl Workspace {
             embedded: &message.embedded,
             store: &self.images,
             allowed: self.images.is_allowed(envelope.id, envelope.from.domain().as_deref()),
+            viewer: PictureOpener {
+                message: envelope.id,
+                files: &message.body.attachments,
+                workspace: cx.weak_entity(),
+            },
         };
 
         // An image the message draws is already visible in it; listing it
@@ -1130,6 +1135,41 @@ pub(crate) struct BlockImages<'a> {
     pub embedded: &'a Embedded,
     pub store: &'a ImageStore,
     pub allowed: bool,
+    /// What opens a picture the message carries, when it is pressed.
+    pub viewer: PictureOpener<'a>,
+}
+
+/// Finds a picture drawn in the text among the message's files, which is what
+/// shows it large and saves it. It is on no chip: see `Body::files`.
+pub(crate) struct PictureOpener<'a> {
+    pub message: MessageId,
+    pub files: &'a [peakmail_core::Attachment],
+    pub workspace: crate::ui::WeakEntity<Workspace>,
+}
+
+impl PictureOpener<'_> {
+    fn file_of(&self, source: &html::ImageSource) -> Option<(usize, String)> {
+        let html::ImageSource::Cid(id) = source else { return None };
+        let wanted = peakmail_core::normalize_content_id(id);
+        self.files
+            .iter()
+            .enumerate()
+            .find(|(_, file)| {
+                file.content_id.as_deref().is_some_and(|id| peakmail_core::normalize_content_id(id) == wanted)
+            })
+            .map(|(index, file)| (index, file.name.clone()))
+    }
+
+    /// Makes `element` open the picture in it. One that links somewhere goes
+    /// there instead, which is what its sender made it for.
+    fn opens(&self, element: Stateful<Div>, image: &html::Image) -> Stateful<Div> {
+        let file = self.file_of(&image.source).filter(|_| image.link.is_none());
+        let Some((index, name)) = file else { return element };
+        let (message, workspace) = (self.message, self.workspace.clone());
+        element.cursor_pointer().tooltip(tr("View or save this picture")).on_click(move |_, _, cx| {
+            workspace.update(cx, |this, cx| this.preview_attachment(message, index, name.clone(), cx)).ok();
+        })
+    }
 }
 
 /// Renders one parsed block.
@@ -1268,12 +1308,16 @@ fn render_image(
 
     if let Some(ready) = ready {
         return Some(
+            // The link is on a box as wide as the picture, not the column.
             div()
+                .flex()
                 .my_1()
                 .child(
-                    crate::ui::img(ready.source())
-                        .max_w_full()
-                        .when_some(width, |element, width| element.w(width)),
+                    images.viewer.opens(linked(div().id(("image", index)).flex_shrink().min_w_0(), image), image).child(
+                        crate::ui::img(ready.source())
+                            .max_w_full()
+                            .when_some(width, |element, width| element.w(width)),
+                    ),
                 )
                 .into_any_element(),
         );
@@ -1317,12 +1361,14 @@ fn render_image(
         .flex()
         .my_1()
         .child(
-            div()
-                .id(("image-placeholder", index))
+            linked(div().id(("image-placeholder", index)), image)
                 .flex()
                 .items_center()
                 .gap_2()
-                .max_w(px(360.))
+                // Room for a sentence: until the pictures are loaded, what they
+                // say they show is all there is to read of them.
+                .max_w(px(MAX_IMAGE_WIDTH))
+                .flex_shrink()
                 .px_2p5()
                 .py_1()
                 .rounded_md()
@@ -1334,8 +1380,10 @@ fn render_image(
                 .child(div().flex_shrink_0().child(glyph))
                 .child(
                     div()
+                        .flex_shrink()
                         .min_w_0()
-                        .truncate()
+                        .overflow_hidden()
+                        .line_clamp(3)
                         .child(SharedString::from(label)),
                 ),
         )
@@ -1345,6 +1393,19 @@ fn render_image(
 
 /// The widest an image is allowed to draw, matching the text column.
 const MAX_IMAGE_WIDTH: f32 = 700.;
+
+/// Makes `element` open what the picture in it links to, and say where that
+/// is while the pointer rests on it.
+fn linked(element: Stateful<Div>, image: &html::Image) -> Stateful<Div> {
+    match image.link.clone() {
+        Some(url) => element
+            .cursor_pointer()
+            // A newsletter's are mostly tracking after the first line of it.
+            .tooltip(SharedString::from(url.chars().take(120).collect::<String>()))
+            .on_click(move |_, _, _| crate::links::open(&url)),
+        None => element,
+    }
+}
 
 /// Draws a data table as an aligned grid.
 ///

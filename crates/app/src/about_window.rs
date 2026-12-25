@@ -71,9 +71,7 @@ impl Render for AboutWindow {
             None => (None, None),
         };
         let failed = update.is_some_and(|s| matches!(s.stage, Stage::Failed(_)));
-        let busy = update.is_some_and(|s| {
-            matches!(s.stage, Stage::Checking | Stage::Downloading(_) | Stage::Installing(_))
-        });
+        let busy = update.is_some_and(|s| s.busy());
 
         let link = |id: &'static str, label: &'static str, url: &'static str| {
             div()

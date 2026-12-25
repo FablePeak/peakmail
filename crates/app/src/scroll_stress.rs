@@ -186,7 +186,69 @@ async fn exercise(workspace: Entity<Workspace>) -> anyhow::Result<()> {
         "stale scroll won the burst: {:?}",
         list.visible_range()
     );
+    search(&workspace).await?;
     println!("scroll-stress OK");
+    Ok(())
+}
+
+/// Types searches a letter at a time, at the speed of quick hands, and takes
+/// each back to an empty box: how long after the last letter its answer is on
+/// screen, and what the typing did to the frames.
+async fn search(workspace: &Entity<Workspace>) -> anyhow::Result<()> {
+    const TEXTS: [&str; 5] =
+        ["postmortem", "invoice before friday", "from:ana budget", "is:unread security", "migration"];
+    let mut frames = Vec::new();
+    let mut answers = Vec::new();
+    let mut restored = Vec::new();
+    for round in 0..15 {
+        let text = TEXTS[round % TEXTS.len()];
+        let ends = (1..=text.len()).map(|end| &text[..end]).chain([""]);
+        for typed in ends {
+            let done = typed.is_empty() || typed.len() == text.len();
+            let pressed = Instant::now();
+            ui::with_app(|app| {
+                workspace.update(app, |w, cx| {
+                    w.search.update(cx, |search, cx| search.set_content(typed.to_string(), cx))
+                })
+            });
+            let mut last = pressed;
+            for frame in 1.. {
+                next_frame().await;
+                let now = Instant::now();
+                frames.push(now.duration_since(last));
+                last = now;
+                let landed = ui::with_app(|app| {
+                    workspace.update(app, |w, _| w.answered(typed))
+                });
+                if !done && frame == 5 {
+                    break;
+                }
+                if done && landed == Some(true) {
+                    if typed.is_empty() { &mut restored } else { &mut answers }.push(pressed.elapsed());
+                    break;
+                }
+                anyhow::ensure!(pressed.elapsed() < Duration::from_secs(10), "no answer to {typed:?}");
+            }
+        }
+    }
+    for times in [&mut frames, &mut answers, &mut restored] {
+        times.sort_unstable();
+    }
+    let ms = |times: &[Duration], part: usize| {
+        times[(times.len() - 1) * part / 100].as_secs_f64() * 1000.
+    };
+    println!(
+        "scroll-stress search answer_p50={:.0}ms answer_max={:.0}ms cleared_p50={:.0}ms cleared_max={:.0}ms \
+         frames={} p95={:.2}ms max={:.2}ms over25={}",
+        ms(&answers, 50),
+        ms(&answers, 100),
+        ms(&restored, 50),
+        ms(&restored, 100),
+        frames.len(),
+        ms(&frames, 95),
+        ms(&frames, 100),
+        frames.iter().filter(|d| d.as_millis() >= 25).count(),
+    );
     Ok(())
 }
 

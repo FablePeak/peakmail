@@ -91,6 +91,9 @@ pub struct Image {
     /// decoded. Absent means "whatever the image turns out to be".
     pub width: Option<u32>,
     pub height: Option<u32>,
+    /// Target of the enclosing `<a href>`, if any: the social icons at the
+    /// foot of a newsletter, or a banner that is one big button.
+    pub link: Option<String>,
 }
 
 /// One table cell, flattened to spans.
@@ -768,7 +771,7 @@ impl<'a> HtmlParser<'a> {
         match source {
             Some(source) => {
                 self.flush_block();
-                self.blocks.push(Block::Image(Image { source, alt, width, height }));
+                self.blocks.push(Block::Image(Image { source, alt, width, height, link: self.link.clone() }));
             }
             // No usable source: the alt text is all that is left of it.
             None if !alt.is_empty() => self.push_text(&format!("[{alt}]")),
@@ -1773,6 +1776,23 @@ mod tests {
         let blocks = html_to_blocks(r#"<p>see <a href="https://example.com">this</a></p>"#);
         let link = blocks[0].spans().iter().find(|s| s.text == "this").unwrap();
         assert_eq!(link.link.as_deref(), Some("https://example.com"));
+    }
+
+    #[test]
+    fn a_picture_in_a_link_keeps_it_and_the_next_one_does_not() {
+        let blocks = html_to_blocks(
+            r#"<table><tr><td><a href="https://x.test/us"><img src="https://x.test/x.png" alt="X"></a></td>
+               <td><img src="https://x.test/y.png" alt="Y"></td>
+               <td><a href="javascript:steal()"><img src="https://x.test/z.png" alt="Z"></a></td></tr></table>"#,
+        );
+        let links: Vec<_> = blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Image(image) => Some((image.alt.as_str(), image.link.as_deref())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(links, [("X", Some("https://x.test/us")), ("Y", None), ("Z", None)]);
     }
 
     #[test]

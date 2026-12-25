@@ -12,6 +12,7 @@
 
 use crate::ThreadId;
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 
 /// Strips reply and forward prefixes so `Re: Re: Fwd: Launch` and `Launch`
 /// land in the same conversation.
@@ -43,14 +44,22 @@ pub fn normalize_subject(subject: &str) -> String {
 }
 
 /// Incrementally assigns messages to conversations.
+///
+/// Holds an entry for every message there is, for as long as mail is being
+/// fetched, so the ids and subjects are kept as 64-bit hashes: spelled out,
+/// a hundred thousand messages of them are 16 MB in 165,000 small pieces.
+/// Two of a million different ones share a hash once in 37 million mailboxes,
+/// and the hash is keyed anew each session, so nobody can write to one.
 #[derive(Default)]
 pub struct Threader {
     /// `Message-ID` -> thread. Also holds ids seen only as a reference, so a
     /// parent that has not arrived yet still anchors its children together.
-    by_message_id: HashMap<String, ThreadId>,
-    by_subject: HashMap<String, ThreadId>,
+    by_message_id: HashMap<u64, ThreadId>,
+    by_subject: HashMap<u64, ThreadId>,
+    hasher: RandomState,
     /// Union-find parent pointers, so merging two threads stays O(~1) and we
-    /// never have to rewrite ids we already handed out.
+    /// never have to rewrite ids we already handed out. Only of the threads
+    /// that were merged into another: the rest are their own roots.
     parent: HashMap<i64, i64>,
     next_id: i64,
 }
@@ -72,37 +81,42 @@ impl Threader {
     /// Seeds the threader from messages already in the store, so a second run
     /// against the same database keeps existing conversations intact.
     pub fn seed(&mut self, message_id: &str, thread: ThreadId) {
-        self.parent.entry(thread.0).or_insert(thread.0);
         self.next_id = self.next_id.max(thread.0 + 1);
         if !message_id.is_empty() {
-            self.by_message_id.insert(message_id.to_string(), thread);
+            self.by_message_id.insert(self.key(message_id), thread);
         }
     }
 
     pub fn seed_subject(&mut self, normalized: &str, thread: ThreadId) {
         if !normalized.is_empty() {
-            self.by_subject.entry(normalized.to_string()).or_insert(thread);
+            self.by_subject.entry(self.key(normalized)).or_insert(thread);
         }
+    }
+
+    /// What an id or a subject is filed under.
+    fn key(&self, text: &str) -> u64 {
+        self.hasher.hash_one(text)
     }
 
     /// Returns the conversation this message belongs to, creating or merging
     /// threads as needed.
     pub fn assign(&mut self, keys: ThreadKeys<'_>) -> ThreadId {
         // Every id this message links to should end up in one thread.
-        let mut linked: Vec<&str> = Vec::with_capacity(keys.references.len() + 1);
-        linked.extend(keys.in_reply_to.filter(|s| !s.is_empty()));
-        linked.extend(keys.references.iter().copied().filter(|s| !s.is_empty()));
+        let linked: Vec<u64> = (keys.in_reply_to.iter().chain(keys.references))
+            .filter(|s| !s.is_empty())
+            .map(|s| self.key(s))
+            .collect();
+        let own = keys.message_id.filter(|s| !s.is_empty()).map(|s| self.key(s));
 
         let known: Vec<ThreadId> = linked
             .iter()
-            .filter_map(|id| self.by_message_id.get(*id).copied())
+            .filter_map(|id| self.by_message_id.get(id).copied())
             .collect();
         let mut thread = known.into_iter().reduce(|a, b| self.union(a, b));
 
         // A message we have already seen — as a real message or as a dangling
         // reference from one of its children — keeps its thread.
-        if let Some(own) = keys.message_id.filter(|s| !s.is_empty())
-            && let Some(existing) = self.by_message_id.get(own).copied()
+        if let Some(existing) = own.and_then(|own| self.by_message_id.get(&own).copied())
         {
             thread = Some(match thread {
                 Some(t) => self.union(t, existing),
@@ -111,12 +125,13 @@ impl Threader {
         }
 
         let normalized = normalize_subject(keys.subject);
+        let subject = (!normalized.is_empty()).then(|| self.key(&normalized));
 
         // Subject fallback, but only when the message carries no reply headers
         // at all. Applying it more eagerly is how mail clients end up merging
         // every message titled "hello" into one giant thread.
-        if thread.is_none() && linked.is_empty() && !normalized.is_empty() {
-            thread = self.by_subject.get(&normalized).copied();
+        if thread.is_none() && linked.is_empty() {
+            thread = subject.and_then(|subject| self.by_subject.get(&subject).copied());
         }
 
         let thread = match thread {
@@ -124,14 +139,14 @@ impl Threader {
             None => self.fresh(),
         };
 
-        if !normalized.is_empty() {
-            self.by_subject.entry(normalized).or_insert(thread);
+        if let Some(subject) = subject {
+            self.by_subject.entry(subject).or_insert(thread);
         }
         for id in linked {
-            self.by_message_id.entry(id.to_string()).or_insert(thread);
+            self.by_message_id.entry(id).or_insert(thread);
         }
-        if let Some(own) = keys.message_id.filter(|s| !s.is_empty()) {
-            self.by_message_id.insert(own.to_string(), thread);
+        if let Some(own) = own {
+            self.by_message_id.insert(own, thread);
         }
 
         thread
@@ -140,7 +155,6 @@ impl Threader {
     fn fresh(&mut self) -> ThreadId {
         let id = self.next_id;
         self.next_id += 1;
-        self.parent.insert(id, id);
         ThreadId(id)
     }
 

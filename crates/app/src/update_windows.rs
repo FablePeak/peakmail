@@ -56,7 +56,7 @@ impl Drop for Mounted {
 /// A folder to take `latest.json` and the download from instead of GitHub, for
 /// trying an update out before it is published. Not in a released program,
 /// where a variable must not decide what gets installed.
-fn rehearsal() -> Option<PathBuf> {
+pub(super) fn rehearsal() -> Option<PathBuf> {
     if !cfg!(debug_assertions) {
         return None;
     }

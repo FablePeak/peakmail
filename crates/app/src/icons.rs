@@ -79,6 +79,8 @@ pub const PALETTE: &str = "palette";
 pub const SEND: &str = "send";
 pub const SPARKLE: &str = "sparkle";
 pub const PUZZLE: &str = "puzzle";
+pub const BELL: &str = "bell";
+pub const UPDATE: &str = "update";
 
 /// The app's own icon, for the About window and the window frame. The artwork is
 /// `icons/app-icon.svg`; the PNG and the `.ico` are rendered from it.
@@ -120,6 +122,8 @@ const FILES: &[(&str, &str)] = &[
     (SEND, include_str!("../icons/send.svg")),
     (SPARKLE, include_str!("../icons/sparkle.svg")),
     (PUZZLE, include_str!("../icons/puzzle.svg")),
+    (BELL, include_str!("../icons/bell.svg")),
+    (UPDATE, include_str!("../icons/update.svg")),
     (CHEVRON_RIGHT, include_str!("../icons/chevron-right.svg")),
     (CHEVRON_DOWN, include_str!("../icons/chevron-down.svg")),
     (FOLDER_INBOX, include_str!("../icons/folder-inbox.svg")),

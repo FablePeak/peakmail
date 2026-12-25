@@ -15,7 +15,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use crate::ui::{Image, ImageFormat};
+use crate::ui::{ImageFormat, Picture};
 use peakmail_core::{Body, MessageId, html};
 
 /// The largest remote image worth pulling down.
@@ -29,13 +29,32 @@ pub const MAX_REMOTE_BYTES: usize = 8 * 1024 * 1024;
 /// The cache only ever grew: every newsletter opened left its pictures in
 /// memory until quit. Past this the oldest go first, and a message opened
 /// again fetches what it lost.
-const REMOTE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const REMOTE_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+/// How much of what has been drawn NSH keeps decoded, off screen.
+///
+/// Its own answer is a sixteenth of the machine's memory, up to 256 MB, which
+/// a few newsletters fill and nothing gives back while the app runs. What is
+/// on screen is never dropped, however much it takes, and a picture scrolled
+/// back to is decoded again in a few milliseconds.
+const DECODED_BYTES: usize = 48 * 1024 * 1024;
+
+/// The same for the files it has read. A message's own pictures are not among
+/// them, so all this holds is the app's icons.
+const ENCODED_BYTES: usize = 4 * 1024 * 1024;
+
+/// Keeps NSH's picture caches to a size for a mail client.
+pub fn limit_memory() {
+    let decoded = nsh_core::image::budget();
+    decoded.set_limit(decoded.limit().min(DECODED_BYTES));
+    nsh_core::image::loader::loader().set_encoded_limit(ENCODED_BYTES);
+}
 
 /// What has happened to one remote image.
 #[derive(Debug, Clone)]
 pub enum Remote {
     Loading,
-    Ready(Arc<Image>),
+    Ready(Arc<Picture>),
     /// Kept as a sentence, because "this image did not load" with no reason is
     /// the most annoying possible outcome.
     Failed(String),
@@ -155,10 +174,10 @@ impl ImageStore {
 
     pub fn finish(&mut self, url: String, outcome: Remote) {
         if let Remote::Ready(image) = &outcome {
-            self.held += image.bytes.len();
+            self.held += image.held();
         }
         if let Some(Remote::Ready(old)) = self.remote.insert(url.clone(), outcome) {
-            self.held = self.held.saturating_sub(old.bytes.len());
+            self.held = self.held.saturating_sub(old.held());
         }
         self.finished.retain(|u| *u != url);
         self.finished.push_back(url);
@@ -167,7 +186,7 @@ impl ImageStore {
         while self.held > REMOTE_CACHE_BYTES && self.finished.len() > 1 {
             let Some(oldest) = self.finished.pop_front() else { break };
             if let Some(Remote::Ready(image)) = self.remote.remove(&oldest) {
-                self.held = self.held.saturating_sub(image.bytes.len());
+                self.held = self.held.saturating_sub(image.held());
             }
         }
     }
@@ -177,7 +196,7 @@ impl ImageStore {
 ///
 /// Built once when the message opens, so painting a frame never decodes a PNG.
 #[derive(Default)]
-pub struct Embedded(HashMap<String, Arc<Image>>);
+pub struct Embedded(HashMap<String, Arc<Picture>>);
 
 impl Embedded {
     /// Decodes every `cid:` part the body carries and every `data:` URL its
@@ -186,7 +205,7 @@ impl Embedded {
         let mut map = HashMap::new();
 
         for image in &body.inline_images {
-            if let Some(decoded) = decode(&image.mime, image.bytes.clone()) {
+            if let Some(decoded) = decode(&image.mime, &image.bytes) {
                 map.insert(peakmail_core::normalize_content_id(&image.content_id), decoded);
             }
         }
@@ -200,7 +219,7 @@ impl Embedded {
             // The only base64 in the app crate, and it belongs to the net
             // crate's encoder — one implementation, already tested.
             if let Some(bytes) = peakmail_net::encoding::base64_decode(base64)
-                && let Some(decoded) = decode(mime, bytes)
+                && let Some(decoded) = decode(mime, &bytes)
             {
                 map.insert(base64.clone(), decoded);
             }
@@ -209,7 +228,7 @@ impl Embedded {
         Self(map)
     }
 
-    pub fn get(&self, key: &str) -> Option<&Arc<Image>> {
+    pub fn get(&self, key: &str) -> Option<&Arc<Picture>> {
         self.0.get(key)
     }
 
@@ -228,12 +247,12 @@ impl Embedded {
 ///
 /// Senders label images wrongly often enough that sniffing is not paranoia —
 /// `image/jpg`, `application/octet-stream` and a plain `image` all turn up.
-pub fn decode(mime: &str, bytes: Vec<u8>) -> Option<Arc<Image>> {
+pub fn decode(mime: &str, bytes: &[u8]) -> Option<Arc<Picture>> {
     if bytes.is_empty() {
         return None;
     }
-    let format = format_from_mime(mime).or_else(|| sniff(&bytes))?;
-    Some(Arc::new(Image::from_bytes(format, bytes)))
+    let format = format_from_mime(mime).or_else(|| sniff(bytes))?;
+    Some(Arc::new(Picture::new(format, bytes)))
 }
 
 fn format_from_mime(mime: &str) -> Option<ImageFormat> {
@@ -412,16 +431,16 @@ mod tests {
 
     #[test]
     fn a_declared_type_picks_the_format() {
-        assert!(decode("image/png", PNG.to_vec()).is_some());
-        assert!(decode("image/jpeg", vec![1, 2, 3]).is_some());
+        assert!(decode("image/png", PNG).is_some());
+        assert!(decode("image/jpeg", &[1, 2, 3]).is_some());
         // Parameters and case are both things senders vary.
-        assert!(decode("IMAGE/PNG; name=logo.png", PNG.to_vec()).is_some());
+        assert!(decode("IMAGE/PNG; name=logo.png", PNG).is_some());
     }
 
     #[test]
     fn a_wrong_or_missing_type_falls_back_to_the_bytes() {
         // `application/octet-stream` on a PNG is common enough to matter.
-        assert!(decode("application/octet-stream", PNG.to_vec()).is_some());
+        assert!(decode("application/octet-stream", PNG).is_some());
     }
 
     #[test]
@@ -441,20 +460,20 @@ mod tests {
         let webp = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\0\0\0\0\x7f\x07\0\x37\x04\0";
         assert_eq!(dimensions(webp), Some((1920, 1080)));
         assert_eq!(dimensions(b"%PDF-1.7"), None);
-        assert!(decode("", vec![0xff, 0xd8, 0xff, 0]).is_some(), "JPEG magic");
-        assert!(decode("", b"GIF89a...".to_vec()).is_some());
+        assert!(decode("", &[0xff, 0xd8, 0xff, 0]).is_some(), "JPEG magic");
+        assert!(decode("", b"GIF89a...").is_some());
 
         // Nothing to go on: better to show the alt text than to hand the renderer
         // bytes it will fail to decode.
-        assert!(decode("text/html", b"<html>".to_vec()).is_none());
-        assert!(decode("image/png", Vec::new()).is_none(), "empty is not an image");
+        assert!(decode("text/html", b"<html>").is_none());
+        assert!(decode("image/png", &[]).is_none(), "empty is not an image");
     }
 
     #[test]
     fn svg_is_not_treated_as_an_image() {
         // A document format with scripting and remote references; rendering
         // one from a stranger is a different decision than a bitmap.
-        assert!(decode("image/svg+xml", b"<svg/>".to_vec()).is_none());
+        assert!(decode("image/svg+xml", b"<svg/>").is_none());
     }
 
     #[test]
@@ -529,13 +548,14 @@ mod cache_tests {
     use super::*;
 
     fn picture(bytes: usize) -> Remote {
-        Remote::Ready(Arc::new(Image::from_bytes(ImageFormat::Png, vec![0; bytes])))
+        Remote::Ready(Arc::new(Picture::new(ImageFormat::Png, &vec![0; bytes])))
     }
 
     #[test]
     fn the_remote_cache_lets_the_oldest_go_past_its_budget() {
         let mut store = ImageStore::default();
-        let size = REMOTE_CACHE_BYTES / 4 + 1;
+        // As drawn, a picture is a third longer than its file.
+        let size = REMOTE_CACHE_BYTES / 4 * 3 / 4 + 1;
         for n in 0..4 {
             store.finish(format!("https://example.com/{n}.png"), picture(size));
         }

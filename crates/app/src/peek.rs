@@ -5,15 +5,25 @@
 //! fetched for this, since moving the pointer is not asking for a download.
 //!
 //! It lets go of the picture as soon as the pointer leaves.
+//!
+//! And the picture itself, large and in the window, once it is pressed: see
+//! [`Viewer`].
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::ui::prelude::*;
-use crate::ui::{AnyElement, Context, Image, Position, SharedString, Task, Window, div, img, px};
+use crate::ui::{AnyElement, Context, Picture, Position, SharedString, Task, Window, div, img, px};
 use peakmail_core::MessageId;
 
-use crate::{compose::Composer, images, popup, theme::Theme, workspace::Workspace};
+use crate::{
+    compose::Composer,
+    i18n::tr,
+    images,
+    popup::{self, ButtonKind},
+    theme::Theme,
+    workspace::Workspace,
+};
 
 /// How long the pointer rests first. Crossing a row of names on the way to
 /// something else opens nothing.
@@ -34,6 +44,12 @@ const WORDS: f32 = 44.;
 /// to be a picture that fills the memory.
 const MOST_PIXELS: u64 = 80_000_000;
 
+/// What the viewer keeps clear around a picture: the window's edge, and the
+/// sheet's own padding, name and buttons.
+const VIEWER_ROOM: (f32, f32) = (120., 190.);
+/// The narrowest the viewer gets, so that its name and buttons fit.
+const VIEWER_LEAST: f32 = 420.;
+
 /// Whose file it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Of {
@@ -43,10 +59,31 @@ pub(crate) enum Of {
 
 /// A picture being looked at.
 struct Shown {
-    picture: Arc<Image>,
+    picture: Arc<Picture>,
     pixels: (u32, u32),
     name: SharedString,
     bytes: usize,
+}
+
+/// A picture of the open message, shown over the window.
+///
+/// Here rather than in another program, for the reason a file is saved and not
+/// opened: what an attachment says it is does not get to pick what runs.
+pub(crate) struct Viewer {
+    message: MessageId,
+    index: usize,
+    shown: Shown,
+}
+
+impl Viewer {
+    /// `None` when the bytes are not a picture that can be drawn.
+    pub(crate) fn open(message: MessageId, index: usize, mime: &str, name: String, bytes: Vec<u8>) -> Option<Self> {
+        Some(Self { message, index, shown: open(mime, name, bytes)? })
+    }
+
+    pub(crate) fn message(&self) -> MessageId {
+        self.message
+    }
 }
 
 /// What the pointer rests on, and the picture once it is ready.
@@ -74,16 +111,14 @@ fn open(mime: &str, name: String, bytes: Vec<u8>) -> Option<Shown> {
     if u64::from(pixels.0) * u64::from(pixels.1) > MOST_PIXELS {
         return None;
     }
-    let picture = images::decode(mime, bytes)?;
-    // Made here, off the thread that draws: it is as long as the file.
-    picture.source();
+    let picture = images::decode(mime, &bytes)?;
     Some(Shown { picture, pixels, name: name.into(), bytes: size })
 }
 
 /// The size a picture is shown at: whole, and never larger than it is.
-fn fit((width, height): (u32, u32)) -> (f32, f32) {
+fn fit((width, height): (u32, u32), room: (f32, f32)) -> (f32, f32) {
     let (width, height) = (width.max(1) as f32, height.max(1) as f32);
-    let scale = (ROOM.0 / width).min(ROOM.1 / height).min(1.);
+    let scale = (room.0 / width).min(room.1 / height).min(1.);
     ((width * scale).max(1.), (height * scale).max(1.))
 }
 
@@ -97,6 +132,34 @@ fn place(at: Position, (width, height): (f32, f32), window: (f32, f32)) -> (f32,
         false => below,
     };
     (left, top)
+}
+
+impl Shown {
+    /// Its size in pixels, and in bytes.
+    fn about(&self) -> SharedString {
+        format!(
+            "{} \u{00D7} {}  \u{00B7}  {}",
+            self.pixels.0,
+            self.pixels.1,
+            peakmail_core::format_size(self.bytes.min(u32::MAX as usize) as u32),
+        )
+        .into()
+    }
+}
+
+/// The size the viewer draws a picture at. Whole, but for one far taller than
+/// it is wide, a screenshot of a page mostly: whole it would be too small to
+/// read, so it is as wide as there is room for and scrolls.
+fn view((width, height): (u32, u32), room: (f32, f32)) -> (f32, f32) {
+    let tall = height > width.saturating_mul(2);
+    fit((width, height), if tall { (room.0, f32::MAX) } else { room })
+}
+
+/// The window's size.
+fn window_size() -> (f32, f32) {
+    Window::drawing()
+        .window_bounds()
+        .map_or((f32::MAX, f32::MAX), |(.., width, height, _)| (width, height))
 }
 
 impl Peek {
@@ -113,18 +176,9 @@ impl Peek {
 
     pub(crate) fn render(&self, theme: &Theme) -> Option<AnyElement> {
         let shown = self.shown.as_ref()?;
-        let (width, height) = fit(shown.pixels);
+        let (width, height) = fit(shown.pixels, ROOM);
         let card = (width.max(LEAST) + EDGE, height + EDGE + WORDS);
-        let window = Window::drawing()
-            .window_bounds()
-            .map_or((f32::MAX, f32::MAX), |(.., width, height, _)| (width, height));
-        let (left, top) = place(self.at, card, window);
-        let about = format!(
-            "{} \u{00D7} {}  \u{00B7}  {}",
-            shown.pixels.0,
-            shown.pixels.1,
-            peakmail_core::format_size(shown.bytes.min(u32::MAX as usize) as u32),
-        );
+        let (left, top) = place(self.at, card, window_size());
         Some(
             popup::menu("picture-peek", theme)
                 .absolute()
@@ -148,7 +202,7 @@ impl Peek {
                             div()
                                 .text_size(theme.small_text_size)
                                 .text_color(theme.text_faint)
-                                .child(SharedString::from(about)),
+                                .child(shown.about()),
                         ),
                 )
                 .into_any_element(),
@@ -157,6 +211,82 @@ impl Peek {
 }
 
 impl Workspace {
+    /// The picture being looked at, large. A press beside it or Escape closes it.
+    pub(crate) fn render_viewer(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let Viewer { message, index, shown } = self.viewer.as_ref()?;
+        let (message, index, name) = (*message, *index, shown.name.to_string());
+        let window = window_size();
+        let room = ((window.0 - VIEWER_ROOM.0).max(1.), (window.1 - VIEWER_ROOM.1).max(1.));
+        let (width, height) = view(shown.pixels, room);
+        Some(
+            popup::scrim("viewer-scrim", theme)
+                .justify_center()
+                .on_click(cx.listener(|this, _, _, cx| this.close_viewer(cx)))
+                .child(
+                    popup::sheet("viewer", theme)
+                        .w(px(width.max(VIEWER_LEAST) + 34.))
+                        .p_4()
+                        .gap_3()
+                        .child(
+                            div()
+                                .id("viewer-picture")
+                                .max_h(px(room.1))
+                                .overflow_y_scroll()
+                                .child(
+                                    div().flex().justify_center().child(
+                                        img(shown.picture.source())
+                                            .w(px(width))
+                                            .h(px(height))
+                                            .flex_shrink_0(),
+                                    ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(div().truncate().text_color(theme.text).child(shown.name.clone()))
+                                        .child(
+                                            div()
+                                                .text_size(theme.small_text_size)
+                                                .text_color(theme.text_faint)
+                                                .truncate()
+                                                .child(shown.about()),
+                                        ),
+                                )
+                                .child(
+                                    popup::button("viewer-close", theme, ButtonKind::Secondary)
+                                        .tooltip("Esc")
+                                        .on_click(cx.listener(|this, _, _, cx| this.close_viewer(cx)))
+                                        .child(tr("Close")),
+                                )
+                                .child(
+                                    popup::button("viewer-save", theme, ButtonKind::Primary)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.close_viewer(cx);
+                                            this.save_attachment(message, index, name.clone(), cx);
+                                        }))
+                                        .child(tr("Save to Downloads")),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    pub(crate) fn close_viewer(&mut self, cx: &mut Context<Self>) {
+        if self.viewer.take().is_some() {
+            cx.notify_panes(crate::ui::panes::OVERLAY);
+        }
+    }
+
     /// The pointer came to rest on an attachment of the open message at `at`,
     /// or left it.
     pub(crate) fn peek_attachment(
@@ -238,11 +368,14 @@ mod tests {
 
     #[test]
     fn a_picture_is_shown_whole_and_never_enlarged() {
-        assert_eq!(fit((16, 16)), (16., 16.));
-        assert_eq!(fit((3600, 1400)), (360., 140.));
-        assert_eq!(fit((1000, 2800)), (100., 280.));
+        assert_eq!(fit((16, 16), ROOM), (16., 16.));
+        assert_eq!(fit((3600, 1400), ROOM), (360., 140.));
+        assert_eq!(fit((1000, 2800), ROOM), (100., 280.));
+        // A long screenshot is as wide as it can be, to be read, and scrolls.
+        assert_eq!(view((1244, 2753), (1160., 700.)), (1160., 2753. * (1160. / 1244.)));
+        assert_eq!(view((3000, 4000), (1160., 700.)), (525., 700.));
         // One pixel high is still a pixel.
-        assert_eq!(fit((36_000, 1)), (360., 1.));
+        assert_eq!(fit((36_000, 1), ROOM), (360., 1.));
     }
 
     #[test]

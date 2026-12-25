@@ -96,6 +96,22 @@ pub struct Settings {
     /// arrives. Somebody who never wanted a CRM has a mail client that is
     /// exactly what it was before there was one.
     pub clients: bool,
+    /// Whether mail that arrives by itself is announced by the system.
+    ///
+    /// This and the three after it are written only once changed: a file with
+    /// a key it does not know stops an older version from starting.
+    #[serde(skip_serializing_if = "is_on")]
+    pub notify_mail: bool,
+    /// Whether a new version of PeakMail is.
+    #[serde(skip_serializing_if = "is_on")]
+    pub notify_updates: bool,
+    /// Whether to look for a new version without being asked.
+    #[serde(skip_serializing_if = "is_on")]
+    pub check_updates: bool,
+    /// Whether a new version that was found is downloaded straight away, so
+    /// that one press installs it. Never installed without that press.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub download_updates: bool,
     /// Whether "No Thanks" was the answer to the sidebar's offer to make
     /// PeakMail the app that opens email links.
     ///
@@ -153,12 +169,20 @@ impl Default for Settings {
             follow_ups: false,
             scanning: Vec::new(),
             clients: false,
+            notify_mail: true,
+            notify_updates: true,
+            check_updates: true,
+            download_updates: false,
             default_mail_declined: false,
             demo: false,
             language: crate::i18n::Language::System,
             retired_folder_sort: None,
         }
     }
+}
+
+fn is_on(setting: &bool) -> bool {
+    *setting
 }
 
 /// One extension switched on for one mailbox.
@@ -734,6 +758,27 @@ mod tests {
         shown.save_to(&path).unwrap();
         assert!(Settings::load_from(&path).unwrap().status_bar);
 
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn notifications_and_updates_are_on_until_turned_off_and_that_is_remembered() {
+        let dir = temp_dir("notifications");
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "theme = \"dark\"\n").unwrap();
+        let mut settings = Settings::load_from(&path).expect("an older file still parses");
+        assert!(settings.notify_mail && settings.notify_updates && settings.check_updates);
+        assert!(!settings.download_updates);
+
+        settings.save_to(&path).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(!written.contains("notify_") && !written.contains("_updates"), "an older version can read it");
+
+        settings.notify_mail = false;
+        settings.check_updates = false;
+        settings.download_updates = true;
+        settings.save_to(&path).unwrap();
+        assert_eq!(Settings::load_from(&path).unwrap(), settings);
         std::fs::remove_file(&path).ok();
     }
 
