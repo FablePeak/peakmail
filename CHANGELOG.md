@@ -5,7 +5,7 @@ A section here for a version, if there is one, is its release notes;
 notes are the commit subjects since the last tag. Write for someone who has the
 app and not the source: what changed for them, not which files moved.
 
-## Unreleased
+## 0.3.4
 
 **Fixed:**
 
