@@ -42,6 +42,8 @@ deleted one used to have the whole list read again.
   shortcuts in a row, as in `e` `e`, was ignored. Both now count.
 - A message could not be dragged to a folder by its avatar.
 - After an update PeakMail could write a crash report as the old version closed.
+- A new version that was downloaded and not installed was left in the temporary
+  folder, sixty megabytes each time. PeakMail clears those away when it starts.
 - When an account could not be synced, the log did not say why.
 
 ## 0.3.5

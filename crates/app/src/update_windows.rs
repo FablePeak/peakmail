@@ -206,6 +206,50 @@ pub fn take_over() {
         && let Some(folder) = program.parent()
     {
         remove_leftovers(folder);
+        // Nothing waits for these, and they are large.
+        std::thread::spawn(|| remove_unpacked(&std::env::temp_dir(), is_running));
+    }
+}
+
+/// Deletes the versions that copies of PeakMail which are gone downloaded and
+/// did not install: one quit before that never clears its own away.
+fn remove_unpacked(temp: &Path, running: impl Fn(u32) -> bool) {
+    let Ok(entries) = std::fs::read_dir(temp) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        // As `verify` and `download` name them.
+        let unpacked = name.strip_prefix("peakmail-new-").and_then(|rest| rest.split_once('-')).map(|(id, _)| id);
+        let archive = || {
+            let rest = name.strip_prefix("peakmail-update-")?.strip_suffix(".zip")?;
+            rest.rsplit_once('-').map(|(_, id)| id)
+        };
+        let Some(id) = unpacked.or_else(archive).and_then(|id| id.parse().ok()) else { continue };
+        if running(id) {
+            continue;
+        }
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => std::fs::remove_dir_all(entry.path()).ok(),
+            Ok(kind) if kind.is_file() => std::fs::remove_file(entry.path()).ok(),
+            _ => None,
+        };
+    }
+}
+
+fn is_running(process: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+
+    // SAFETY: a handle that is null is not used, and one that is not is closed.
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, process);
+        if handle.is_null() {
+            return false;
+        }
+        // One that has ended is there for as long as somebody has it open.
+        let running = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
+        CloseHandle(handle);
+        running
     }
 }
 
@@ -349,6 +393,36 @@ mod tests {
         }
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn what_a_copy_that_is_gone_unpacked_goes_too() {
+        let dir = folder("unpacked");
+        for name in ["peakmail-new-11-0", "peakmail-new-12-0", "peakmail-newer", "peakmail-new-mail-1"] {
+            std::fs::create_dir_all(dir.join(name).join("PeakMail")).unwrap();
+            std::fs::write(dir.join(name).join("PeakMail").join("peakmail.exe"), "").unwrap();
+        }
+        for name in ["peakmail-update-0.4.0-11.zip", "peakmail-update-0.4.0-12.zip", "peakmail-update-notes.zip"] {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+        remove_unpacked(&dir, |id| id == 12);
+        let mut left: Vec<_> =
+            std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "peakmail-new-12-0",
+                "peakmail-new-mail-1",
+                "peakmail-newer",
+                "peakmail-update-0.4.0-12.zip",
+                "peakmail-update-notes.zip"
+            ]
+        );
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert!(is_running(std::process::id()));
+        assert!(!is_running(u32::MAX - 3));
     }
 
     #[test]
