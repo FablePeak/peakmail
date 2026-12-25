@@ -160,6 +160,7 @@ turning a preset back on is uncommenting it.
 
 Sync is local-first: the first pass pulls the newest `initial_limit` messages
 per folder (not a decade of archive before you can read today's mail), and
-later passes ask only for UIDs above the highest one stored — one round trip,
-usually zero messages. `BODY.PEEK[]` throughout, so syncing never marks mail
-read as a side effect.
+later passes download only what is above the highest UID stored, which is
+usually nothing. They also ask for the flags of the messages already here, so
+what you read, archive or delete elsewhere shows here too. `BODY.PEEK[]`
+throughout, so syncing never marks mail read as a side effect.

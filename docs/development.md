@@ -389,11 +389,10 @@ now, so nothing stands in front of it but the agent itself.
 
 - **An HTML message is written as text**, with the same marks for bold, lists
   and links.
-- **Changes made elsewhere do not arrive.** Archiving, moving and flagging are
-  written back to the server now, through a queue that survives being offline;
-  the other direction is not. Sync only asks for UIDs above the highest one it
-  has, so a message you archived on your phone stays in the inbox here until
-  something else moves it.
+- **Changes made elsewhere arrive with a sync.** Each sync of a folder asks for
+  the flags of the messages already here, so one read, archived or deleted on
+  your phone is marked or removed here too. A change made here that has not
+  reached the server yet wins over the server's answer.
 - **Drafts stay on this computer.** They are listed under Drafts in the
   sidebar, but not synced to the IMAP Drafts folder.
 - **A permanent delete cannot be undone.** Deleting out of the Trash removes
