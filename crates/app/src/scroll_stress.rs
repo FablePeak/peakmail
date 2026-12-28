@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use crate::ui::{self, Entity, ScrollStrategy, panes};
 use crate::workspace::Workspace;
 use nsh_core::element::next_frame;
+use peakmail_core::InboxTab;
 
 static FAILED: AtomicBool = AtomicBool::new(false);
 
@@ -31,9 +32,13 @@ pub fn pane(elapsed: Duration) {
 
 pub fn run(workspace: Entity<Workspace>) {
     ui::spawn_local(async move {
-        let outcome = match std::env::var_os("PEAKMAIL_STRESS_READER") {
-            Some(_) => reader(workspace).await,
-            None => exercise(workspace).await,
+        let asked = |name| std::env::var_os(name).is_some();
+        let outcome = if asked("PEAKMAIL_STRESS_READER") {
+            reader(workspace).await
+        } else if asked("PEAKMAIL_STRESS_TABS") {
+            tabs(workspace).await
+        } else {
+            exercise(workspace).await
         };
         if let Err(e) = outcome {
             FAILED.store(true, Ordering::Relaxed);
@@ -250,6 +255,113 @@ async fn search(workspace: &Entity<Workspace>) -> anyhow::Result<()> {
         frames.iter().filter(|d| d.as_millis() >= 25).count(),
     );
     Ok(())
+}
+
+/// Goes round the tabs of an inbox, at a reader's pace and then as fast as
+/// they can be pressed: when the rows of the new one are up, when all of them
+/// are, what it did to the frames, and how much was drawn and worked for it.
+///
+/// Run with PEAKMAIL_STRESS_TABS=1 as well, and with `--db` on a copy of a
+/// mailbox to try it on real mail.
+async fn tabs(workspace: Entity<Workspace>) -> anyhow::Result<()> {
+    let state = || {
+        ui::with_app(|app| workspace.update(app, |w, _| w.tab_landed()))
+            .ok_or_else(|| anyhow::anyhow!("window closed"))
+    };
+    let opened = Instant::now();
+    while state()?.1.is_none() {
+        next_frame().await;
+        anyhow::ensure!(opened.elapsed() < Duration::from_secs(30), "list did not load");
+    }
+    // Whether the first message of the tab is the one in the reader.
+    let read = || {
+        ui::with_app(|app| {
+            workspace.update(app, |w, _| {
+                w.selected_envelope().map(|e| e.id) == w.open.as_ref().map(|open| open.envelope.id)
+            })
+        }) == Some(true)
+    };
+    smol::Timer::after(Duration::from_secs(2)).await;
+
+    for (phase, pause) in [("slow", 900), ("quick", 120)] {
+        let (mut first, mut whole, mut frames, mut opened) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        ROWS.set(0);
+        PANES.set(0);
+        PANE_TIME.set(Duration::ZERO);
+        let (began, worked) = (Instant::now(), cpu_time());
+        let steps = 20;
+        for step in 1..=steps {
+            let tab = InboxTab::ALL[step % InboxTab::ALL.len()];
+            let (before, _) = state()?;
+            let pressed = Instant::now();
+            ui::with_app(|app| workspace.update(app, |w, cx| w.set_tab(tab, cx)));
+            let (mut last, mut up, mut all, mut open) = (pressed, None, None, None);
+            while pressed.elapsed() < Duration::from_millis(pause) {
+                next_frame().await;
+                let now = Instant::now();
+                frames.push(now.duration_since(last));
+                last = now;
+                let (revision, landed) = state()?;
+                if up.is_none() && revision != before {
+                    up = Some(pressed.elapsed());
+                }
+                if open.is_none() && up.is_some() && read() {
+                    open = Some(pressed.elapsed());
+                }
+                if all.is_none() && landed == Some(tab) {
+                    all = Some(pressed.elapsed());
+                }
+            }
+            first.extend(up);
+            whole.extend(all);
+            opened.extend(open);
+        }
+        let (took, worked) = (began.elapsed(), cpu_time() - worked);
+        for times in [&mut first, &mut whole, &mut frames, &mut opened] {
+            times.sort_unstable();
+        }
+        let ms = |times: &[Duration], part: usize| match times.len() {
+            0 => f64::NAN,
+            n => times[(n - 1) * part / 100].as_secs_f64() * 1000.,
+        };
+        println!(
+            "tab-stress {phase} first_p50={:.0}ms first_max={:.0}ms read_p50={:.0}ms read_max={:.0}ms whole={}/{steps} whole_p50={:.0}ms \
+             frame_p95={:.1}ms frame_max={:.1}ms over25={} rows={} panes={} pane_ms={:.0} cpu_per_switch={:.0}ms of {:.0}ms",
+            ms(&first, 50),
+            ms(&first, 100),
+            ms(&opened, 50),
+            ms(&opened, 100),
+            whole.len(),
+            ms(&whole, 50),
+            ms(&frames, 95),
+            ms(&frames, 100),
+            frames.iter().filter(|d| d.as_millis() >= 25).count(),
+            ROWS.get(),
+            PANES.get(),
+            PANE_TIME.get().as_secs_f64() * 1000.,
+            worked.as_secs_f64() * 1000. / steps as f64,
+            took.as_secs_f64() * 1000. / steps as f64,
+        );
+    }
+    println!("tab-stress OK");
+    Ok(())
+}
+
+/// The processor time this program has used, on all its threads.
+#[cfg(windows)]
+fn cpu_time() -> Duration {
+    use windows_sys::Win32::{Foundation::FILETIME, System::Threading::{GetCurrentProcess, GetProcessTimes}};
+    let mut times = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
+    let [created, exited, kernel, user] = &mut times;
+    // SAFETY: the handle is this process's own, and the four places outlive the call.
+    unsafe { GetProcessTimes(GetCurrentProcess(), created, exited, kernel, user) };
+    let hundreds = |t: &FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    Duration::from_nanos((hundreds(kernel) + hundreds(user)) * 100)
+}
+
+#[cfg(not(windows))]
+fn cpu_time() -> Duration {
+    Duration::ZERO
 }
 
 /// Moves the selection about faster than messages can be read, back to where

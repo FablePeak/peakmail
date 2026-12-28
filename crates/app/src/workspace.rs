@@ -573,6 +573,11 @@ pub struct Workspace {
     /// Where the rows on screen are from. Another folder's stay up until those
     /// of the one just opened are read, and nothing may be done to them then.
     rows_of: Option<Scope>,
+    /// Whether the rows are only the first page of the list, whose length is
+    /// not known yet.
+    pub(crate) paged: bool,
+    /// Whether the next reload is for another tab of the same inbox.
+    tab_opened: bool,
     /// Changes made here that the store has not finished writing. What is read
     /// from it meanwhile is how things were.
     writing: usize,
@@ -839,6 +844,8 @@ impl Workspace {
             list_mark: None,
             recheck: Default::default(),
             rows_of: None,
+            paged: false,
+            tab_opened: false,
             writing: 0,
             written: 0,
             reload_owed: false,
@@ -1035,8 +1042,16 @@ impl Workspace {
         self.label_filter = None;
         self.selected = 0;
         self.chosen = None;
+        self.revealing = None;
         self.clear_marks();
+        // The rows up are the last tab's until this one's are read, and
+        // nothing may be done to them under the name of another.
+        self.rows_of = None;
+        self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.tab_opened = true;
         self.reload(cx);
+        // The tab answers the press; its rows follow.
+        cx.notify_panes(panes::LIST);
     }
 
     pub(crate) fn toggle_inbox_tabs(&mut self, cx: &mut Context<Self>) {
@@ -1064,6 +1079,16 @@ impl Workspace {
             (query, true) => *query == Query::All,
             (query, false) => *query == Query::Text(text.to_string()),
         })
+    }
+
+    /// Which rows are up, and the tab they are all of once they all are.
+    #[cfg(debug_assertions)]
+    pub(crate) fn tab_landed(&self) -> (u64, Option<InboxTab>) {
+        let tab = self.landed_query.as_ref().and_then(|(_, query, _)| match query {
+            Query::In(tab, _) => Some(*tab),
+            _ => None,
+        });
+        (self.row_revision, tab)
     }
 
     /// What to mark in the rows, while the list shows what a search found.
@@ -1300,6 +1325,7 @@ impl Workspace {
         let generation = self.generation;
         self.reload_owed = false;
         let since = self.as_written();
+        let tab_opened = std::mem::take(&mut self.tab_opened);
 
         let store = self.store.clone();
         let scope = self.listed_scope();
@@ -1385,6 +1411,15 @@ impl Workspace {
                 if let Ok(page) = page {
                     let _ = page_tx.try_send(page);
                 }
+                // On the way through the tabs only the page of each is seen,
+                // and the rest is most of the work.
+                let landed = Instant::now();
+                while tab_opened
+                    && landed.elapsed() < TAB_RESTS
+                    && newest.load(Ordering::Relaxed) == generation
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 if newest.load(Ordering::Relaxed) != generation {
                     anyhow::bail!("superseded");
                 }
@@ -1424,13 +1459,20 @@ impl Workspace {
                     this.list_landed = true;
                     this.rows_of = Some(scope);
                     this.replace_rows(page.into(), cx);
+                    this.paged = true;
                     this.selected = this.chosen
                         .and_then(|id| row_for(&this.envelopes, id))
                         .unwrap_or(0);
+                    let had_open = this.open.is_some();
                     if this.revealing.is_none() {
                         this.sync_open_message(Showing::Landed, cx);
                     }
-                    cx.notify();
+                    // Another tab is another list, and the rest of the window
+                    // is as it was. The message draws itself when it is read.
+                    match tab_opened && had_open == this.open.is_some() {
+                        true => cx.notify_panes(LIST_LANDED),
+                        false => cx.notify(),
+                    }
                     true
                 });
                 if !matches!(landed, Ok(true)) {
@@ -1462,6 +1504,7 @@ impl Workspace {
                 this.rows_of = Some(scope);
                 let revealing = this.revealing.take();
                 let mut why = Showing::Landed;
+                let had_open = this.open.is_some();
 
                 match result {
                     Ok(reading) => {
@@ -1523,8 +1566,10 @@ impl Workspace {
                 // against a cache. Costs nothing at all when nothing is
                 // installed, and nothing after the first pass over a page.
                 this.decorate_messages(cx);
+                let only_list = tab_opened && revealing.is_none() && had_open == this.open.is_some();
                 match asked_is_search {
                     true => cx.notify_panes(OPEN_MESSAGE | panes::LIST),
+                    false if only_list => cx.notify_panes(LIST_LANDED),
                     false => cx.notify(),
                 }
                 if this.reload_owed {
@@ -1556,6 +1601,7 @@ impl Workspace {
     fn replace_rows(&mut self, rows: MessageRows, cx: &mut Context<Self>) {
         let old = std::mem::replace(&mut self.envelopes, rows);
         self.list_mark = None;
+        self.paged = false;
         self.rows_changed();
         // Freeing the strings of an entire mailbox on the UI thread can
         // stall the first scroll after a search or background refresh.
@@ -4075,6 +4121,13 @@ impl Workspace {
         self.pane_widths().0
     }
 
+    /// What the sidebar and the list leave for the message.
+    pub(crate) fn reader_width(&self) -> f32 {
+        let gaps = if self.sidebar_visible { 3. } else { 2. } * tokens::PANE_GAP;
+        let (sidebar, list) = self.pane_widths();
+        self.window_width - tokens::RAIL_WIDTH - gaps - sidebar - list
+    }
+
     /// Switches the language of everything on screen.
     pub(crate) fn apply_language(&mut self, language: crate::i18n::Language, cx: &mut Context<Self>) {
         if self.settings.language == language {
@@ -5968,6 +6021,9 @@ enum Reading {
 /// than any window is tall, few enough to read in a couple of milliseconds.
 const FIRST_PAGE: usize = 300;
 
+/// How long a tab is stayed on before the rest of it is read.
+const TAB_RESTS: Duration = Duration::from_millis(250);
+
 /// How close together two selections have to be to count as travelling.
 ///
 /// Slower than key repeat, so holding an arrow key or backspace reads as one
@@ -7037,6 +7093,9 @@ pub(crate) const OPEN_MESSAGE: u32 = panes::TOP
     | panes::READER
     | panes::STATUS
     | panes::OVERLAY;
+
+/// The parts that show the list, and where in it the selection is.
+const LIST_LANDED: u32 = panes::LIST | panes::COMMAND | panes::STATUS;
 
 /// The parts that show how much is unread where.
 const FOLDER_COUNTS: u32 = panes::TOP

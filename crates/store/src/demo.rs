@@ -9,7 +9,7 @@
 use crate::{IncomingMessage, Store};
 use anyhow::Result;
 use peakmail_core::{
-    AccountId, Address, Attachment, Flags, InlineImage, MailboxId, MailboxRole,
+    AccountId, Address, Attachment, Flags, InboxTab, InlineImage, MailboxId, MailboxRole,
     unsubscribe::ListUnsubscribe,
 };
 
@@ -113,6 +113,23 @@ pub fn create(
 /// first inbox so the requested count is also the size of the list.
 pub fn create_scroll_demo(path: &std::path::Path, count: usize) -> Result<(Store, usize)> {
     create_demo(path, count, |_| {}, true)
+}
+
+/// Sorts what [`create_scroll_demo`] made into Gmail's tabs. Three messages in
+/// ten are left for Primary.
+pub fn sort_into_tabs(store: &Store, count: usize) -> Result<()> {
+    let Some(inbox) = store.mailboxes()?.into_iter().find(|m| m.role == MailboxRole::Inbox) else {
+        return Ok(());
+    };
+    let of = |digits: &[u32]| (1..=count as u32).filter(|uid| digits.contains(&(uid % 10))).collect();
+    let found = [
+        (InboxTab::Promotions, of(&[0, 1, 2])),
+        (InboxTab::Social, of(&[3, 4])),
+        (InboxTab::Updates, of(&[5])),
+        (InboxTab::Forums, of(&[6])),
+    ];
+    store.put_in_tabs(inbox.id, (1, count as u32), &found)?;
+    Ok(())
 }
 
 fn create_demo(

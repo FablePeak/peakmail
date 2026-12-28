@@ -132,6 +132,70 @@ fn tab_face(tab: InboxTab) -> (&'static str, &'static str) {
     }
 }
 
+/// How much the tabs of an inbox have room to say.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TabRoom {
+    /// The name and the count of every one.
+    Names,
+    /// The name of the open one, and the counts of all.
+    Counts,
+    /// The open one's name and count, and whether the others have any unread.
+    Marks,
+}
+
+/// The count of a tab that is not open, no wider than it takes to say that
+/// there are many.
+fn short_count(unread: usize) -> String {
+    match unread {
+        0..100 => unread.to_string(),
+        _ => "99+".to_owned(),
+    }
+}
+
+/// What fits in a list this wide, going by how wide letters usually are.
+///
+/// The same whichever tab is open, or the counts would come and go on the way
+/// from one to the next.
+fn tab_room(list_width: f32, names: [&str; 5], unread: [usize; 5]) -> TabRoom {
+    /// A letter of a name in bold, and of a count.
+    const LETTER: f32 = 7.2;
+    const DIGIT: f32 = 6.8;
+    /// What is left to see of a name that is cut short.
+    const CUT_NAME: f32 = 56.;
+    const MARK: f32 = 16.;
+
+    let counted = |unread: usize, count: String| match unread {
+        0 => 0.,
+        _ => TAB_GAP + count.chars().count() as f32 * DIGIT,
+    };
+    // The bar's own padding, less what the first and last tab have of theirs.
+    let room = |pad: f32| list_width - 1. - (ROW_LEFT - pad) - (ROW_RIGHT - 8.);
+
+    let named: f32 = names
+        .iter()
+        .zip(unread)
+        .map(|(name, n)| {
+            2. * TAB_PAD_NAMED + MARK + TAB_GAP + name.chars().count() as f32 * LETTER + counted(n, grouped(n))
+        })
+        .sum();
+    if named <= room(TAB_PAD_NAMED) {
+        return TabRoom::Names;
+    }
+    let closed = unread.map(|n| 2. * TAB_PAD + MARK + counted(n, short_count(n)));
+    let opened = unread.map(|n| 2. * TAB_PAD + MARK + TAB_GAP + CUT_NAME + counted(n, grouped(n)));
+    let extra = opened.iter().zip(&closed).map(|(open, closed)| open - closed).fold(0., f32::max);
+    match closed.iter().sum::<f32>() + extra <= room(TAB_PAD) {
+        true => TabRoom::Counts,
+        false => TabRoom::Marks,
+    }
+}
+
+/// The room at either side of a tab, with all their names and without, and
+/// between what is in it.
+const TAB_PAD_NAMED: f32 = 8.;
+const TAB_PAD: f32 = 6.;
+const TAB_GAP: f32 = 6.;
+
 /// The bar over the list, with its filters.
 const HEADER_HEIGHT: f32 = 40.;
 
@@ -391,14 +455,17 @@ impl Workspace {
     /// The tabs of an inbox that has them, with what is unread in each.
     ///
     /// All of them with their names where the list is wide enough, else only
-    /// the open one, and the others by their marks.
+    /// the open one, and the others by their marks. See [`TabRoom`].
     fn render_inbox_tabs(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let open = self.open_tab()?;
         let counts = self.tab_counts()?;
-        let named = self.list_width() >= 640.;
+        let unread = counts.map(|count| count.unread_threads as usize);
+        let room = tab_room(self.list_width(), InboxTab::ALL.map(|tab| tab_face(tab).1), unread);
+        let named = room == TabRoom::Names;
+        let pad = if named { TAB_PAD_NAMED } else { TAB_PAD };
         let tabs = InboxTab::ALL.map(|tab| {
             let on = tab == open;
-            let unread = counts[tab.index()].unread_threads as usize;
+            let unread = unread[tab.index()];
             let (icon, name) = tab_face(tab);
             let said = match unread {
                 0 => name.to_owned(),
@@ -409,11 +476,12 @@ impl Workspace {
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap(px(6.))
+                .gap(px(TAB_GAP))
                 .h_full()
-                .px(px(if named { 8. } else { 6. }))
-                // The open one gives way last, by cutting its name short.
-                .when(on, |s| s.flex_shrink_1().min_w_0())
+                .px(px(pad))
+                // The open one gives way, by cutting its name short, and
+                // never by running into its neighbours.
+                .when(on, |s| s.flex_shrink_1().min_w_0().overflow_hidden())
                 .when(!on, |s| s.flex_shrink_0())
                 .relative()
                 .cursor_pointer()
@@ -426,20 +494,29 @@ impl Workspace {
                     this.set_tab(tab, cx)
                 }))
                 .child(
-                    svg()
-                        .path(icon)
-                        .size(px(16.))
+                    div()
+                        .relative()
                         .flex_shrink_0()
-                        .text_color(if on { theme.accent } else { theme.text_muted }),
+                        .size(px(16.))
+                        .child(
+                            svg()
+                                .path(icon)
+                                .size(px(16.))
+                                .text_color(if on { theme.accent } else { theme.text_muted }),
+                        )
+                        .children((!on && unread > 0 && room == TabRoom::Marks).then(|| {
+                            div()
+                                .absolute()
+                                .top(px(-1.))
+                                .right(px(-2.))
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(theme.accent)
+                        })),
                 )
                 .children((on || named).then(|| div().flex_shrink_1().min_w_0().truncate().child(name)))
-                .children((unread > 0).then(|| {
-                    // Exact where there is one to read, else no wider than it
-                    // takes to say that there are many.
-                    let count = match on || named || unread < 100 {
-                        true => crate::i18n::grouped(unread),
-                        false => "99+".to_owned(),
-                    };
+                .children((unread > 0 && (on || room != TabRoom::Marks)).then(|| {
+                    let count = if on || named { grouped(unread) } else { short_count(unread) };
                     div()
                         .flex_shrink_0()
                         .text_size(theme.small_text_size)
@@ -456,7 +533,7 @@ impl Workspace {
                 .items_center()
                 .h(px(HEADER_HEIGHT))
                 .flex_shrink_0()
-                .pl(px(ROW_LEFT - if named { 8. } else { 6. }))
+                .pl(px(ROW_LEFT - pad))
                 .pr(px(ROW_RIGHT - 8.))
                 .overflow_hidden()
                 .border_b_1()
@@ -490,6 +567,8 @@ impl Workspace {
         let narrow = self.list_width() < 330.;
         let all = self.all_ticked();
         let counted: SharedString = match (searching, self.settings.messages.conversations) {
+            // Said once it is known, rather than corrected a moment later.
+            _ if self.paged => SharedString::default(),
             // A search stops at a limit, and says that it did.
             (true, _) if self.search_is_cut() => {
                 trn(count, "Newest {n} result", "Newest {n} results").into()
@@ -1633,6 +1712,24 @@ mod tests {
             size: 0,
             group: None,
         }
+    }
+
+    #[test]
+    fn the_tabs_say_no_more_than_the_list_has_room_for() {
+        use crate::settings::PaneWidths;
+        let vietnamese = ["Chính", "Quảng cáo", "Mạng xã hội", "Nội dung cập nhật", "Diễn đàn"];
+        let english = ["Primary", "Promotions", "Social", "Updates", "Forums"];
+        let many = [258, 15_274, 17_056, 11_523, 1_496];
+
+        // Where the count of the open one ran into the marks beside it.
+        assert_eq!(tab_room(PaneWidths::LIST_RANGE.0, vietnamese, many), TabRoom::Marks);
+        assert_eq!(tab_room(PaneWidths::default().list_detail, vietnamese, many), TabRoom::Counts);
+        // The names took more than this, and the open one lost its own.
+        assert_eq!(tab_room(650., vietnamese, many), TabRoom::Counts);
+        assert_eq!(tab_room(900., vietnamese, many), TabRoom::Names);
+        assert_eq!(tab_room(640., english, [3, 0, 0, 0, 0]), TabRoom::Names);
+        // Nothing to say takes no room.
+        assert_eq!(tab_room(PaneWidths::LIST_RANGE.0, vietnamese, [0; 5]), TabRoom::Counts);
     }
 
     #[test]

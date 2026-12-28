@@ -315,8 +315,13 @@ fn main() -> Result<()> {
         let (store, clients) = if cfg!(debug_assertions)
             && std::env::var("PEAKMAIL_STRESS_SCROLL").as_deref() == Ok("1")
         {
-            settings.messages.conversations = false;
-            peakmail_store::demo::create_scroll_demo(&path, count)?
+            let tabs = std::env::var_os("PEAKMAIL_STRESS_TABS").is_some();
+            settings.messages.conversations = tabs;
+            let made = peakmail_store::demo::create_scroll_demo(&path, count)?;
+            if tabs {
+                peakmail_store::demo::sort_into_tabs(&made.0, count)?;
+            }
+            made
         } else {
             peakmail_store::demo::create(&path, count, |_| {})?
         };
@@ -499,7 +504,9 @@ fn run(start: Start, cx: &mut App) {
     let workspace = mailbox.entity(cx).expect("the mailbox window was just opened");
     workspace.update(cx, |workspace, _| workspace.mail_window = Some(mailbox.clone()));
     #[cfg(debug_assertions)]
-    if (demo || std::env::var_os("PEAKMAIL_STRESS_READER").is_some())
+    if (demo
+        || std::env::var_os("PEAKMAIL_STRESS_READER").is_some()
+        || std::env::var_os("PEAKMAIL_STRESS_TABS").is_some())
         && std::env::var("PEAKMAIL_STRESS_SCROLL").as_deref() == Ok("1")
     {
         scroll_stress::run(workspace.clone());

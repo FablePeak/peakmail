@@ -553,17 +553,29 @@ impl Workspace {
             } else {
                 envelope.subject.clone()
             });
+        // Where they would leave a word a line of the subject, the marks go
+        // under it.
+        let (beside, below) = match self.reader_width() < SUBJECT_ALONE {
+            true => (None, answers),
+            false => (answers, None),
+        };
         div()
             .flex()
-            .items_center()
-            .gap_3()
+            .flex_col()
             .flex_shrink_0()
-            .px_4()
             .pt_3()
             .pb_3()
-            .child(div().flex_1().min_w_0().child(subject))
-            .children(self.render_extension_tags(envelope.id, theme))
-            .children(answers.into_iter().flatten())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_4()
+                    .child(div().flex_1().min_w_0().child(subject))
+                    .children(self.render_extension_tags(envelope.id, theme))
+                    .children(beside.into_iter().flatten()),
+            )
+            .children(below.map(|marks| div().flex().items_center().gap_0p5().px_2().pt_1().children(marks)))
             .into_any_element()
     }
 
@@ -606,19 +618,40 @@ impl Workspace {
         // offers them.
         let answers = focused.then(|| answer_marks(id, theme, cx));
 
-        div()
-            .id(("message-head", id.0))
+        let actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_0p5()
+            .max_w_full()
+            .children(self.render_client_chip(envelope, body, theme, cx))
+            .children(self.render_unsubscribe_button(envelope, body, theme, cx))
+            .children(answers.into_iter().flatten())
+            .child(
+                mark(
+                    ("flag", id.0),
+                    icons::FLAG,
+                    tr("Flag"),
+                    if flagged { theme.icon_flag } else { theme.text_faint },
+                    theme,
+                )
+                .when(flagged, |s| s.bg(theme.selected))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.toggle_flag_on_card(id, cx)
+                })),
+            );
+        // Beside the picture there is less than these take: across all of it
+        // they are still in one line.
+        let (beside, below) = match self.reader_width() < ACTIONS_BELOW {
+            true => (None, Some(div().px_2().pt_1().child(actions))),
+            false => (Some(actions), None),
+        };
+
+        let row = div()
             .flex()
             .items_start()
             .gap_3()
             .px_4()
-            .py_3()
-            // One of several folds back to its line.
-            .when(in_thread, |s| {
-                s.cursor_pointer().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.toggle_message_fold(id, cx)
-                }))
-            })
             .child(match self.sender_logo(envelope, cx) {
                 Some(logo) => crate::logos::round(&logo, tokens::AVATAR).into_any_element(),
                 None => div()
@@ -652,32 +685,7 @@ impl Workspace {
                             .items_center()
                             .gap_x_2()
                             .child(from.flex_1().min_w(px(80.)))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_0p5()
-                                    .max_w_full()
-                                    .children(self.render_client_chip(envelope, body, theme, cx))
-                                    .children(
-                                        self.render_unsubscribe_button(envelope, body, theme, cx),
-                                    )
-                                    .children(answers.into_iter().flatten())
-                                    .child(
-                                        mark(
-                                            ("flag", id.0),
-                                            icons::FLAG,
-                                            tr("Flag"),
-                                            if flagged { theme.icon_flag } else { theme.text_faint },
-                                            theme,
-                                        )
-                                        .when(flagged, |s| s.bg(theme.selected))
-                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                            this.toggle_flag_on_card(id, cx)
-                                        })),
-                                    ),
-                            ),
+                            .children(beside),
                     )
                     .child(
                         div()
@@ -697,10 +705,33 @@ impl Workspace {
                                     )),
                             ),
                     ),
-            )
+            );
+
+        div()
+            .id(("message-head", id.0))
+            .flex()
+            .flex_col()
+            .py_3()
+            // One of several folds back to its line.
+            .when(in_thread, |s| {
+                s.cursor_pointer().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.toggle_message_fold(id, cx)
+                }))
+            })
+            .child(row)
+            .children(below)
             .into_any_element()
     }
 }
+
+/// How narrow the reader is when a conversation's subject has the line to
+/// itself.
+const SUBJECT_ALONE: f32 = 400.;
+
+/// How narrow the reader is when what can be done with a message goes under its
+/// sender's picture too, rather than beside it: Unsubscribe and four marks
+/// would take two lines there.
+const ACTIONS_BELOW: f32 = 310.;
 
 /// An icon that is pressed, in a header.
 fn mark(

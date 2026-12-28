@@ -296,7 +296,7 @@ impl Workspace {
             theme.green
         };
 
-        let position = if self.envelopes.is_empty() {
+        let position = if self.envelopes.is_empty() || (self.paged && self.marked.len() < 2) {
             String::new()
         } else if self.marked.len() > 1 {
             // With a multi-selection, how many are selected is the thing you
