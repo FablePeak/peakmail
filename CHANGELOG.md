@@ -5,7 +5,7 @@ A section here for a version, if there is one, is its release notes;
 notes are the commit subjects since the last tag. Write for someone who has the
 app and not the source: what changed for them, not which files moved.
 
-## Unreleased
+## 0.4.2
 
 **Your Gmail inbox has Gmail's tabs:** Primary, Promotions, Social, Updates and Forums,
 with what is unread in each. The number beside the inbox and on the taskbar is now the
