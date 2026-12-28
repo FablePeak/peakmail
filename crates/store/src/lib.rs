@@ -15,19 +15,23 @@ pub mod changes;
 pub mod demo;
 pub mod drafts;
 pub mod follow_up;
+pub mod gmail;
 pub mod outbox;
 pub mod people;
+pub mod previews;
 pub mod search;
 pub mod settle;
 pub mod suggest;
+pub mod tabs;
+mod threads;
 pub mod triage;
 
 pub use search::fold;
-use search::Search;
+pub use search::Search;
 
 use anyhow::{Context as _, Result};
 use peakmail_core::{
-    Account, AccountId, Address, Attachment, Body, Envelope, Flags, Group, InlineImage, Mailbox,
+    Account, AccountId, Address, Attachment, Body, Envelope, Flags, Group, InboxTab, InlineImage, Mailbox,
     MailboxId, MailboxRole, MessageId, ThreadId, address,
     draft::{Attached, Draft},
     html,
@@ -103,11 +107,21 @@ pub enum Query {
     Priority,
     /// Full-text search. Empty behaves as [`Query::All`].
     Text(String),
+    /// One tab of a sorted inbox, filtered further. See [`tabs`].
+    In(InboxTab, Box<Query>),
 }
 
 impl Query {
     pub fn is_search(&self) -> bool {
         matches!(self, Query::Text(t) if !t.trim().is_empty())
+    }
+
+    /// The tab it keeps to, and what it asks for there.
+    fn parts(&self) -> (Option<InboxTab>, &Query) {
+        match self {
+            Query::In(tab, query) => (Some(*tab), query),
+            query => (None, query),
+        }
     }
 }
 
@@ -589,10 +603,16 @@ impl Store {
                 unread: r.get(6)?,
                 server_total: r.get(7)?,
                 synced: r.get(8)?,
+                tabs: None,
+                unread_threads: None,
             })
         })?;
 
         let mut mailboxes: Vec<Mailbox> = rows.collect::<Result<_, _>>()?;
+        for mailbox in mailboxes.iter_mut().filter(|m| m.role == MailboxRole::Inbox) {
+            mailbox.tabs = tabs::counts(&this.conn, mailbox.id)?;
+        }
+        gmail::count_threads(&this.conn, &mut mailboxes)?;
         mailboxes.sort_by_key(|m| (m.account_id.0, m.role.sort_key(), m.name.clone()));
         Ok(mailboxes)
     }
@@ -640,7 +660,14 @@ impl Store {
                 in_reply_to: (!msg.in_reply_to.is_empty()).then_some(&msg.in_reply_to),
                 references: &refs,
                 subject: &msg.subject,
+                date: msg.date,
             });
+            // It showed that two conversations are one: both were stored.
+            for (gone, kept) in threader.take_merged() {
+                // Not what Gmail put together itself.
+                tx.prepare_cached("UPDATE messages SET thread_id = ?2 WHERE thread_id = ?1 AND gm_thrid IS NULL")?
+                    .execute(params![gone.0, kept.0])?;
+            }
 
             let snippet = html::snippet(&msg.plain, &msg.html, 200);
 
@@ -969,12 +996,12 @@ impl Store {
                          account_id, mailbox_id, uid, rfc_message_id, thread_id, in_reply_to, refs,
                          from_name, from_addr, to_addrs, cc_addrs, reply_to, subject, norm_subject,
                          date_ts, snippet, flags, size, has_attachments, list_unsub, list_unsub_post,
-                         gm_msgid
+                         gm_msgid, gm_thrid
                      )
                      SELECT account_id, ?2, ?3, rfc_message_id, thread_id, in_reply_to, refs,
                          from_name, from_addr, to_addrs, cc_addrs, reply_to, subject, norm_subject,
                          date_ts, snippet, ?4, size, has_attachments, list_unsub, list_unsub_post,
-                         gm_msgid
+                         gm_msgid, gm_thrid
                      FROM messages WHERE id = ?1
                      ON CONFLICT(mailbox_id, uid) WHERE uid IS NOT NULL DO NOTHING
                      RETURNING id",
@@ -1142,10 +1169,15 @@ impl Store {
             if envelope.flags.is_draft() && !open.flags.is_draft() {
                 continue;
             }
+            // Nor is what was thrown away, seen from anywhere else.
+            let role = MailboxRole::from_stored(&role);
+            if matches!(role, MailboxRole::Trash | MailboxRole::Junk) && envelope.mailbox_id != open.mailbox_id {
+                continue;
+            }
             let rank = (
                 envelope.id != open.id,
                 envelope.mailbox_id != open.mailbox_id,
-                MailboxRole::from_stored(&role).sort_key(),
+                role.sort_key(),
             );
             // Without a Message-ID there is no telling a copy from another
             // message, so every one is shown.
@@ -1511,9 +1543,10 @@ impl Store {
         Ok(())
     }
 
-    /// Marks every message in a mailbox as read. One statement, so it stays
-    /// fast on a mailbox with tens of thousands of unread messages.
-    pub fn mark_all_read(&self, scope: Scope) -> Result<usize> {
+    /// Marks every message in a mailbox, or in one tab of it, as read. One
+    /// statement, so it stays fast on a mailbox with tens of thousands of
+    /// unread messages.
+    pub fn mark_all_read(&self, scope: Scope, tab: Option<InboxTab>) -> Result<usize> {
         if scope == Scope::Drafts {
             return Ok(0);
         }
@@ -1539,6 +1572,8 @@ impl Store {
             ),
             Scope::Drafts => return Ok(0),
         };
+        let in_tab = |alias| tab.map(|tab| tabs::only(tab, alias)).unwrap_or_default();
+        let (sql, joined) = (format!("{sql}{}", in_tab("")), format!("{joined}{}", in_tab("m.")));
         let tx = this.conn.transaction()?;
 
         // Queued in one statement rather than one call per message: this is
@@ -2264,6 +2299,7 @@ fn fold_conversations(messages: impl IntoIterator<Item = Envelope>, limit: usize
                 let group = row.group.get_or_insert_with(|| Group {
                     ids: vec![row.id],
                     unread: u32::from(!row.flags.is_seen()),
+                    whole: 0,
                     participants: vec![display_name(&row.from)],
                 });
 
@@ -2335,7 +2371,9 @@ fn query_conversations(
     depth: usize,
     limit: usize,
 ) -> Result<Vec<Envelope>> {
-    with_envelopes(conn, scope, query, threads, depth, |rows| fold_conversations(rows, limit))
+    let mut rows = with_envelopes(conn, scope, query, threads, depth, |rows| fold_conversations(rows, limit))?;
+    gmail::count_whole(conn, &mut rows)?;
+    Ok(rows)
 }
 
 /// Runs the list query and hands its rows, newest first, to `consume`.
@@ -2347,6 +2385,7 @@ fn with_envelopes<R>(
     limit: usize,
     consume: impl FnOnce(&mut dyn Iterator<Item = Envelope>) -> R,
 ) -> Result<R> {
+    let (tab, query) = query.parts();
     if let Query::Text(text) = query
         && query.is_search()
     {
@@ -2427,7 +2466,10 @@ fn with_envelopes<R>(
         Query::Flagged => filter_sql = format!(" AND m.flags & {} != 0", Flags::FLAGGED),
         Query::Priority => filter_sql = format!(" AND {}", triage::in_priority_sql()),
         // A search went to `search_rows` above; this is an empty box.
-        Query::Text(_) => {}
+        Query::Text(_) | Query::In(..) => {}
+    }
+    if let Some(tab) = tab {
+        filter_sql.push_str(&tabs::only(tab, "m."));
     }
 
     // Narrowed to some conversations, for a first page that has to count each
@@ -2798,7 +2840,7 @@ fn decode_attachments(encoded: &str) -> Vec<Attachment> {
 ///
 /// Every `if version < n` block below has to leave the database at this
 /// number; they are applied in order for exactly that reason.
-pub const SCHEMA_VERSION: u32 = 27;
+pub const SCHEMA_VERSION: u32 = 29;
 
 impl Inner {
     fn migrate(&mut self) -> Result<()> {
@@ -3386,6 +3428,14 @@ impl Inner {
             self.conn.execute_batch("PRAGMA user_version = 27;")?;
         }
 
+        if version < 28 {
+            tabs::migrate(self)?;
+        }
+
+        if version < 29 {
+            gmail::migrate(self)?;
+        }
+
         Ok(())
     }
 
@@ -3407,10 +3457,11 @@ impl Inner {
     /// would.
     fn threader(&mut self) -> Result<&mut Threader> {
         if self.threader.is_none() {
+            threads::regroup_once(&self.conn)?;
             let started = std::time::Instant::now();
             let mut threader = Threader::new();
             let mut stmt = self.conn.prepare(
-                "SELECT rfc_message_id, norm_subject, thread_id FROM messages",
+                "SELECT rfc_message_id, norm_subject, thread_id, date_ts FROM messages",
             )?;
             let mut rows = stmt.query([])?;
 
@@ -3418,7 +3469,7 @@ impl Inner {
             while let Some(row) = rows.next()? {
                 let thread = ThreadId(row.get(2)?);
                 threader.seed(row.get_ref(0)?.as_str()?, thread);
-                threader.seed_subject(row.get_ref(1)?.as_str()?, thread);
+                threader.seed_subject(row.get_ref(1)?.as_str()?, row.get(3)?, thread);
                 seeded += 1;
             }
             self.threader = Some(threader);
@@ -3614,7 +3665,7 @@ pub(crate) mod tests {
         demo::populate(&store, 20, 1).unwrap();
         assert!(!store.envelopes(Scope::Everything, &Query::All, 10).unwrap().is_empty());
         assert!(store.envelopes(Scope::Drafts, &Query::All, 10).unwrap().is_empty());
-        assert_eq!(store.mark_all_read(Scope::Drafts).unwrap(), 0);
+        assert_eq!(store.mark_all_read(Scope::Drafts, None).unwrap(), 0);
     }
 
     #[test]
@@ -4164,7 +4215,7 @@ pub(crate) mod tests {
         assert_eq!(found.len(), 2);
 
         // Marking All Mail read reaches only what it lists.
-        assert_eq!(store.mark_all_read(Scope::Everything).unwrap(), 2);
+        assert_eq!(store.mark_all_read(Scope::Everything, None).unwrap(), 2);
         let filed = store.envelopes(Scope::Mailbox(archive), &Query::All, 10).unwrap();
         assert!(!filed[0].flags.is_seen(), "the archived message was never on screen");
     }
@@ -4899,7 +4950,7 @@ pub(crate) mod tests {
         let before = store.mailboxes().unwrap().remove(0);
         assert_eq!((before.total, before.unread), (2, 2));
 
-        store.mark_all_read(Scope::Mailbox(mailbox)).unwrap();
+        store.mark_all_read(Scope::Mailbox(mailbox), None).unwrap();
         let after = store.mailboxes().unwrap().remove(0);
         assert_eq!((after.total, after.unread), (2, 0));
     }
@@ -5056,7 +5107,7 @@ pub(crate) mod tests {
             ])
             .unwrap();
 
-        assert_eq!(store.mark_all_read(Scope::Account(account)).unwrap(), 1);
+        assert_eq!(store.mark_all_read(Scope::Account(account), None).unwrap(), 1);
 
         let left = store.envelopes(Scope::Mailbox(trash), &Query::Unread, 10).unwrap();
         assert_eq!(left.len(), 1, "the trash was never on screen, so it was not touched");

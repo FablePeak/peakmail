@@ -17,8 +17,9 @@ use crate::ui::{
     virtual_list_by_key,
 };
 use crate::ui::{Picture, pane, panes};
-use nsh_core::element::dynamic;
-use peakmail_core::{Envelope, MailboxRole, MessageId};
+use nsh_core::element::{ParentElement as _, dynamic};
+use peakmail_core::{Envelope, InboxTab, MailboxRole, MessageId};
+use peakmail_store::search::Marks;
 
 use crate::{
     clock::{local_offset, now_seconds},
@@ -116,6 +117,21 @@ const SLIM_GAP: f32 = 10.;
 /// The height of a date heading over the first row under it.
 const HEADING_HEIGHT: f32 = 32.;
 
+/// A tab's mark and name.
+fn tab_face(tab: InboxTab) -> (&'static str, &'static str) {
+    match tab {
+        InboxTab::Primary => (crate::icons::FOLDER_INBOX, tr("Primary")),
+        InboxTab::Promotions => (crate::icons::TAB_PROMOTIONS, tr("Promotions")),
+        InboxTab::Social => (crate::icons::PEOPLE, tr("Social")),
+        // Not `tr`, which has the word for updates of the app.
+        InboxTab::Updates if crate::i18n::is_vietnamese() => {
+            (crate::icons::TAB_UPDATES, "Nội dung cập nhật")
+        }
+        InboxTab::Updates => (crate::icons::TAB_UPDATES, "Updates"),
+        InboxTab::Forums => (crate::icons::TAB_FORUMS, tr("Forums")),
+    }
+}
+
 /// The bar over the list, with its filters.
 const HEADER_HEIGHT: f32 = 40.;
 
@@ -135,6 +151,45 @@ pub(crate) fn drag_pill(label: &SharedString, theme: &Theme) -> Div {
 /// Constrains an element to a single ellipsized line.
 fn one_line(element: crate::ui::Div) -> crate::ui::Div {
     element.min_w_0().truncate()
+}
+
+/// A text with the parts a search looked for on a background, in a box of a
+/// size known beforehand like [`boxed_words`]. That is what it is without any.
+fn marked_words(
+    text: impl Into<SharedString>,
+    spans: impl FnOnce(&str) -> Vec<std::ops::Range<usize>>,
+    width: nsh_core::geometry::Points,
+    lines: u32,
+    theme: &Theme,
+) -> nsh_core::element::Text {
+    let text: SharedString = text.into();
+    let spans = spans(&text);
+    if spans.is_empty() {
+        return boxed_words(text, width, lines);
+    }
+    with_marks(boxed_words("", width, lines), &text, spans, theme)
+}
+
+/// Puts a text into `words` in pieces, those of `spans` on a background.
+fn with_marks(
+    mut words: nsh_core::element::Text,
+    text: &str,
+    spans: Vec<std::ops::Range<usize>>,
+    theme: &Theme,
+) -> nsh_core::element::Text {
+    let piece = |part: &str| nsh_core::element::text(SharedString::from(part.to_owned()));
+    let mut at = 0;
+    for span in spans {
+        if at < span.start {
+            words = words.child(piece(&text[at..span.start]));
+        }
+        words = words.child(piece(&text[span.clone()]).bg(theme.accent_muted));
+        at = span.end;
+    }
+    if at < text.len() {
+        words = words.child(piece(&text[at..]));
+    }
+    words
 }
 
 /// One or two letters to stand for a sender: the first of the first word and
@@ -261,7 +316,8 @@ impl Workspace {
         if self.showing_drafts() {
             return vec![self.render_drafts_header(&theme)];
         }
-        let mut parts = vec![self.render_list_header(&theme, cx).into_any_element()];
+        let mut parts: Vec<AnyElement> = self.render_inbox_tabs(&theme, cx).into_iter().collect();
+        parts.push(self.render_list_header(&theme, cx).into_any_element());
         parts.extend(self.render_label_bar(&theme, cx));
         parts.extend(self.render_follow_ups(&theme, cx));
         parts
@@ -329,6 +385,84 @@ impl Workspace {
                             }
                         }),
                 ),
+        )
+    }
+
+    /// The tabs of an inbox that has them, with what is unread in each.
+    ///
+    /// All of them with their names where the list is wide enough, else only
+    /// the open one, and the others by their marks.
+    fn render_inbox_tabs(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let open = self.open_tab()?;
+        let counts = self.tab_counts()?;
+        let named = self.list_width() >= 640.;
+        let tabs = InboxTab::ALL.map(|tab| {
+            let on = tab == open;
+            let unread = counts[tab.index()].unread_threads as usize;
+            let (icon, name) = tab_face(tab);
+            let said = match unread {
+                0 => name.to_owned(),
+                n => format!("{name} \u{b7} {}", trn(n, "{n} unread", "{n} unread")),
+            };
+            div()
+                .id(("inbox-tab", tab.index()))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(6.))
+                .h_full()
+                .px(px(if named { 8. } else { 6. }))
+                // The open one gives way last, by cutting its name short.
+                .when(on, |s| s.flex_shrink_1().min_w_0())
+                .when(!on, |s| s.flex_shrink_0())
+                .relative()
+                .cursor_pointer()
+                .text_color(if on { theme.text } else { theme.text_muted })
+                .when(on, |s| s.font_weight(FontWeight::SEMIBOLD))
+                .hover(|s| s.text_color(theme.text))
+                .tooltip(said)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    window.focus(&this.list_focus);
+                    this.set_tab(tab, cx)
+                }))
+                .child(
+                    svg()
+                        .path(icon)
+                        .size(px(16.))
+                        .flex_shrink_0()
+                        .text_color(if on { theme.accent } else { theme.text_muted }),
+                )
+                .children((on || named).then(|| div().flex_shrink_1().min_w_0().truncate().child(name)))
+                .children((unread > 0).then(|| {
+                    // Exact where there is one to read, else no wider than it
+                    // takes to say that there are many.
+                    let count = match on || named || unread < 100 {
+                        true => crate::i18n::grouped(unread),
+                        false => "99+".to_owned(),
+                    };
+                    div()
+                        .flex_shrink_0()
+                        .text_size(theme.small_text_size)
+                        .text_color(if on { theme.accent } else { theme.text_faint })
+                        .child(count)
+                }))
+                .children(on.then(|| {
+                    div().absolute().left_0().right_0().bottom_0().h(px(3.)).rounded_full().bg(theme.accent)
+                }))
+        });
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .h(px(HEADER_HEIGHT))
+                .flex_shrink_0()
+                .pl(px(ROW_LEFT - if named { 8. } else { 6. }))
+                .pr(px(ROW_RIGHT - 8.))
+                .overflow_hidden()
+                .border_b_1()
+                .border_color(theme.border_subtle)
+                .children(tabs)
+                .into_any_element(),
         )
     }
 
@@ -639,6 +773,9 @@ impl Workspace {
                     (tr("All caught up"), tr("Nothing unread here").into())
                 }
                 crate::workspace::Filter::Flagged => (tr("Nothing flagged"), tr("Press f to flag").into()),
+                crate::workspace::Filter::All if self.open_tab().is_some() => {
+                    (tr("Empty"), tr("No messages in this tab").into())
+                }
                 crate::workspace::Filter::All => (tr("Empty"), tr("No messages in this mailbox").into()),
                 crate::workspace::Filter::Priority => (
                     tr("Nothing needs you"),
@@ -855,8 +992,12 @@ impl Workspace {
             }),
         );
 
+        let found = self.search_marks();
+        let found = found.as_ref();
         let row = match settings.density {
-            Density::Slim => slim_row(row, envelope, now, &settings.columns, list_width, theme, marks),
+            Density::Slim => {
+                slim_row(row, envelope, now, &settings.columns, list_width, theme, marks, found)
+            }
             Density::Detail => {
                 let ticked = self.is_ticked(envelope);
                 // Beside the name it belongs to, which in a conversation may be
@@ -866,6 +1007,7 @@ impl Workspace {
                     .flatten();
                 detail_row(
                     row, envelope, now, settings.preview, selected, ticked, logo, list_width, theme, marks,
+                    found,
                 )
             }
         };
@@ -1055,6 +1197,7 @@ fn slim_row(
     list_width: f32,
     theme: &Theme,
     marks: Vec<AnyElement>,
+    found: Option<&Marks>,
 ) -> Div {
     let unread = envelope.any_unread();
     let weight = if unread { FontWeight::SEMIBOLD } else { FontWeight::NORMAL };
@@ -1080,7 +1223,13 @@ fn slim_row(
             one_line(div().w(px(from_width)).flex_shrink_0())
                 .text_color(theme.text)
                 .font_weight(weight)
-                .child(senders(envelope))
+                .child(marked_words(
+                    senders(envelope),
+                    |text| found.map_or_else(Vec::new, |found| found.in_sender(text)),
+                    px(from_width),
+                    1,
+                    theme,
+                ))
         }))
         .children(columns.shows(Column::Subject).then(|| {
             div()
@@ -1097,7 +1246,7 @@ fn slim_row(
                 // ellipsis is a mark that disappears exactly when the column
                 // is narrow enough for one to be useful.
                 .children(reply_markers(envelope, theme))
-                .child(one_line(div()).child(subject(envelope)))
+                .child(marked_subject(envelope, found, theme))
                 .children(conversation_count(envelope, theme))
                 // After the subject and before the fixed columns, so a badge
                 // takes room from the subject rather than pushing the date off
@@ -1118,6 +1267,18 @@ fn slim_row(
                 .shows(Column::Date)
                 .then(|| timestamp(envelope, now, theme).w(px(DATE_WIDTH)).flex_shrink_0()),
         )
+}
+
+/// The subject in as much room as it takes, with what a search found marked.
+fn marked_subject(envelope: &Envelope, found: Option<&Marks>, theme: &Theme) -> Div {
+    let subject = subject(envelope);
+    let spans = found.map_or_else(Vec::new, |found| found.in_subject(&subject));
+    let mut line = one_line(div());
+    if spans.is_empty() {
+        return line.child(subject);
+    }
+    line = line.child(with_marks(nsh_core::element::text(SharedString::default()), &subject, spans, theme));
+    line
 }
 
 /// The subject as a row shows it.
@@ -1198,13 +1359,13 @@ fn first_sender(envelope: &Envelope) -> &str {
     }
 }
 
-/// How many messages a conversation row stands for, or nothing for one.
+/// How many messages the conversation of a row has, or nothing for one.
 ///
 /// Beside the subject rather than after the sender, because it belongs to the
 /// conversation and the subject is what names it. Absent at one, which is most
 /// rows: a column of "1"s is noise.
 fn conversation_count(envelope: &Envelope, theme: &Theme) -> Option<crate::ui::Div> {
-    let count = envelope.message_count();
+    let count = envelope.conversation_size();
     if count < 2 {
         return None;
     }
@@ -1306,6 +1467,7 @@ fn detail_row(
     list_width: f32,
     theme: &Theme,
     marks: Vec<AnyElement>,
+    found: Option<&Marks>,
 ) -> Div {
     let text_width = detail_text_width(list_width);
     let unread = envelope.any_unread();
@@ -1341,9 +1503,16 @@ fn detail_row(
     // What follows the subject stands right after its last word, which only
     // measuring it can place.
     let subject = if count.is_none() && marks.is_empty() {
-        boxed_words(subject(envelope), px(subject_width), 1).into_any_element()
+        marked_words(
+            subject(envelope),
+            |text| found.map_or_else(Vec::new, |found| found.in_subject(text)),
+            px(subject_width),
+            1,
+            theme,
+        )
+        .into_any_element()
     } else {
-        one_line(div()).flex_shrink().child(subject(envelope)).into_any_element()
+        marked_subject(envelope, found, theme).flex_shrink().into_any_element()
     };
 
     row.items_center()
@@ -1381,10 +1550,12 @@ fn detail_row(
                         .items_center()
                         .gap_2()
                         .child(
-                            boxed_words(
+                            marked_words(
                                 senders(envelope),
+                                |text| found.map_or_else(Vec::new, |found| found.in_sender(text)),
                                 px((text_width - beside).max(0.)),
                                 1,
+                                theme,
                             )
                             .text_color(theme.text)
                             .font_weight(weight),
@@ -1425,10 +1596,12 @@ fn detail_row(
                 )
                 // Line three: the preview computed once, at ingest.
                 .children((preview.lines() > 0).then(|| {
-                    boxed_words(
+                    marked_words(
                         envelope.snippet.clone(),
+                        |text| found.map_or_else(Vec::new, |found| found.in_body(text)),
                         px(text_width),
                         preview.lines() as u32,
+                        theme,
                     )
                     .text_size(theme.small_text_size)
                     .text_color(quiet)
@@ -1483,6 +1656,7 @@ mod tests {
         row.group = Some(peakmail_core::Group {
             ids: vec![peakmail_core::MessageId(1), peakmail_core::MessageId(2)],
             unread: 0,
+            whole: 0,
             participants: vec!["Ana".into(), "Bo".into(), "Cass".into()],
         });
 
@@ -1497,6 +1671,7 @@ mod tests {
         row.group = Some(peakmail_core::Group {
             ids: vec![peakmail_core::MessageId(1), peakmail_core::MessageId(2)],
             unread: 0,
+            whole: 0,
             participants: vec!["Bo".into(), "Wes".into()],
         });
         assert_eq!(initials(first_sender(&row)), "B");
@@ -1517,6 +1692,7 @@ mod tests {
         row.group = Some(peakmail_core::Group {
             ids: vec![peakmail_core::MessageId(1)],
             unread: 0,
+            whole: 0,
             participants: vec!["Cass".into()],
         });
 

@@ -9,7 +9,10 @@
 //! So an operator this file does not recognise is not rejected; it falls
 //! through and becomes ordinary search text. `chore:` searches for "chore".
 
-use peakmail_core::{Flags, unix_from_civil};
+use std::ops::Range;
+use std::sync::OnceLock;
+
+use peakmail_core::{Flags, civil_from_unix, unix_from_civil};
 use rusqlite::{Connection, functions::FunctionFlags, types::Value};
 
 /// A parsed search box: the free text, and everything used to narrow it.
@@ -27,6 +30,7 @@ pub struct Search {
     pub seen: Option<bool>,
     pub flagged: Option<bool>,
     /// Unix seconds. `after:` is inclusive of the day named, `before:` is not.
+    /// `on:` is both, around the day, month or year it names.
     pub after: Option<i64>,
     pub before: Option<i64>,
 }
@@ -43,9 +47,35 @@ pub const OPERATORS: &[(&str, &str)] = &[
     ("has:attachment", "carries a file"),
     ("is:unread", "also is:read"),
     ("is:flagged", "also is:unflagged"),
-    ("after:", "2026-01-31, or 7d"),
-    ("before:", "2026-01-31, or 7d"),
+    ("on:", "31/01/2026, or today"),
+    ("after:", "31/01/2026, or 7d"),
+    ("before:", "31/01/2026, or 7d"),
 ];
+
+/// How far the reader's clock is from UTC at a moment, in seconds east.
+static LOCAL: OnceLock<fn(i64) -> i64> = OnceLock::new();
+
+/// Has the days of a search begin at the reader's midnight. Until it is called
+/// they begin at UTC's, which in Vietnam is seven in the morning.
+pub fn use_local_time(offset: fn(i64) -> i64) {
+    LOCAL.set(offset).ok();
+}
+
+fn local_offset(ts: i64) -> i64 {
+    LOCAL.get().map_or(0, |offset| offset(ts))
+}
+
+/// A search box without the dates in it, the rest as it was typed.
+pub fn without_dates(input: &str, now: i64) -> String {
+    let dated = |token: &&str| {
+        let token = token.replace('"', "");
+        split_operator(&token)
+            .is_some_and(|(key, value)| DATE_KEYS.contains(&key.to_ascii_lowercase().as_str()) && parse_date(value, now).is_some())
+    };
+    raw_tokens(input).into_iter().filter(|token| !dated(token)).collect::<Vec<_>>().join(" ")
+}
+
+const DATE_KEYS: [&str; 5] = ["on", "after", "since", "before", "until"];
 
 impl Search {
     /// Parses a search box. `now` is unix seconds, for the relative dates.
@@ -94,11 +124,15 @@ impl Search {
                 _ => return false,
             },
             "after" | "since" => match parse_date(value, now) {
-                Some(ts) => self.after = Some(ts),
+                Some(days) => self.after = Some(days.start),
                 None => return false,
             },
             "before" | "until" => match parse_date(value, now) {
-                Some(ts) => self.before = Some(ts),
+                Some(days) => self.before = Some(days.start),
+                None => return false,
+            },
+            "on" => match parse_date(value, now) {
+                Some(days) => (self.after, self.before) = (Some(days.start), Some(days.end)),
                 None => return false,
             },
             _ => return false,
@@ -126,6 +160,19 @@ impl Search {
         }
         parts.extend(Some(to_fts_query(&self.text)).filter(|words| !words.is_empty()));
         (!parts.is_empty()).then(|| parts.join(" AND "))
+    }
+
+    /// The words to mark in the messages this finds. None where there are none.
+    pub fn marks(&self) -> Option<Marks> {
+        let phrases = |values: &[String]| -> Vec<Phrase> {
+            values.iter().flat_map(|value| value.split_whitespace()).map(phrase).filter(|p| !p.is_empty()).collect()
+        };
+        let marks = Marks {
+            anywhere: phrases(std::slice::from_ref(&self.text)),
+            sender: phrases(&self.from),
+            subject: phrases(&self.subject),
+        };
+        (marks != Marks::default()).then_some(marks)
     }
 
     /// Whether a folder, by its name and server path, is one `in:` asked for.
@@ -185,31 +232,124 @@ impl Search {
     }
 }
 
+/// A typed word as the index takes it: the letters and digits between other
+/// signs, one after another, without case and accents. `ana@example.com` is
+/// three.
+type Phrase = Vec<String>;
+
+fn phrase(word: &str) -> Phrase {
+    words(word).into_iter().map(|(_, folded)| folded).collect()
+}
+
+/// The words in a text, where they are and as [`fold`] has them.
+fn words(text: &str) -> Vec<(Range<usize>, String)> {
+    let mut words: Vec<(Range<usize>, String)> = Vec::new();
+    let mut open = false;
+    for (at, c) in text.char_indices() {
+        // An accent written as a character of its own belongs to the letter
+        // before it.
+        let inside = c.is_alphanumeric() || open && is_accent(c);
+        if inside && !open {
+            words.push((at..at, String::new()));
+        }
+        if inside && let Some((range, _)) = words.last_mut() {
+            range.end = at + c.len_utf8();
+        }
+        open = inside;
+    }
+    for (range, folded) in &mut words {
+        *folded = fold(&text[range.clone()]);
+    }
+    words
+}
+
+fn is_accent(c: char) -> bool {
+    matches!(c, '\u{300}'..='\u{36f}')
+}
+
+/// What a search looked for, to show where a message has it. See
+/// [`Search::marks`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Marks {
+    anywhere: Vec<Phrase>,
+    sender: Vec<Phrase>,
+    subject: Vec<Phrase>,
+}
+
+impl Marks {
+    pub fn in_sender(&self, text: &str) -> Vec<Range<usize>> {
+        marked(text, self.anywhere.iter().chain(&self.sender))
+    }
+
+    pub fn in_subject(&self, text: &str) -> Vec<Range<usize>> {
+        marked(text, self.anywhere.iter().chain(&self.subject))
+    }
+
+    pub fn in_body(&self, text: &str) -> Vec<Range<usize>> {
+        marked(text, self.anywhere.iter())
+    }
+}
+
+/// Where a text has the phrases, in order and without overlaps. As the index
+/// matches them: from the start of a word, and as far as was typed.
+fn marked<'a>(text: &str, phrases: impl Iterator<Item = &'a Phrase>) -> Vec<Range<usize>> {
+    let mut phrases = phrases.peekable();
+    if phrases.peek().is_none() {
+        return Vec::new();
+    }
+    let words = words(text);
+    let mut spans: Vec<Range<usize>> = Vec::new();
+    for phrase in phrases {
+        let Some((last, before)) = phrase.split_last() else { continue };
+        for run in words.windows(phrase.len()) {
+            let (range, word) = &run[before.len()];
+            if word.starts_with(last.as_str()) && run.iter().zip(before).all(|((_, word), wanted)| word == wanted) {
+                spans.push(run[0].0.start..range.start + typed_len(&text[range.clone()], last));
+            }
+        }
+    }
+    spans.sort_by_key(|span| (span.start, span.end));
+    let mut merged: Vec<Range<usize>> = Vec::new();
+    for span in spans {
+        match merged.last_mut() {
+            Some(last) if span.start < last.end => last.end = last.end.max(span.end),
+            _ => merged.push(span),
+        }
+    }
+    merged
+}
+
+/// How many bytes of a word its first letters take up that fold to `typed`.
+fn typed_len(word: &str, typed: &str) -> usize {
+    let mut left = typed.chars().count();
+    for (at, c) in word.char_indices() {
+        if left == 0 && !is_accent(c) {
+            return at;
+        }
+        left = left.saturating_sub(fold(c.encode_utf8(&mut [0; 4])).chars().count());
+    }
+    word.len()
+}
+
 /// Splits the box into tokens, keeping a quoted phrase together.
 ///
 /// Quotes are consumed rather than required to balance: `subject:"the roof`
 /// is a token, not a syntax error, because the closing quote is simply one the
 /// user has not typed yet.
 fn tokens(input: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut quoted = false;
+    raw_tokens(input).into_iter().map(|token| token.replace('"', "")).filter(|token| !token.is_empty()).collect()
+}
 
-    for ch in input.chars() {
-        match ch {
-            '"' => quoted = !quoted,
-            c if c.is_whitespace() && !quoted => {
-                if !current.is_empty() {
-                    tokens.push(std::mem::take(&mut current));
-                }
-            }
-            c => current.push(c),
-        }
-    }
-    if !current.is_empty() {
-        tokens.push(current);
-    }
-    tokens
+/// The same with the quotes still in them.
+fn raw_tokens(input: &str) -> Vec<&str> {
+    let mut quoted = false;
+    input
+        .split(|c: char| {
+            quoted ^= c == '"';
+            c.is_whitespace() && !quoted
+        })
+        .filter(|token| !token.is_empty())
+        .collect()
 }
 
 /// Splits `key:value`. `None` when there is no colon, or
@@ -221,50 +361,75 @@ fn split_operator(token: &str) -> Option<(&str, &str)> {
     is_key.then(|| (key, value.trim()))
 }
 
-/// A date operator's value, as unix seconds at midnight UTC.
+/// A date operator's value: the time it covers, in unix seconds, from the
+/// reader's midnight to the one after it.
 ///
-/// Absolute (`2026-01-31`, `2026-01`, `2026`) or relative (`7d`, `2w`, `today`,
-/// `yesterday`). Anything else is `None`, which sends the whole token back to
-/// the search text — searching for what was typed beats silently ignoring it.
-fn parse_date(value: &str, now: i64) -> Option<i64> {
+/// A day (`2026-01-31`, or `31/01/2026` and `31/01` with the day first), a
+/// month (`2026-01`, `01/2026`), a year, or counted back from today (`7d`,
+/// `2w`, `today`, `yesterday`). Anything else is `None`, which sends the whole
+/// token back to the search text — searching for what was typed beats silently
+/// ignoring it.
+fn parse_date(value: &str, now: i64) -> Option<Range<i64>> {
     let value = value.trim().to_ascii_lowercase();
-    let midnight = now.div_euclid(86_400) * 86_400;
+    let today = (now + local_offset(now)).div_euclid(86_400);
+    let midnight = |day: i64| day * 86_400 - local_offset(day * 86_400);
+    let days = |from: i64, to: i64| Some(midnight(from)..midnight(to));
 
     match value.as_str() {
-        "today" => return Some(midnight),
-        "yesterday" => return Some(midnight - 86_400),
+        "today" => return days(today, today + 1),
+        "yesterday" => return days(today - 1, today),
         _ => {}
     }
 
     // Relative: a count and a unit, counted back from today.
     if let Some(unit) = value.chars().last().filter(|c| "dwmy".contains(*c))
         && let Ok(count) = value[..value.len() - 1].parse::<i64>()
-        && count >= 0
+        && (0..=100_000).contains(&count)
     {
-        let days = match unit {
-            'd' => count,
-            'w' => count * 7,
-            'm' => count * 30,
-            _ => count * 365,
-        };
-        return Some(midnight - days * 86_400);
+        let day = today
+            - match unit {
+                'd' => count,
+                'w' => count * 7,
+                'm' => count * 30,
+                _ => count * 365,
+            };
+        return days(day, day + 1);
     }
 
-    let parts: Vec<&str> = value.split(['-', '/', '.']).collect();
-    let year: i64 = parts.first()?.parse().ok()?;
-    if !(1970..=9999).contains(&year) {
+    let mut parts = Vec::new();
+    for part in value.split(['-', '/', '.']) {
+        parts.push(part.parse::<i64>().ok().filter(|_| part.len() <= 4 && !part.starts_with('+'))?);
+    }
+    let is_year = |n: i64| (1970..=9999).contains(&n);
+    let (year, month, day) = match parts[..] {
+        [year] if is_year(year) => (year, None, None),
+        [year, month] if is_year(year) => (year, Some(month), None),
+        [year, month, day] if is_year(year) => (year, Some(month), Some(day)),
+        [month, year] if is_year(year) => (year, Some(month), None),
+        [day, month, year] if is_year(year) => (year, Some(month), Some(day)),
+        [day, month, year @ 0..=99] if value.len() >= 6 => (2000 + year, Some(month), Some(day)),
+        // The last one there was.
+        [day, month] => {
+            let this_year = civil_from_unix(today * 86_400).0;
+            let to_come = unix_from_civil(this_year, month.clamp(1, 12), day) > today * 86_400;
+            (this_year - i64::from(to_come), Some(month), Some(day))
+        }
+        _ => return None,
+    };
+
+    let first = unix_from_civil(year, month.unwrap_or(1).clamp(1, 12), day.unwrap_or(1));
+    // Written back it has to be the same date, which the 31st of February and
+    // the 13th month are not.
+    let (y, m, d, ..) = civil_from_unix(first);
+    if (y, m, d) != (year, month.unwrap_or(1), day.unwrap_or(1)) {
         return None;
     }
-    let month: i64 = match parts.get(1) {
-        Some(part) => part.parse().ok().filter(|m| (1..=12).contains(m))?,
-        None => 1,
+    let end = match (month, day) {
+        (_, Some(_)) => first + 86_400,
+        (Some(12), None) | (None, None) => unix_from_civil(year + 1, 1, 1),
+        (Some(month), None) => unix_from_civil(year, month + 1, 1),
     };
-    let day: i64 = match parts.get(2) {
-        Some(part) => part.parse().ok().filter(|d| (1..=31).contains(d))?,
-        None => 1,
-    };
-
-    Some(unix_from_civil(year, month, day))
+    days(first / 86_400, end / 86_400)
 }
 
 /// The function the operators' SQL calls, added to every connection that may
@@ -432,6 +597,70 @@ mod tests {
         // A month or a year alone means its first day.
         assert_eq!(parse("after:2026-02").after, Some(unix_from_civil(2026, 2, 1)));
         assert_eq!(parse("after:2026").after, Some(unix_from_civil(2026, 1, 1)));
+    }
+
+    #[test]
+    fn a_date_is_read_with_the_day_first_as_well() {
+        let day = Some(unix_from_civil(2024, 10, 23));
+        for typed in ["23/10/2024", "23-10-2024", "23.10.2024", "23/10/24", "2024-10-23"] {
+            assert_eq!(parse(&format!("after:{typed}")).after, day, "{typed}");
+        }
+        assert_eq!(parse("after:10/2024").after, Some(unix_from_civil(2024, 10, 1)));
+        // Without a year it is the last one there was, today being the 5th of
+        // September 2025.
+        assert_eq!(parse("after:23/10").after, day);
+        assert_eq!(parse("after:5/9").after, Some(unix_from_civil(2025, 9, 5)));
+        for typed in ["31/02/2024", "2024-02-31", "0/10", "10/13", "1.2.3.4", "99", "+1/+2"] {
+            assert_eq!(parse(&format!("after:{typed}")).after, None, "{typed}");
+        }
+    }
+
+    #[test]
+    fn on_covers_the_day_month_or_year_it_names() {
+        let span = |typed: &str| {
+            let search = parse(typed);
+            (search.after.unwrap(), search.before.unwrap())
+        };
+        assert_eq!(span("on:23/10/2024"), (unix_from_civil(2024, 10, 23), unix_from_civil(2024, 10, 24)));
+        assert_eq!(span("on:2024-12"), (unix_from_civil(2024, 12, 1), unix_from_civil(2025, 1, 1)));
+        assert_eq!(span("on:2024"), (unix_from_civil(2024, 1, 1), unix_from_civil(2025, 1, 1)));
+        assert_eq!(span("on:yesterday"), (NOW - 86_400, NOW));
+        assert_eq!(parse("on:fire").text, "on:fire");
+    }
+
+    #[test]
+    fn dates_are_taken_out_and_the_rest_stays_as_typed() {
+        let without = |typed: &str| without_dates(typed, NOW);
+        assert_eq!(without("invoice after:7d is:unread before:2025"), "invoice is:unread");
+        assert_eq!(without("subject:\"the  roof\" on:today"), "subject:\"the  roof\"");
+        assert_eq!(without("after:lunch since:"), "after:lunch since:", "no dates");
+        assert_eq!(without("on:\"today\""), "");
+    }
+
+    fn marked_in(typed: &str, text: &str) -> Vec<String> {
+        let marks = parse(typed).marks().unwrap_or_default();
+        marks.in_subject(text).into_iter().map(|span| text[span].to_string()).collect()
+    }
+
+    #[test]
+    fn what_is_marked_is_what_the_index_matches() {
+        assert_eq!(marked_in("loi nhac", "Lời nhắc cuối: nhạc"), ["Lời", "nhắc", "nhạc"]);
+        assert_eq!(marked_in("dang", "Đang đăng ký"), ["Đang", "đăng"]);
+        assert_eq!(marked_in("LỜI", "lời"), ["lời"]);
+        // From the start of a word, and as far as was typed.
+        assert_eq!(marked_in("plu", "Plus surplus"), ["Plu"]);
+        assert_eq!(marked_in("10:30", "At 10:30, not 10 or 30"), ["10:30"]);
+        assert_eq!(marked_in("ana@example.com", "ana at ana@example.com"), ["ana@example.com"]);
+        assert_eq!(marked_in("ca", "ca\u{301} va\u{300}"), ["ca\u{301}"], "accents of their own");
+    }
+
+    #[test]
+    fn an_operator_marks_the_part_it_is_about() {
+        assert_eq!(marked_in("subject:\"the roof\" from:ana", "Ana, the roof"), ["the", "roof"]);
+        let marks = parse("from:\"Ana Ruiz\" leak").marks().unwrap();
+        assert_eq!(marks.in_sender("Ana Ruiz").len(), 2);
+        assert_eq!(marks.in_body("Ana: a leak").len(), 1);
+        assert_eq!(parse("is:unread after:7d").marks(), None);
     }
 
     #[test]

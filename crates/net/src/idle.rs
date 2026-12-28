@@ -294,10 +294,13 @@ async fn watch_once(
             }
         }
 
-        if let Some(Touched { inbox, starred }) = touched {
+        if let Some(Touched { inbox, starred, tabs }) = touched {
             while beside.try_recv().is_ok() {}
             if inbox || !lists {
                 catch_up(follower, &mut session, true, on_event).await?;
+            }
+            if tabs && let Some(news) = follower.sort_again(&mut session).await? {
+                on_event(WatchEvent::Caught(news));
             }
             around = false;
             if lists {

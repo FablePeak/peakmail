@@ -156,6 +156,20 @@ fn a_picture_keeps_its_size_and_link() {
 }
 
 #[test]
+fn a_column_keeps_its_edges_where_it_has_to_be_narrower() {
+    let most = |outer: u32, inner: u32| {
+        let made = nodes(&format!(
+            "<table align=center width={outer} style='background-color:#eee'><tr><td>\
+             <table align=center width={inner} style='background-color:#fff'><tr><td>words</td></tr></table></td></tr></table>"
+        ));
+        block(&block(&block(&made[0]).children[0]).children[0]).frame.max_width
+    };
+    assert!(matches!(most(600, 480), Length::Percent(share) if (80. ..81.).contains(&share)));
+    assert_eq!(most(600, 600), Length::Auto, "there are none");
+    assert_eq!(most(600, 200), Length::Auto, "it fits as it is");
+}
+
+#[test]
 fn hidden_text_is_not_shown() {
     let nodes = nodes(
         "<div style='display:none;max-height:0'>Preview</div><div style='max-height:0;overflow:hidden'>Too</div>\
@@ -381,6 +395,15 @@ fn a_picture_with_no_size_yet_has_the_place_its_tag_gives_it() {
     let made = nodes("<img src='https://a.vn/x.png' width='32px' height='64px' style='width:auto;height:auto' title='X'>");
     let made = picture(&made[0]);
     assert_eq!((made.told, made.alt.as_str()), (Some((32., 64.)), "X"));
+}
+
+#[test]
+fn a_mark_that_stands_in_for_a_name_is_not_one() {
+    let of = |alt: &str| {
+        let made = nodes(&format!("<img src='https://a.vn/x.png' width=32 height=64 alt='{alt}'>"));
+        picture(&made[0]).alt.clone()
+    };
+    assert_eq!([of("#"), of(" - "), of(":)"), of("\u{2022}")], ["", "", ":)", "\u{2022}"]);
 }
 
 #[test]

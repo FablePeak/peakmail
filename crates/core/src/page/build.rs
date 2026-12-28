@@ -6,7 +6,7 @@ use super::style::{Display, Float, Inherited, Inside, Style, attribute_length, s
 use super::{
     Align, Block, Border, Cell, Frame, Grid, Length, Line, Node, Page, Picture, Place, Run, Sides, Text, Track,
 };
-use crate::html::{Rgba, SpanStyle, is_invisible, linkify, parse_image_source};
+use crate::html::{Rgba, SpanStyle, is_invisible, linkify, parse_image_source, picture_name};
 
 /// A link its sender gave no colour: Gmail's.
 pub const LINK: Rgba = Rgba { r: 0x11, g: 0x55, b: 0xcc, a: 255 };
@@ -708,6 +708,16 @@ impl<'a> Builder<'a> {
         frame.link = look.text.link.clone().filter(|_| own_link && frame.is_painted());
 
         let inside = room_in(&frame, &look, room);
+        // A column that leaves an edge free at both sides does so in a pane too
+        // narrow for it as well, where its words were against the border.
+        if room.known
+            && frame.place == Place::Center
+            && frame.max_width == Length::Auto
+            && let Length::Px(px) = frame.width
+            && (0.75..1.).contains(&(px / room.width))
+        {
+            frame.max_width = Length::Percent(px / room.width * 100.);
+        }
         if look.inside == Inside::Table {
             return self.table(element, look, frame, inside, room.width);
         }
@@ -907,7 +917,7 @@ impl<'a> Builder<'a> {
     fn image(&mut self, element: &Element, look: &Style, outer: &Inherited, flow: &mut Flow) {
         self.count += 1;
         let small = |length: Length| matches!(length, Length::Px(px) if px <= 2.);
-        let named = |name: &str| element.attr(name).map(str::trim).filter(|text| !text.is_empty());
+        let named = |name: &str| element.attr(name).map(picture_name).filter(|text| !text.is_empty());
         let alt = named("alt").or_else(|| named("title")).unwrap_or("").to_string();
         // One pixel by one pixel tells the sender the letter was opened.
         if small(look.width) && small(look.height) {

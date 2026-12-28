@@ -22,7 +22,7 @@ use crate::ui::{
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollStrategy, SharedString,
     Hsla, Subscription, Task, Window, app_signal, div, pane, panes, px,
 };
-use peakmail_core::{folder_name, Account, Envelope, Flags, Mailbox, MailboxId, MailboxRole, MessageId, ThreadId, html};
+use peakmail_core::{folder_name, Account, Envelope, Flags, InboxTab, Mailbox, MailboxId, MailboxRole, MessageId, TabCount, ThreadId, html};
 use anyhow::Context as _;
 use peakmail_net::{Config, Progress, SyncMode};
 use peakmail_store::changes::{ListChanges, ListMark};
@@ -146,6 +146,10 @@ struct Counted {
     from: MailboxId,
     to: MailboxId,
     unread: bool,
+    /// Whether its conversation counts for one with something unread.
+    waiting: bool,
+    /// The tab of the inbox it left, or goes back to.
+    tab: Option<InboxTab>,
 }
 
 /// What a list is of: where, which messages, and whether by conversation.
@@ -379,6 +383,8 @@ pub struct Workspace {
     /// counts only decay while there is something to decay.
     sync_flow_tick: Option<Task<()>>,
     pub filter: Filter,
+    /// Which of an inbox's tabs is open. See [`Workspace::open_tab`].
+    pub(crate) inbox_tab: InboxTab,
     /// One of an extension's filters, as `(extension, filter)`, narrowing the
     /// list to the messages it says are that kind. Only while the extension
     /// is switched on for the mailbox being looked at.
@@ -510,7 +516,7 @@ pub struct Workspace {
     pub about_window: Option<crate::ui::WindowHandle<crate::about_window::AboutWindow>>,
     pub sidebar_visible: bool,
     /// How wide the mail window is, which the panes share.
-    window_width: f32,
+    pub(crate) window_width: f32,
 
     /// Whether a message list has landed since launch.
     list_landed: bool,
@@ -756,6 +762,7 @@ impl Workspace {
             folder_counts_task: None,
             folder_counts: FolderCounts::Settled,
             filter: Filter::All,
+            inbox_tab: InboxTab::Primary,
             label_filter: None,
             label_counts: Vec::new(),
             scans: HashMap::new(),
@@ -879,6 +886,8 @@ impl Workspace {
         this.refresh_folders(cx);
         log::debug!("folder list read in {:?}", folders.elapsed());
 
+        this.write_previews_again(cx);
+
         // Whatever was half-written when the app last closed.
         this.restore_draft(cx);
         // Open on the first account's inbox, the way a mail client should.
@@ -937,25 +946,130 @@ impl Workspace {
         this
     }
 
+    /// Makes the preview lines anew that an earlier version made, if there are
+    /// any. See [`peakmail_store::previews`].
+    fn write_previews_again(&self, cx: &mut Context<Self>) {
+        // What a list shows without scrolling, before anything else.
+        const FIRST: usize = 2_000;
+        const BATCH: usize = 50;
+
+        let store = self.store.clone();
+        cx.spawn(async move |this, cx| {
+            // Not while the window is being drawn for the first time.
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            let stale = {
+                let store = store.clone();
+                cx.background_executor().spawn(async move { store.stale_previews() }).await
+            };
+            let stale = match stale {
+                Ok(stale) if stale.is_empty() => return,
+                Ok(stale) => std::sync::Arc::new(stale),
+                Err(e) => return log::warn!("previews not looked for: {e:#}"),
+            };
+            let started = Instant::now();
+            let mut done = 0;
+            loop {
+                let batch = done..stale.len().min(done + BATCH);
+                let finished = batch.is_empty();
+                done = batch.end;
+                let written = {
+                    let (store, stale) = (store.clone(), stale.clone());
+                    cx.background_executor().spawn(async move { store.refresh_previews(&stale[batch]) }).await
+                };
+                if let Err(e) = written {
+                    return log::warn!("previews not written again: {e:#}");
+                }
+                if (finished || done == FIRST)
+                    && this.update(cx, |this, cx| this.reload_when_written(cx)).is_err()
+                {
+                    return;
+                }
+                if finished {
+                    return log::info!("{done} previews written again in {:?}", started.elapsed());
+                }
+                // Room for anything else that wants the store.
+                cx.background_executor().timer(Duration::from_millis(5)).await;
+            }
+        })
+        .detach();
+    }
+
     /// The query implied by the current search box and filter chip.
     fn query(&self) -> Query {
         if !self.search_text.trim().is_empty() {
             Query::Text(self.search_text.clone())
         } else {
-            match self.filter {
+            let query = match self.filter {
                 Filter::All => Query::All,
                 Filter::Unread => Query::Unread,
                 Filter::Flagged => Query::Flagged,
                 Filter::Priority => Query::Priority,
+            };
+            match self.open_tab() {
+                Some(tab) => Query::In(tab, Box::new(query)),
+                None => query,
             }
         }
+    }
+
+    /// The tab the list shows, when what is open is an inbox that has them.
+    ///
+    /// Not of a search, which is through everything, and not of Priority: what
+    /// needs you may be in any of them.
+    pub(crate) fn open_tab(&self) -> Option<InboxTab> {
+        let whole = !self.search_text.trim().is_empty() || self.filter == Filter::Priority;
+        (!whole && self.tab_counts().is_some()).then_some(self.inbox_tab)
+    }
+
+    /// How much is in each tab of what is open, if it has any.
+    pub(crate) fn tab_counts(&self) -> Option<[TabCount; 5]> {
+        count_tabs(self.scope, &self.mailboxes)
+    }
+
+    /// Opens another tab of the inbox.
+    pub(crate) fn set_tab(&mut self, tab: InboxTab, cx: &mut Context<Self>) {
+        if self.inbox_tab == tab {
+            return;
+        }
+        self.inbox_tab = tab;
+        self.label_filter = None;
+        self.selected = 0;
+        self.chosen = None;
+        self.clear_marks();
+        self.reload(cx);
+    }
+
+    pub(crate) fn toggle_inbox_tabs(&mut self, cx: &mut Context<Self>) {
+        self.settings.inbox_tabs = !self.settings.inbox_tabs;
+        self.inbox_tab = InboxTab::Primary;
+        self.persist_settings(cx);
+        self.refresh_folders(cx);
+        self.reload(cx);
+        cx.notify();
+    }
+
+    /// Takes in the folders as the store has them.
+    fn set_mailboxes(&mut self, mut mailboxes: Vec<Mailbox>) {
+        if !self.settings.inbox_tabs {
+            mailboxes.iter_mut().for_each(|m| m.tabs = None);
+        }
+        self.mailboxes = mailboxes;
     }
 
     /// Whether the list on screen is the answer to `text`.
     #[cfg(debug_assertions)]
     pub(crate) fn answered(&self, text: &str) -> bool {
-        let asked = if text.trim().is_empty() { Query::All } else { Query::Text(text.to_string()) };
-        self.landed_query.as_ref().is_some_and(|(_, query, _)| *query == asked)
+        self.landed_query.as_ref().is_some_and(|(_, query, _)| match (query, text.trim().is_empty()) {
+            (Query::In(_, query), true) => **query == Query::All,
+            (query, true) => *query == Query::All,
+            (query, false) => *query == Query::Text(text.to_string()),
+        })
+    }
+
+    /// What to mark in the rows, while the list shows what a search found.
+    pub(crate) fn search_marks(&self) -> Option<peakmail_store::search::Marks> {
+        // Asked for every row, and most of the time there is no search.
+        (!self.search_text.trim().is_empty()).then(|| Search::parse(&self.search_text, 0).marks()).flatten()
     }
 
     /// What the search box asks for, when there is something in it.
@@ -993,7 +1107,7 @@ impl Workspace {
         match (self.store.accounts(), self.store.mailboxes()) {
             (Ok(accounts), Ok(mailboxes)) => {
                 self.accounts = accounts;
-                self.mailboxes = mailboxes;
+                self.set_mailboxes(mailboxes);
                 self.leave_hidden_scope(cx);
                 // Here rather than in render: the count changes when the
                 // folders do, and putting it in the draw path would set it
@@ -1074,14 +1188,18 @@ impl Workspace {
     /// Moves messages between the counts beside the folders, on this frame.
     /// They are counted properly once the store has them where they are going.
     fn count(&mut self, moved: &[Counted], cx: &mut Context<Self>) {
-        for &Counted { from, to, unread } in moved {
-            let unread = unread as u32;
+        for &Counted { from, to, unread, waiting, tab } in moved {
+            let (unread, waiting) = (unread as u32, waiting as u32);
             if let Some(from) = self.mailboxes.iter_mut().find(|m| m.id == from) {
                 from.count_out(1, unread);
+                from.count_in_tab(tab, |tab| tab.leave(1, unread));
+                from.count_threads(tab, |threads| threads.saturating_sub(waiting));
             }
             if let Some(to) = self.mailboxes.iter_mut().find(|m| m.id == to) {
                 to.total += 1;
                 to.unread += unread;
+                to.count_in_tab(tab, |tab| tab.arrive(1, unread));
+                to.count_threads(tab, |threads| threads + waiting);
             }
         }
         self.counts_changed(cx);
@@ -1154,8 +1272,15 @@ impl Workspace {
                     // the reader care about the second.
                     let same = accounts.len() == this.accounts.len()
                         && mailboxes.len() == this.mailboxes.len();
+                    let tab = this.open_tab();
                     this.accounts = accounts;
-                    this.mailboxes = mailboxes;
+                    this.set_mailboxes(mailboxes);
+                    // The first sync that sorts an inbox gives it its tabs,
+                    // and the list is then of one of them.
+                    if this.open_tab() != tab {
+                        this.reload(cx);
+                        cx.notify_panes(panes::LIST);
+                    }
                     crate::badge::set(&this.mailboxes);
                     this.leave_hidden_scope(cx);
                     this.load_follow_ups(cx);
@@ -1591,7 +1716,7 @@ impl Workspace {
     /// *is* a conversation: clicking a row labelled "3" and being shown one
     /// message is the row lying about what it stands for.
     pub fn showing_thread(&self) -> bool {
-        self.thread_view || self.selected_envelope().is_some_and(|e| e.message_count() > 1)
+        self.thread_view || self.selected_envelope().is_some_and(|e| e.conversation_size() > 1)
     }
 
     fn sync_open_message(&mut self, why: Showing, cx: &mut Context<Self>) {
@@ -1833,6 +1958,9 @@ impl Workspace {
         if self.filter == Filter::Priority && self.scope != scope {
             self.filter = Filter::All;
         }
+        if self.scope != scope {
+            self.inbox_tab = InboxTab::Primary;
+        }
         self.scope = scope;
         self.label_filter = None;
         self.label_counts.clear();
@@ -1882,6 +2010,7 @@ impl Workspace {
     fn change_row_flags(&mut self, id: MessageId, set: u32, clear: u32) {
         let change = |flags: Flags| Flags((flags.0 | set) & !clear);
         let seen_changes = (set | clear) & Flags::SEEN != 0;
+        let tab = self.open_tab();
         if let Some(envelope) = self.envelopes.by_id_mut(id) {
             self.recheck.insert(envelope.thread_id);
             let was = unread_in(envelope);
@@ -1899,6 +2028,9 @@ impl Workspace {
             let folder = envelope.mailbox_id;
             if now != was && let Some(folder) = self.mailboxes.iter_mut().find(|m| m.id == folder) {
                 folder.unread = (folder.unread + now).saturating_sub(was);
+                folder.count_in_tab(tab, |tab| tab.unread = (tab.unread + now).saturating_sub(was));
+                let (now, was) = (u32::from(now > 0), u32::from(was > 0));
+                folder.count_threads(tab, |threads| (threads + now).saturating_sub(was));
             }
         }
         if let Some(open) = self.open.as_mut().filter(|o| o.envelope.id == id) {
@@ -2492,6 +2624,7 @@ impl Workspace {
         let mut staying: Vec<(usize, MailboxId)> = Vec::new();
         let mut last_subject = String::new();
         let search = self.search();
+        let tab = self.open_tab();
         let listed = self.listed_scope();
         let asked = moves.first().map(|&(_, target)| target);
 
@@ -2508,6 +2641,7 @@ impl Workspace {
             // Which of a conversation's messages are the unread ones is not
             // known here, and makes a difference only if some stay behind.
             let mut unread = unread_in(envelope);
+            let mut waiting = unread > 0;
             // Asked of the store only where they can be in several folders.
             // Mail being synced holds it, and this is the thread that draws.
             let together = members.len() == 1
@@ -2530,8 +2664,9 @@ impl Workspace {
                 if home != target
                     && (members.len() == 1 || goes_along(&self.mailboxes, home, target))
                 {
-                    counted.push(Counted { from: home, to: target, unread: unread > 0 });
+                    counted.push(Counted { from: home, to: target, unread: unread > 0, waiting, tab });
                     unread = unread.saturating_sub(1);
+                    waiting = false;
                     origins.push((*member, home));
                     writes.push((*member, target));
                 }
@@ -2711,7 +2846,7 @@ impl Workspace {
         let back: Vec<Counted> = entry
             .counted
             .iter()
-            .map(|&Counted { from, to, unread }| Counted { from: to, to: from, unread })
+            .map(|&Counted { from, to, unread, waiting, tab }| Counted { from: to, to: from, unread, waiting, tab })
             .collect();
         self.count(&back, cx);
         self.write_begins();
@@ -2822,6 +2957,7 @@ impl Workspace {
             })
             .collect();
 
+        // The Trash has no tabs, so there are none to count it out of.
         for id in &selection {
             let Some(row) = self.envelopes.by_id(*id) else { continue };
             let (folder, total, unread) = (row.mailbox_id, row.message_ids().len() as u32, unread_in(row));
@@ -2859,6 +2995,9 @@ impl Workspace {
     fn mark_all_read(&mut self, _: &MarkAllRead, _: &mut Window, cx: &mut Context<Self>) {
         let store = self.store.clone();
         let scope = self.scope;
+        // Of an inbox in tabs, the one that is open: the others are not on
+        // screen, and may hold years of mail that was left unread there.
+        let tab = self.tab_counts().map(|_| self.inbox_tab);
 
         // Only the rows the store is about to mark: a search shows mail from
         // other folders too.
@@ -2869,7 +3008,9 @@ impl Workspace {
         let read: Vec<bool> =
             mailboxes.iter().map(|m| scope_holds(scope, None, mailboxes, m.id)).collect();
         for (folder, read) in self.mailboxes.iter_mut().zip(read) {
-            folder.unread = if read { 0 } else { folder.unread };
+            if read {
+                read_in(folder, tab);
+            }
         }
         self.counts_changed(cx);
         self.write_begins();
@@ -2877,7 +3018,7 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let changed = cx
                 .background_executor()
-                .spawn(async move { store.mark_all_read(scope) })
+                .spawn(async move { store.mark_all_read(scope, tab) })
                 .await;
 
             this.update(cx, |this, cx| {
@@ -5673,11 +5814,11 @@ impl Workspace {
                 // the status bar is being read for.
                 let mail_line = match (fetched, reconciled) {
                     (0, 0) => tr("Up to date").to_string(),
-                    (0, n) => trn(n, "{n} flag updated", "{n} flags updated"),
+                    (0, n) => trn(n, "{n} message updated", "{n} messages updated"),
                     (n, 0) => trn(n, "Synced {n} new message", "Synced {n} new messages"),
                     (n, r) => [
                         trn(n, "Synced {n} new message", "Synced {n} new messages"),
-                        trn(r, "{n} flag updated", "{n} flags updated"),
+                        trn(r, "{n} message updated", "{n} messages updated"),
                     ]
                     .join(" \u{00b7} "),
                 };
@@ -6268,7 +6409,7 @@ fn describe_sync(report: &peakmail_net::imap::SyncReport) -> String {
         parts.insert(0, describe_push(&report.pushed));
     }
     if report.reconciled > 0 {
-        parts.push(trn(report.reconciled, "{n} flag updated", "{n} flags updated"));
+        parts.push(trn(report.reconciled, "{n} message updated", "{n} messages updated"));
     }
     match report.removed.as_slice() {
         [] => {}
@@ -6557,6 +6698,49 @@ fn scope_holds(scope: Scope, search: Option<&Search>, mailboxes: &[Mailbox], mai
                 }
         }),
         (scope, _) => scope_lists(scope, mailboxes, mailbox),
+    }
+}
+
+/// How much is in each tab of the inboxes a view lists. None when none of them
+/// is sorted; one that is not beside one that is counts for the first tab,
+/// where the store lists its mail.
+fn count_tabs(scope: Scope, mailboxes: &[Mailbox]) -> Option<[TabCount; 5]> {
+    let listed = || mailboxes.iter().filter(|m| m.role == MailboxRole::Inbox && scope_lists(scope, mailboxes, m.id));
+    listed().any(|m| m.tabs.is_some()).then(|| {
+        let mut sum = [TabCount::default(); 5];
+        for mailbox in listed() {
+            match mailbox.tabs {
+                Some(tabs) => sum.iter_mut().zip(tabs).for_each(|(sum, tab)| {
+                    sum.arrive(tab.total, tab.unread);
+                    sum.unread_threads += tab.unread_threads;
+                }),
+                None => {
+                    let first = &mut sum[InboxTab::Primary.index()];
+                    first.arrive(mailbox.total, mailbox.unread);
+                    first.unread_threads += mailbox.waiting();
+                }
+            }
+        }
+        sum
+    })
+}
+
+/// Counts a folder's mail as read, or only what is in one of its tabs.
+fn read_in(folder: &mut Mailbox, tab: Option<InboxTab>) {
+    match (tab, &mut folder.tabs) {
+        (Some(tab), Some(tabs)) => {
+            let tab = &mut tabs[tab.index()];
+            folder.unread = folder.unread.saturating_sub(std::mem::take(&mut tab.unread));
+            let threads = std::mem::take(&mut tab.unread_threads);
+            folder.unread_threads = folder.unread_threads.map(|all| all.saturating_sub(threads));
+        }
+        // Not sorted, so all of it is listed in the first.
+        (Some(tab), None) if tab != InboxTab::Primary => {}
+        (_, tabs) => {
+            tabs.iter_mut().flatten().for_each(|tab| (tab.unread, tab.unread_threads) = (0, 0));
+            folder.unread = 0;
+            folder.unread_threads = folder.unread_threads.map(|_| 0);
+        }
     }
 }
 
@@ -6977,6 +7161,8 @@ mod tests {
             unread: 0,
             server_total: 0,
             synced: true,
+            tabs: None,
+            unread_threads: None,
         }
     }
 
@@ -6990,6 +7176,55 @@ mod tests {
             role: MailboxRole::guess(path),
             ..mailbox(id, account)
         }
+    }
+
+    use super::{count_tabs, read_in};
+    use peakmail_core::{InboxTab, TabCount};
+
+    fn sorted(id: i64, account: i64, unread: [u32; 5]) -> Mailbox {
+        Mailbox {
+            unread: unread.iter().sum(),
+            total: unread.iter().sum::<u32>() * 2,
+            tabs: Some(unread.map(|n| TabCount { total: n * 2, unread: n, unread_threads: n.div_ceil(2) })),
+            unread_threads: Some(unread.map(|n| n.div_ceil(2)).iter().sum()),
+            ..folder(id, account, "INBOX")
+        }
+    }
+
+    #[test]
+    fn an_inbox_without_tabs_counts_for_the_first_beside_one_that_has_them() {
+        let plain = Mailbox { total: 10, unread: 4, ..folder(2, 2, "INBOX") };
+        let archive = Mailbox { total: 90, unread: 90, ..folder(3, 1, "Archive") };
+        let boxes = [sorted(1, 1, [3, 0, 0, 7, 0]), plain, archive];
+        let unread = |scope| count_tabs(scope, &boxes).map(|tabs| tabs.map(|tab| tab.unread));
+        let all = count_tabs(Scope::Everything, &boxes).unwrap();
+        assert_eq!(all.map(|tab| tab.unread_threads), [2 + 4, 0, 0, 4, 0], "messages, where conversations are not known");
+
+        assert_eq!(unread(Scope::Everything), Some([7, 0, 0, 7, 0]));
+        assert_eq!(unread(Scope::Account(AccountId(1))), Some([3, 0, 0, 7, 0]));
+        assert_eq!(unread(Scope::Mailbox(MailboxId(1))), Some([3, 0, 0, 7, 0]));
+        assert_eq!(unread(Scope::Mailbox(MailboxId(2))), None, "nobody sorts this one");
+        assert_eq!(unread(Scope::Mailbox(MailboxId(3))), None);
+    }
+
+    #[test]
+    fn marking_a_tab_read_leaves_the_others_as_they_are() {
+        let left = |mut folder: Mailbox, tab| {
+            read_in(&mut folder, tab);
+            (folder.unread, folder.tabs.map(|tabs| tabs.map(|tab| tab.unread)))
+        };
+        let inbox = || sorted(1, 1, [3, 1, 0, 7, 0]);
+        assert_eq!(left(inbox(), Some(InboxTab::Updates)), (4, Some([3, 1, 0, 0, 0])));
+        assert_eq!(left(inbox(), None), (0, Some([0; 5])));
+        let mut some = inbox();
+        assert_eq!((some.waiting(), some.unread_threads), (2, Some(7)));
+        read_in(&mut some, Some(InboxTab::Updates));
+        assert_eq!((some.waiting(), some.unread_threads), (2, Some(3)));
+        read_in(&mut some, None);
+        assert_eq!((some.waiting(), some.unread_threads), (0, Some(0)));
+        let plain = || Mailbox { unread: 4, ..folder(2, 2, "INBOX") };
+        assert_eq!(left(plain(), Some(InboxTab::Primary)), (0, None));
+        assert_eq!(left(plain(), Some(InboxTab::Updates)), (4, None));
     }
 
     #[test]
@@ -7417,6 +7652,7 @@ mod tests {
         newest.group = Some(peakmail_core::Group {
             ids: vec![MessageId(10), MessageId(4)],
             unread: 0,
+            whole: 0,
             participants: Vec::new(),
         });
         let rows = super::MessageRows::from(vec![envelope(1, 1, 1), newest]);

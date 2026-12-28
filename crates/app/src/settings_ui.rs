@@ -1231,6 +1231,16 @@ impl Workspace {
                 checkbox("unified-inbox", theme, on, tr("Show All Mail").into())
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_unified_inbox_now(cx))),
             )
+            .child(heading(
+                theme,
+                tr("Inbox tabs"),
+                tr("Shows a Gmail inbox in the tabs Gmail sorts it into. The number \
+                    beside it is then the unread mail in the first of them."),
+            ))
+            .child(
+                checkbox("inbox-tabs", theme, self.settings.inbox_tabs, tr("Show Gmail\u{2019}s tabs").into())
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_inbox_tabs(cx))),
+            )
             .into_any_element()
     }
 

@@ -15,7 +15,7 @@ use peakmail_core::{Mailbox, MailboxRole};
 /// How many messages wait unread in an inbox.
 #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 fn unread(mailboxes: &[Mailbox]) -> u32 {
-    mailboxes.iter().filter(|m| m.role == MailboxRole::Inbox).map(|m| m.unread).sum()
+    mailboxes.iter().filter(|m| m.role == MailboxRole::Inbox).map(Mailbox::waiting).sum()
 }
 
 /// The number to show, or `None` when the icon should carry nothing.
@@ -68,7 +68,7 @@ pub fn set(mailboxes: &[Mailbox]) {
     let unread = unread(mailboxes);
     if SHOWN.replace(Some(unread)) != Some(unread) {
         // Afterwards: the first count is in hand before there is a window.
-        crate::ui::spawn_local(async move { nsh_core::element::set_badge(unread) }).detach();
+        crate::ui::spawn_local(async move { crate::badge_windows::show(unread) }).detach();
     }
 }
 
@@ -91,6 +91,8 @@ mod tests {
             unread,
             server_total: 0,
             synced: true,
+            tabs: None,
+            unread_threads: None,
         }
     }
 

@@ -82,6 +82,7 @@ impl Workspace {
                                 .text_color(theme.text_muted),
                         )
                         .child(div().flex_1().min_w_0().child(search))
+                        .child(self.render_date_button(theme, cx))
                         .children(searching.then(|| {
                             div()
                                 .id("clear-search")

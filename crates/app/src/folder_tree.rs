@@ -45,7 +45,7 @@ impl<'a> Node<'a> {
     /// and the one it means when closed is not the count of unread mail in
     /// the inbox.
     pub fn unread(&self) -> u32 {
-        self.mailbox.map_or(0, |m| m.unread)
+        self.mailbox.map_or(0, Mailbox::waiting)
             + self.children.iter().map(Node::unread).sum::<u32>()
     }
 
@@ -66,7 +66,7 @@ impl<'a> Node<'a> {
     /// and lets its children speak.
     pub fn counts(&self, folded: bool) -> (u32, u32) {
         match (self.mailbox, folded) {
-            (Some(mailbox), _) => (mailbox.unread, mailbox.total),
+            (Some(mailbox), _) => (mailbox.waiting(), mailbox.total),
             (None, true) => (self.unread(), self.total()),
             (None, false) => (0, 0),
         }
@@ -235,6 +235,8 @@ mod tests {
             unread,
             server_total: 0,
             synced: true,
+            tabs: None,
+            unread_threads: None,
         }
     }
 

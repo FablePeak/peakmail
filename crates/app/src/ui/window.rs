@@ -652,6 +652,9 @@ fn open(id: WindowId, spec: WindowSpec, changed: Signal<u64>) {
             log::error!("could not open a window");
         }
     });
+    // Its button on the taskbar carries the count from the start.
+    #[cfg(windows)]
+    crate::badge_windows::refresh();
 }
 
 /// What of a window's surroundings the app acts on: how wide it is, and

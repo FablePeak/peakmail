@@ -24,9 +24,10 @@
 
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
-use peakmail_core::{folder_name, AccountId, Flags, MailboxId, MailboxRole, MessageId, unsubscribe::ListUnsubscribe};
+use peakmail_core::{folder_name, AccountId, Flags, InboxTab, MailboxId, MailboxRole, MessageId, unsubscribe::ListUnsubscribe};
 use async_imap::types::{Fetch, Flag};
 use futures::Stream;
+use peakmail_store::gmail::GmailMessage;
 use peakmail_store::{Copied, IncomingMessage, MessageOrigin, Store};
 
 use std::collections::{HashMap, HashSet};
@@ -96,8 +97,8 @@ impl SyncReport {
         // time is a sync whose numbers stop being read.
         let mail = match self.reconciled {
             0 => mail,
-            1 => format!("{mail} \u{00b7} 1 flag updated"),
-            n => format!("{mail} \u{00b7} {n} flags updated"),
+            1 => format!("{mail} \u{00b7} 1 message updated"),
+            n => format!("{mail} \u{00b7} {n} messages updated"),
         };
 
         let mail = match self.removed.len() {
@@ -837,6 +838,21 @@ impl Follower {
         Ok(Some(news))
     }
 
+    /// Asks again which tab each message of the inbox is in. It has to be the
+    /// selected folder. None as in [`Self::catch_up`].
+    pub async fn sort_again(&self, session: &mut Session) -> Result<Option<News>> {
+        let Some(account_id) = self.account() else { return Ok(None) };
+        let inbox = inboxes_of(&self.store, account_id)
+            .into_iter()
+            .find(|folder| folder.path.eq_ignore_ascii_case("INBOX"));
+        let Some(inbox) = inbox else { return Ok(None) };
+        let mailbox = self.store.upsert_mailbox(account_id, &inbox.path, inbox.role)?;
+        let mut reconciled = put_in_conversations(&self.store, session, mailbox).await;
+        reconciled += sort_into_tabs(&self.store, session, mailbox, true).await;
+        let slowed = session.as_mut().take_throttled();
+        Ok(Some(News { reconciled, slowed, ..News::default() }))
+    }
+
     async fn visit(
         &self,
         session: &mut Session,
@@ -997,6 +1013,7 @@ pub async fn backfill(
         account_id,
         lowest,
         batch,
+        is_gmail(config),
         &mut progress,
     )
     .await;
@@ -1004,6 +1021,7 @@ pub async fn backfill(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn backfill_folder(
     store: &Store,
     session: &mut Session,
@@ -1012,6 +1030,7 @@ async fn backfill_folder(
     account_id: AccountId,
     lowest: u32,
     batch: usize,
+    sorted: bool,
     progress: &mut impl FnMut(f32),
 ) -> Result<BackfillReport> {
     let status =
@@ -1055,6 +1074,13 @@ async fn backfill_folder(
         // message already here is one fewer to fetch, not a stall.
         done += chunk.len();
         progress(done as f32 / wanted as f32);
+    }
+
+    if fetched > 0 {
+        put_in_conversations(store, session, mailbox_id).await;
+        if sorted {
+            sort_into_tabs(store, session, mailbox_id, false).await;
+        }
     }
 
     Ok(BackfillReport { fetched, more })
@@ -1674,6 +1700,7 @@ async fn sync_folder(
     };
 
     let gmail = is_gmail(config);
+    let sorted = gmail && folder.role == MailboxRole::Inbox;
 
     let mut arrived: Vec<Arrival> = Vec::new();
     // Not what has been read already, on a phone say, before it came here.
@@ -1750,6 +1777,15 @@ async fn sync_folder(
             }
         }
 
+        // Before anything is said of it, or a newsletter shows among the mail
+        // from people for a moment.
+        if gmail && stored > before {
+            *reconciled += put_in_conversations(store, session, mailbox_id).await;
+        }
+        if sorted && stored > before {
+            *reconciled += sort_into_tabs(store, session, mailbox_id, false).await;
+        }
+
         // Each batch, not only the folder at the end: a first sync of a large
         // folder is minutes of downloading, and a count that only moves when
         // a folder finishes reads as stuck for all of them.
@@ -1766,7 +1802,15 @@ async fn sync_folder(
     // already open, and to completion — nothing waits for a button, and the
     // list grows underneath whoever is reading it.
     if config.initial_limit == 0 && depth == Depth::Whole {
-        stored += fill_backwards(store, session, account_id, mailbox_id, folder, progress).await?;
+        stored += fill_backwards(store, session, account_id, mailbox_id, folder, sorted, progress).await?;
+    }
+
+    if gmail {
+        *reconciled += put_in_conversations(store, session, mailbox_id).await;
+    }
+    // All of it in a full sync, for what was put in another tab elsewhere.
+    if sorted {
+        *reconciled += sort_into_tabs(store, session, mailbox_id, depth == Depth::Whole).await;
     }
 
     // A first comparison lists the whole folder, and is a sync's to make.
@@ -1780,6 +1824,12 @@ async fn sync_folder(
         Ok((changed, missing)) => {
             *reconciled += changed;
             stored += fill_holes(store, session, account_id, mailbox_id, folder, gmail, &missing, progress).await?;
+            if gmail && !missing.is_empty() {
+                *reconciled += put_in_conversations(store, session, mailbox_id).await;
+            }
+            if sorted && !missing.is_empty() {
+                *reconciled += sort_into_tabs(store, session, mailbox_id, false).await;
+            }
             // Now that all of the folder is here, and only then.
             *reconciled += settle_moves(store, folder, &moved_here);
         }
@@ -1797,6 +1847,164 @@ async fn sync_folder(
 
     settle_drafts(store, mailbox_id, folder, status.uid_next);
     Ok(stored)
+}
+
+/// Asks Gmail which conversation the messages of the selected folder are in, as
+/// far as that is not known yet. Returns how many were in another here.
+///
+/// Failing is worth a line in the log: they stay as this app put them together,
+/// and are asked about again next time.
+async fn put_in_conversations(store: &Store, session: &mut Session, mailbox_id: MailboxId) -> usize {
+    // A large account asks for all of its mail once, and nothing else can read
+    // the store while an answer is put into it.
+    const ASKED: usize = 10_000;
+    const STORED: usize = 1_000;
+
+    let mut moved = 0;
+    let put = async {
+        for uids in store.unthreaded(mailbox_id)?.chunks_mut(ASKED) {
+            for said in ask_conversations(session, &uid_set(uids)).await?.chunks(STORED) {
+                moved += store.put_in_conversations(mailbox_id, said)?;
+            }
+        }
+        anyhow::Ok(())
+    };
+    if let Err(e) = put.await {
+        log::warn!("could not ask which conversations the mail is in: {e:#}");
+    }
+    moved
+}
+
+/// Seconds since 1970 of a date as IMAP writes it: `" 7-Feb-1994 21:52:25 -0800"`.
+fn internal_date(text: &str) -> Option<i64> {
+    const MONTHS: [&str; 12] =
+        ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+    let mut parts = text.split_whitespace();
+    let (date, time, zone) = (parts.next()?, parts.next()?, parts.next()?);
+    let mut date = date.split('-');
+    let day: i64 = date.next()?.parse().ok()?;
+    let month = date.next()?;
+    let month = MONTHS.iter().position(|name| name.eq_ignore_ascii_case(month))? as i64 + 1;
+    let year: i64 = date.next()?.parse().ok()?;
+    let mut time = time.split(':').map(|part| part.parse::<i64>().ok());
+    let (hour, minute, second) = (time.next()??, time.next()??, time.next()??);
+    let east = match zone.split_at_checked(1)? {
+        ("+", _) => 1,
+        ("-", _) => -1,
+        _ => return None,
+    };
+    let zone: i64 = zone[1..].parse().ok()?;
+    let ahead = east * (zone / 100 * 3600 + zone % 100 * 60);
+    Some(peakmail_core::unix_from_civil(year, month, day) + hour * 3600 + minute * 60 + second - ahead)
+}
+
+/// Read here because `async_imap` has no word for `X-GM-THRID`.
+async fn ask_conversations(session: &mut Session, uids: &str) -> Result<Vec<GmailMessage>> {
+    use async_imap::imap_proto::{AttributeValue, Response, Status};
+
+    let tag = session.run_command(format!("UID FETCH {uids} (UID INTERNALDATE X-GM-MSGID X-GM-THRID)")).await?;
+    let mut told = Vec::new();
+    loop {
+        let said = session.read_response().await?.context("the server closed the connection")?;
+        match said.parsed() {
+            Response::Done { tag: done, status, information, .. } if *done == tag => {
+                return match status {
+                    Status::Ok => Ok(told),
+                    _ => bail!("{}", information.as_deref().unwrap_or("the server refused")),
+                };
+            }
+            // Not one that only says that a flag has changed.
+            Response::Fetch(_, values) => {
+                let (mut uid, mut message, mut thread, mut received) = (None, None, None, None);
+                for value in values {
+                    match value {
+                        AttributeValue::Uid(n) => uid = Some(*n),
+                        AttributeValue::InternalDate(date) => received = internal_date(date),
+                        AttributeValue::GmailMsgId(n) => message = Some(*n),
+                        AttributeValue::GmailThrId(n) => thread = Some(*n),
+                        _ => {}
+                    }
+                }
+                if let (Some(uid), Some(message), Some(thread)) = (uid, message, thread) {
+                    told.push(GmailMessage { uid, message, thread, received });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Asks Gmail which tab of the inbox its messages are in: those not asked about
+/// yet, or `all`. The inbox has to be the selected folder. Returns how many
+/// show in another tab than before.
+///
+/// Failing is worth a line in the log. What is not sorted shows in Primary, and
+/// is asked about again next time.
+async fn sort_into_tabs(store: &Store, session: &mut Session, mailbox_id: MailboxId, all: bool) -> usize {
+    let sort = async {
+        let untabbed = store.untabbed(mailbox_id)?;
+        let span = if all { store.uid_range(mailbox_id)? } else { untabbed };
+        let Some((low, high)) = span else { return Ok(0) };
+        let found = ask_tabs(session, low, high).await?;
+        store.put_in_tabs(mailbox_id, (low, high), &found)
+    };
+    match sort.await {
+        Ok(moved) => moved,
+        Err(e) => {
+            let e: anyhow::Error = e;
+            log::warn!("could not ask which tabs the mail is in: {e:#}");
+            0
+        }
+    }
+}
+
+/// The UIDs from `low` to `high` that are in each tab but Primary.
+///
+/// In Gmail's own words (`X-GM-RAW`), which is the only way IMAP has of
+/// asking. See [`peakmail_store::tabs`].
+async fn ask_tabs(session: &mut Session, low: u32, high: u32) -> Result<Vec<(InboxTab, Vec<u32>)>> {
+    // The fullest first: one new message is in one tab, and then found soon.
+    const ASKED: [(InboxTab, &str); 4] = [
+        (InboxTab::Updates, "updates"),
+        (InboxTab::Promotions, "promotions"),
+        (InboxTab::Social, "social"),
+        (InboxTab::Forums, "forums"),
+    ];
+    let mut found = Vec::with_capacity(ASKED.len());
+    for (tab, name) in ASKED {
+        let uids = search_or_refusal(session, &format!("UID {low}:{high} X-GM-RAW \"category:{name}\"")).await?;
+        let only_one = low == high && uids.contains(&low);
+        found.push((tab, uids));
+        if only_one {
+            break;
+        }
+    }
+    Ok(found)
+}
+
+/// A `UID SEARCH` that fails when the server says no.
+///
+/// `uid_search` answers that it found nothing, which for a tab would put all of
+/// its mail in the first one.
+async fn search_or_refusal(session: &mut Session, query: &str) -> Result<Vec<u32>> {
+    use async_imap::imap_proto::{MailboxDatum, Response, Status};
+
+    let tag = session.run_command(format!("UID SEARCH {query}")).await?;
+    let mut uids = Vec::new();
+    loop {
+        let said = session.read_response().await?.context("the server closed the connection")?;
+        match said.parsed() {
+            Response::Done { tag: done, status, information, .. } if *done == tag => {
+                return match status {
+                    Status::Ok => Ok(uids),
+                    _ => bail!("{}", information.as_deref().unwrap_or("the server refused")),
+                };
+            }
+            Response::MailboxData(MailboxDatum::Search(found)) => uids.extend(found),
+            _ => {}
+        }
+    }
 }
 
 /// See [`Store::settle_moves`].
@@ -1957,6 +2165,7 @@ async fn fill_backwards(
     account_id: AccountId,
     mailbox_id: MailboxId,
     folder: &Folder,
+    sorted: bool,
     progress: &mut impl FnMut(Progress),
 ) -> Result<usize> {
     let mut total = 0usize;
@@ -1975,6 +2184,7 @@ async fn fill_backwards(
             account_id,
             lowest + 1,
             BACKFILL_BATCH,
+            sorted,
             &mut |_| {},
         )
         .await;
@@ -2306,6 +2516,112 @@ pub fn fetch_ranges(since: u32, exists: u32, limit: usize) -> Vec<Range> {
 mod tests {
     use super::{describe, unwrap_info};
 
+    /// What a server is asked while `ask` runs, each answered with the next of
+    /// `answers`: whole lines, or "no".
+    async fn asked_of_a_server<T>(
+        answers: Vec<String>,
+        ask: impl AsyncFnOnce(&mut super::Session) -> T,
+    ) -> (Vec<String>, T) {
+        use futures::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+        let listener = smol::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = smol::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut lines = futures::io::BufReader::new(socket);
+            let mut asked = Vec::new();
+            let mut line = String::new();
+            while lines.read_line(&mut line).await.unwrap_or(0) > 0 {
+                let (tag, command) = line.trim_end().split_once(' ').unwrap();
+                let answer = match command.starts_with("LOGIN") {
+                    true => format!("{tag} OK in\r\n"),
+                    false => {
+                        asked.push(command.to_owned());
+                        match answers[asked.len() - 1].as_str() {
+                            "no" => format!("{tag} BAD what?\r\n"),
+                            lines => format!("{lines}{tag} OK done\r\n"),
+                        }
+                    }
+                };
+                lines.get_mut().write_all(answer.as_bytes()).await.unwrap();
+                line.clear();
+            }
+            asked
+        });
+        let stream = super::Transport::connect("127.0.0.1", port, super::Security::Plaintext).await.unwrap();
+        let mut session = async_imap::Client::new(stream).login("me", "test").await.map_err(|(e, _)| e).unwrap();
+        let answer = ask(&mut session).await;
+        drop(session);
+        (server.await, answer)
+    }
+
+    type Tabs = super::Result<Vec<(super::InboxTab, Vec<u32>)>>;
+
+    /// The tabs, with the UIDs that each search finds.
+    fn asked_for_tabs(low: u32, high: u32, found: [&str; 4]) -> (Vec<String>, Tabs) {
+        let answers = found.map(|uids| match uids {
+            "no" => uids.to_owned(),
+            uids => format!("* SEARCH{uids}\r\n"),
+        });
+        smol::block_on(asked_of_a_server(answers.to_vec(), async |session| super::ask_tabs(session, low, high).await))
+    }
+
+    #[test]
+    fn a_date_is_read_as_imap_writes_it() {
+        assert_eq!(super::internal_date("17-Jul-1996 02:44:25 -0700"), Some(837_596_665));
+        assert_eq!(super::internal_date(" 1-Jan-1970 05:30:00 +0530"), Some(0));
+        for not_one in ["", "17-Jul-1996", "17-Xyz-1996 02:44:25 -0700", "17-Jul-1996 02:44:25 Z"] {
+            assert_eq!(super::internal_date(not_one), None, "{not_one}");
+        }
+    }
+
+    #[test]
+    fn gmail_is_asked_which_conversation_messages_are_in() {
+        use super::GmailMessage;
+
+        // One of the lines only says that another message was read meanwhile.
+        let lines = "* 1 FETCH (X-GM-THRID 1278455344230334865 X-GM-MSGID 1278455344230334866 UID 3 \
+                     INTERNALDATE \"26-Dec-2026 14:57:00 +0000\")\r\n\
+                     * 9 FETCH (UID 12 FLAGS (\\Seen))\r\n\
+                     * 2 FETCH (UID 4 X-GM-MSGID 8 X-GM-THRID 7)\r\n";
+        let ask = |answer: &str| {
+            let answers = vec![answer.to_owned()];
+            smol::block_on(asked_of_a_server(answers, async |session| super::ask_conversations(session, "3:4").await))
+        };
+        let (asked, told) = ask(lines);
+        assert_eq!(asked, ["UID FETCH 3:4 (UID INTERNALDATE X-GM-MSGID X-GM-THRID)"]);
+        assert_eq!(told.unwrap(), [
+            GmailMessage { uid: 3, message: 1278455344230334866, thread: 1278455344230334865, received: Some(1_798_297_020) },
+            GmailMessage { uid: 4, message: 8, thread: 7, received: None },
+        ]);
+        assert!(ask("no").1.is_err());
+    }
+
+    #[test]
+    fn a_server_is_asked_for_every_tab_but_the_first() {
+        use super::InboxTab::*;
+
+        let (asked, found) = asked_for_tabs(3, 9, [" 3 5", " 4", "", " 9"]);
+        assert_eq!(asked[0], "UID SEARCH UID 3:9 X-GM-RAW \"category:updates\"");
+        assert_eq!(asked.len(), 4);
+        let mut found = found.unwrap();
+        found.iter_mut().for_each(|(_, uids)| uids.sort());
+        assert_eq!(
+            found,
+            [(Updates, vec![3, 5]), (Promotions, vec![4]), (Social, vec![]), (Forums, vec![9])]
+        );
+    }
+
+    #[test]
+    fn a_single_message_is_looked_for_until_it_is_found() {
+        let (asked, found) = asked_for_tabs(7, 7, ["", " 7", "", ""]);
+        assert_eq!(asked.len(), 2);
+        assert_eq!(found.unwrap().last(), Some(&(super::InboxTab::Promotions, vec![7])));
+        // One that does not know the question leaves the inbox as it was.
+        let (_, found) = asked_for_tabs(7, 7, ["no", "", "", ""]);
+        assert!(found.is_err());
+    }
+
     #[test]
     fn a_uid_set_writes_runs_as_ranges() {
         assert_eq!(super::uid_set(&mut [9, 3, 4, 5, 12, 13, 7]), "3:5,7,9,12:13");
@@ -2524,7 +2840,7 @@ mod tests {
         // What the server corrected while we were looking, said only when
         // there was something to correct.
         let reconciled = SyncReport { reconciled: 41, ..report(0) };
-        assert_eq!(reconciled.summary(), "Work: up to date \u{00b7} 41 flags updated");
+        assert_eq!(reconciled.summary(), "Work: up to date \u{00b7} 41 messages updated");
         assert_eq!(report(0).summary(), "Work: up to date", "and nothing when there was not");
     }
 }

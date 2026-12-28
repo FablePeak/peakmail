@@ -36,12 +36,17 @@ pub fn parts(ts: i64, now: i64, offset: i64) -> (String, String) {
     (date, time(hour, minute))
 }
 
-/// A time as every part of the window writes it, on a twelve hour clock:
-/// `2:00 PM`, or `2:00 CH` in Vietnamese. It is how [`format_date_long`]
-/// writes the English one.
+/// A time as every part of the window writes it: `2:00 PM`, which is how
+/// [`format_date_long`] has it, or `14:00` in Vietnamese.
 fn time(hour: i64, minute: i64) -> String {
-    let (am, pm) = if is_vietnamese() { ("SA", "CH") } else { ("AM", "PM") };
-    let half = if hour < 12 { am } else { pm };
+    clock(hour, minute, is_vietnamese())
+}
+
+fn clock(hour: i64, minute: i64, whole_day: bool) -> String {
+    if whole_day {
+        return format!("{hour:02}:{minute:02}");
+    }
+    let half = if hour < 12 { "AM" } else { "PM" };
     let hour = match hour % 12 {
         0 => 12,
         other => other,
@@ -132,6 +137,12 @@ mod tests {
         assert_eq!(ago(10), "Last week");
         assert_eq!(ago(11), "This month");
         assert_eq!(ago(40), "Older");
+    }
+
+    #[test]
+    fn a_time_is_written_as_the_language_has_it() {
+        assert_eq!([clock(0, 5, true), clock(9, 41, true), clock(13, 45, true)], ["00:05", "09:41", "13:45"]);
+        assert_eq!([clock(0, 5, false), clock(9, 41, false), clock(13, 45, false)], ["12:05 AM", "9:41 AM", "1:45 PM"]);
     }
 
     #[test]

@@ -43,6 +43,17 @@ pub fn normalize_subject(subject: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
+/// Whether a subject says it is a reply or a forward, by one of the prefixes
+/// `normalize_subject` strips.
+fn is_reply_subject(subject: &str) -> bool {
+    let lower = subject.trim().to_ascii_lowercase();
+    ["re:", "re[", "fwd:", "fw:", "aw:", "sv:", "vs:", "antw:"].iter().any(|p| lower.starts_with(p))
+}
+
+fn short_date(date: i64) -> u32 {
+    date.clamp(0, i64::from(u32::MAX)) as u32
+}
+
 /// Incrementally assigns messages to conversations.
 ///
 /// Holds an entry for every message there is, for as long as mail is being
@@ -55,13 +66,27 @@ pub struct Threader {
     /// `Message-ID` -> thread. Also holds ids seen only as a reference, so a
     /// parent that has not arrived yet still anchors its children together.
     by_message_id: HashMap<u64, ThreadId>,
-    by_subject: HashMap<u64, ThreadId>,
+    /// Normalized subject -> the newest message that carries it.
+    by_subject: HashMap<u64, Titled>,
     hasher: RandomState,
     /// Union-find parent pointers, so merging two threads stays O(~1) and we
     /// never have to rewrite ids we already handed out. Only of the threads
     /// that were merged into another: the rest are their own roots.
     parent: HashMap<i64, i64>,
+    /// The threads merged into another since these were last asked for.
+    merged: Vec<ThreadId>,
     next_id: i64,
+}
+
+/// The newest message with some subject, as far as matching by subject goes.
+#[derive(Clone, Copy)]
+struct Titled {
+    thread: ThreadId,
+    /// Seconds since 1970, in 32 bits to keep a hundred thousand of these small.
+    date: u32,
+    /// A reply without reply headers whose original has not been seen. Mail is
+    /// fetched newest first, so the original usually comes after it.
+    waiting: bool,
 }
 
 /// The headers threading needs. Borrowed, so callers can feed parsed messages
@@ -71,6 +96,8 @@ pub struct ThreadKeys<'a> {
     pub in_reply_to: Option<&'a str>,
     pub references: &'a [&'a str],
     pub subject: &'a str,
+    /// When it was sent, in seconds since 1970.
+    pub date: i64,
 }
 
 impl Threader {
@@ -87,9 +114,19 @@ impl Threader {
         }
     }
 
-    pub fn seed_subject(&mut self, normalized: &str, thread: ThreadId) {
+    pub fn seed_subject(&mut self, normalized: &str, date: i64, thread: ThreadId) {
         if !normalized.is_empty() {
-            self.by_subject.entry(self.key(normalized)).or_insert(thread);
+            let subject = self.key(normalized);
+            self.note_subject(subject, Titled { thread, date: short_date(date), waiting: false });
+        }
+    }
+
+    /// Keeps the newest message for each subject: a reply is to one of the
+    /// last ones with that title, not to the first there ever was.
+    fn note_subject(&mut self, subject: u64, new: Titled) {
+        let held = self.by_subject.entry(subject).or_insert(new);
+        if new.date > held.date {
+            *held = new;
         }
     }
 
@@ -127,11 +164,30 @@ impl Threader {
         let normalized = normalize_subject(keys.subject);
         let subject = (!normalized.is_empty()).then(|| self.key(&normalized));
 
-        // Subject fallback, but only when the message carries no reply headers
-        // at all. Applying it more eagerly is how mail clients end up merging
-        // every message titled "hello" into one giant thread.
-        if thread.is_none() && linked.is_empty() {
-            thread = subject.and_then(|subject| self.by_subject.get(&subject).copied());
+        // Subject fallback, but only between a reply that carries no reply
+        // headers and what it can be a reply to: the last message before it
+        // with that title. Two that merely share a title are two
+        // conversations, such as the notices a service sends every day under
+        // the same one.
+        let date = short_date(keys.date);
+        let bare_reply = linked.is_empty() && is_reply_subject(keys.subject);
+        let mut waiting = false;
+        if thread.is_none()
+            && linked.is_empty()
+            && let Some(subject) = subject
+        {
+            let titled = self.by_subject.get_mut(&subject);
+            waiting = bare_reply && titled.as_ref().is_none_or(|titled| titled.waiting);
+            thread = match titled {
+                Some(titled) if bare_reply && (titled.date <= date || titled.waiting) => Some(titled.thread),
+                // The original of a reply that came first. The next older one
+                // with the title is not.
+                Some(titled) if !bare_reply && titled.waiting && titled.date >= date => {
+                    titled.waiting = false;
+                    Some(titled.thread)
+                }
+                _ => None,
+            };
         }
 
         let thread = match thread {
@@ -140,7 +196,7 @@ impl Threader {
         };
 
         if let Some(subject) = subject {
-            self.by_subject.entry(subject).or_insert(thread);
+            self.note_subject(subject, Titled { thread, date, waiting });
         }
         for id in linked {
             self.by_message_id.entry(id).or_insert(thread);
@@ -152,10 +208,17 @@ impl Threader {
         thread
     }
 
-    fn fresh(&mut self) -> ThreadId {
+    /// A number no conversation has.
+    pub fn fresh(&mut self) -> ThreadId {
         let id = self.next_id;
         self.next_id += 1;
         ThreadId(id)
+    }
+
+    /// Keeps [`Threader::fresh`] above every number up to `taken`, which
+    /// something else gave out.
+    pub fn skip_to(&mut self, taken: ThreadId) {
+        self.next_id = self.next_id.max(taken.0 + 1);
     }
 
     /// Union-find root, with path compression.
@@ -185,7 +248,14 @@ impl Threader {
         // makes thread ids stable across re-syncs.
         let (keep, drop) = if ra.0 <= rb.0 { (ra, rb) } else { (rb, ra) };
         self.parent.insert(drop.0, keep.0);
+        self.merged.push(drop);
         keep
+    }
+
+    /// The threads merged into others since the last call, each with the one
+    /// it is part of now. Messages filed under the first belong to the second.
+    pub fn take_merged(&mut self) -> Vec<(ThreadId, ThreadId)> {
+        std::mem::take(&mut self.merged).into_iter().map(|gone| (gone, self.find(gone))).collect()
     }
 
     /// Resolves a thread id handed out earlier to its current root. Callers
@@ -205,7 +275,12 @@ mod tests {
         references: &'a [&'a str],
         subject: &'a str,
     ) -> ThreadKeys<'a> {
-        ThreadKeys { message_id: Some(message_id), in_reply_to, references, subject }
+        ThreadKeys { message_id: Some(message_id), in_reply_to, references, subject, date: 100 }
+    }
+
+    /// A message without reply headers, sent at `date`.
+    fn bare<'a>(message_id: &'a str, subject: &'a str, date: i64) -> ThreadKeys<'a> {
+        ThreadKeys { date, ..keys(message_id, None, &[], subject) }
     }
 
     #[test]
@@ -260,6 +335,61 @@ mod tests {
         // rather than being swept into the subject bucket.
         let c = t.assign(keys("<c>", Some("<zz>"), &["<zz>"], "Re: Standup notes"));
         assert_ne!(t.resolve(c), t.resolve(a));
+    }
+
+    #[test]
+    fn same_titled_notices_without_reply_headers_stay_apart() {
+        // A service sending one notice a day: none is a reply, so none joins
+        // the earlier ones by title.
+        let mut t = Threader::new();
+        let a = t.assign(keys("<a>", None, &[], "Lời nhắc cuối: Quyền truy cập Plus"));
+        let b = t.assign(keys("<b>", None, &[], "Lời nhắc cuối: Quyền truy cập Plus"));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn a_bare_reply_joins_the_last_message_before_it_with_that_title() {
+        let mut t = Threader::new();
+        let january = t.assign(bare("<a>", "Invoice", 10));
+        let march = t.assign(bare("<b>", "Invoice", 30));
+        let may = t.assign(bare("<c>", "Invoice", 50));
+        assert_eq!(t.assign(bare("<r>", "Re: Invoice", 60)), may);
+        assert!(january != march && march != may);
+
+        // Before all of them, there is nothing it can be a reply to.
+        let mut t = Threader::new();
+        let later = t.assign(bare("<a>", "Invoice", 50));
+        assert_ne!(t.assign(bare("<r>", "Re: Invoice", 10)), later);
+    }
+
+    #[test]
+    fn a_bare_reply_that_comes_first_waits_for_its_original_and_only_that() {
+        let mut t = Threader::new();
+        let second = t.assign(bare("<r2>", "Re: Invoice", 45));
+        let first = t.assign(bare("<r1>", "Re: Invoice", 40));
+        assert_eq!(first, second, "two replies to the same");
+        let original = t.assign(bare("<b>", "Invoice", 30));
+        assert_eq!(original, first);
+        let older = t.assign(bare("<a>", "Invoice", 10));
+        assert_ne!(older, original);
+    }
+
+    #[test]
+    fn a_new_message_does_not_join_an_older_reply_with_its_title() {
+        let mut t = Threader::new();
+        let reply = t.assign(bare("<r>", "Re: Invoice", 10));
+        assert_ne!(t.assign(bare("<a>", "Invoice", 20)), reply);
+    }
+
+    #[test]
+    fn merged_threads_are_told_of_once() {
+        let mut t = Threader::new();
+        let a = t.assign(keys("<a>", None, &[], "Alpha"));
+        let b = t.assign(keys("<b>", None, &[], "Beta"));
+        assert!(t.take_merged().is_empty());
+        t.assign(keys("<c>", Some("<a>"), &["<a>", "<b>"], "Re: Alpha"));
+        assert_eq!(t.take_merged(), [(b, a)]);
+        assert!(t.take_merged().is_empty());
     }
 
     #[test]

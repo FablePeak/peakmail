@@ -5,6 +5,38 @@ A section here for a version, if there is one, is its release notes;
 notes are the commit subjects since the last tag. Write for someone who has the
 app and not the source: what changed for them, not which files moved.
 
+## Unreleased
+
+**Your Gmail inbox has Gmail's tabs:** Primary, Promotions, Social, Updates and Forums,
+with what is unread in each. The number beside the inbox and on the taskbar is now the
+unread conversations in Primary, as in Gmail. If you would rather have one list, turn the
+tabs off in Settings.
+
+**Conversations are the ones Gmail has.** PeakMail asks Gmail which messages belong
+together. It used to go by the title as well, so that notices arriving under the same one
+again and again were put together, and the older ones, unread ones too, were hidden
+behind the newest. With other accounts only replies join a conversation now. Mail you
+already have is sorted out the first time this version opens: that start takes a few
+seconds longer, and the rest is done while you read.
+
+**Rows read as they do in Gmail.** The preview is the opening sentence, where it could be
+a bare link or the name of a logo, and the time is when the message reached you, not when
+the sender says it was written. In Vietnamese, times are on a 24 hour clock.
+
+**Search by date.** The search field has a button with the usual spans and a calendar to
+pick a day from. Typing works as well: `on:23/10`, `after:31/01/2026`, `on:10/2026`.
+Days begin at midnight where you are, not at midnight in Greenwich.
+
+**What a search found is marked** in the sender, the subject and the first lines, with or
+without accents.
+
+**The number on the taskbar can be read.** "99+" ran over the edge of its mark.
+
+**Fixed:**
+
+- In a narrow window the words of some newsletters stood right against the edge.
+- A picture with no name but a `#` had that shown in its place.
+
 ## 0.4.1
 
 **Gmail keeps up within seconds.** Mail that arrives, and what you read, archive, move,

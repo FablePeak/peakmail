@@ -60,6 +60,9 @@ pub const DELETE: &str = "delete";
 /// The navigation rail and the command bar.
 pub const MAIL: &str = "mail";
 pub const PEOPLE: &str = "people";
+pub const TAB_PROMOTIONS: &str = "tab-promotions";
+pub const TAB_UPDATES: &str = "tab-updates";
+pub const TAB_FORUMS: &str = "tab-forums";
 pub const SEARCH: &str = "search";
 pub const COMPOSE: &str = "compose";
 pub const ARCHIVE: &str = "folder-archive";
@@ -142,6 +145,9 @@ const FILES: &[(&str, &str)] = &[
     (DELETE, include_str!("../icons/delete.svg")),
     (MAIL, include_str!("../icons/mail.svg")),
     (PEOPLE, include_str!("../icons/people.svg")),
+    (TAB_PROMOTIONS, include_str!("../icons/tab-promotions.svg")),
+    (TAB_UPDATES, include_str!("../icons/tab-updates.svg")),
+    (TAB_FORUMS, include_str!("../icons/tab-forums.svg")),
     (SEARCH, include_str!("../icons/search.svg")),
     (COMPOSE, include_str!("../icons/compose.svg")),
     (REPLY, include_str!("../icons/reply.svg")),

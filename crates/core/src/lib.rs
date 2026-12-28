@@ -243,9 +243,91 @@ pub struct Mailbox {
     /// Whether the server has ever been asked about this folder, which is what
     /// tells an empty one from one nobody has looked into yet.
     pub synced: bool,
+    /// How many conversations have something unread here. Only for Gmail, which
+    /// counts its folders so; None where messages are what is counted.
+    #[serde(default)]
+    pub unread_threads: Option<u32>,
+    /// An inbox that the server sorts into tabs: what each of them holds, in
+    /// the order of [`InboxTab::ALL`]. What has a star counts in the first
+    /// as well as in its own.
+    #[serde(default)]
+    pub tabs: Option<[TabCount; InboxTab::ALL.len()]>,
+}
+
+/// What one tab of an inbox holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabCount {
+    pub total: u32,
+    pub unread: u32,
+    /// The conversations those unread are in, which is what Gmail counts.
+    pub unread_threads: u32,
+}
+
+impl TabCount {
+    pub fn arrive(&mut self, total: u32, unread: u32) {
+        self.total += total;
+        self.unread += unread;
+    }
+
+    pub fn leave(&mut self, total: u32, unread: u32) {
+        self.total = self.total.saturating_sub(total);
+        self.unread = self.unread.saturating_sub(unread);
+    }
+}
+
+/// The tabs Gmail sorts an inbox into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum InboxTab {
+    #[default]
+    Primary,
+    Promotions,
+    Social,
+    Updates,
+    Forums,
+}
+
+impl InboxTab {
+    /// In the order Gmail shows them, and as they are numbered in the store.
+    pub const ALL: [InboxTab; 5] = [
+        InboxTab::Primary,
+        InboxTab::Promotions,
+        InboxTab::Social,
+        InboxTab::Updates,
+        InboxTab::Forums,
+    ];
+
+    pub fn index(self) -> usize {
+        self as usize
+    }
 }
 
 impl Mailbox {
+    /// The unread mail to say there is. Of a sorted inbox, what is in its first
+    /// tab: that is the number Gmail shows, and the rest was sorted out of the
+    /// way so as not to ask for attention.
+    pub fn waiting(&self) -> u32 {
+        match self.tabs {
+            Some(tabs) => tabs[InboxTab::Primary.index()].unread_threads,
+            None => self.unread_threads.unwrap_or(self.unread),
+        }
+    }
+
+    /// Changes how many conversations have something unread, in the folder and
+    /// in the tab they are in.
+    pub fn count_threads(&mut self, tab: Option<InboxTab>, change: impl Fn(u32) -> u32) {
+        if let Some(threads) = &mut self.unread_threads {
+            *threads = change(*threads);
+        }
+        self.count_in_tab(tab, |tab| tab.unread_threads = change(tab.unread_threads));
+    }
+
+    /// Changes the count of one tab as that of the folder was.
+    pub fn count_in_tab(&mut self, tab: Option<InboxTab>, change: impl FnOnce(&mut TabCount)) {
+        if let (Some(tab), Some(tabs)) = (tab, &mut self.tabs) {
+            change(&mut tabs[tab.index()]);
+        }
+    }
+
     /// The path as a person would write it. See [`folder_name`].
     pub fn display_path(&self) -> String {
         folder_name::decode(&self.path)
@@ -288,7 +370,25 @@ mod mailbox_tests {
             unread: 0,
             server_total,
             synced: true,
+            tabs: None,
+            unread_threads: None,
         }
+    }
+
+    #[test]
+    fn a_sorted_inbox_waits_with_what_is_in_its_first_tab() {
+        let mut inbox = Mailbox { unread: 50, ..mailbox(90, 90) };
+        assert_eq!(inbox.waiting(), 50);
+        let mut tabs = [TabCount::default(); 5];
+        tabs[InboxTab::Primary.index()].unread_threads = 3;
+        tabs[InboxTab::Updates.index()].unread_threads = 44;
+        inbox.unread_threads = Some(47);
+        assert_eq!(inbox.waiting(), 47);
+        inbox.tabs = Some(tabs);
+        assert_eq!(inbox.waiting(), 3);
+        inbox.count_threads(Some(InboxTab::Primary), |threads| threads - 1);
+        inbox.count_in_tab(None, |tab| tab.unread_threads = 0);
+        assert_eq!((inbox.waiting(), inbox.unread_threads), (2, Some(46)));
     }
 
     #[test]
@@ -367,16 +467,19 @@ pub struct Envelope {
 
 /// A conversation, as one row of the list.
 ///
-/// The counts are of the messages **in the current scope**, not of the whole
-/// thread: a conversation with nine replies filed away and one in the inbox is
-/// one message in the inbox, and saying "10" next to it would be a promise the
-/// row cannot keep when you open it.
+/// `ids` and `unread` are of the messages **in the current scope**, which are
+/// the ones an action on the row is for: a conversation with nine replies filed
+/// away and one in the inbox is one message to archive.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Group {
     /// Every message the row stands for, newest first. Includes the one the
     /// envelope itself describes.
     pub ids: Vec<MessageId>,
     pub unread: u32,
+    /// How many messages opening the row shows, wherever they are filed, where
+    /// the server says what belongs together: Gmail. 0 where it does not.
+    #[serde(default)]
+    pub whole: u32,
     /// Who wrote, oldest first, deduplicated — the short form for the row.
     pub participants: Vec<String>,
 }
@@ -403,6 +506,12 @@ impl Envelope {
     /// How many messages the row stands for.
     pub fn message_count(&self) -> usize {
         self.group.as_ref().map_or(1, Group::len).max(1)
+    }
+
+    /// How many messages there are to read behind the row: at least those it
+    /// stands for. See [`Group::whole`].
+    pub fn conversation_size(&self) -> usize {
+        self.message_count().max(self.group.as_ref().map_or(0, |group| group.whole as usize))
     }
 
     /// Whether anything the row stands for is unread.

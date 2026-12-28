@@ -48,6 +48,8 @@ pub enum MenuTarget {
     Folder(MailboxId),
     /// The selected messages: the row that was right-clicked is one of them.
     Messages,
+    /// The dates of the search, with a calendar open at a month.
+    Dates { year: i64, month: i64 },
 }
 
 /// An open context menu.
@@ -86,6 +88,11 @@ impl Workspace {
             return Some(self.place_menu("message-menu", menu.at, height, items, theme, cx));
         }
 
+        if let MenuTarget::Dates { year, month } = menu.target {
+            let (items, height) = self.date_menu_items((year, month), theme, cx);
+            return Some(self.place_menu("date-menu", menu.at, height, items, theme, cx));
+        }
+
         // The account the new folder would belong to, and the folder the other
         // two would act on.
         let (account, folder) = match menu.target {
@@ -94,7 +101,7 @@ impl Workspace {
                 let folder = self.mailboxes.iter().find(|m| m.id == id)?;
                 (Some(folder.account_id), Some(folder))
             }
-            MenuTarget::Messages => return None,
+            MenuTarget::Messages | MenuTarget::Dates { .. } => return None,
         };
 
         // Special-use folders are load-bearing — sync files mail into them by

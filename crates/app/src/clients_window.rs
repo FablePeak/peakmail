@@ -2169,6 +2169,7 @@ impl Workspace {
         }
         self.filter = crate::workspace::Filter::All;
         self.select_mailbox(envelope.mailbox_id, cx);
+        self.inbox_tab = self.store.tab_of(envelope.id).ok().flatten().unwrap_or_default();
         self.chosen = Some(envelope.id);
         self.revealing = Some(envelope.id);
         self.thread_at.set(Some(envelope.id));

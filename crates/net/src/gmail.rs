@@ -63,12 +63,14 @@ pub struct Touched {
     /// Gmail's ids (`X-GM-MSGID`) of the messages whose star was set or taken
     /// away. No count of a folder shows that.
     pub starred: HashSet<u64>,
+    /// Mail was put in another tab of the inbox.
+    pub tabs: bool,
 }
 
 impl Touched {
     /// When what changed is not known, or is too much to go through.
     fn anything() -> Self {
-        Self { inbox: true, starred: HashSet::new() }
+        Self { inbox: true, starred: HashSet::new(), tabs: false }
     }
 }
 
@@ -362,6 +364,11 @@ fn touched_by(changes: &[Value]) -> Touched {
                 touched.inbox |= has(labels, "INBOX")
                     || has(&message["labelIds"], "INBOX")
                     || message["labelIds"].is_null() && labels.is_null();
+                // The labels that were set or taken away, not all it has: mail
+                // that arrives is asked about when it is fetched.
+                touched.tabs |= labels.as_array().is_some_and(|labels| {
+                    labels.iter().any(|label| label.as_str().is_some_and(|label| label.starts_with("CATEGORY_")))
+                });
                 if has(labels, "STARRED")
                     && let Some(id) = message["id"].as_str().and_then(|id| u64::from_str_radix(id, 16).ok())
                 {
@@ -442,7 +449,7 @@ mod tests {
             bell.begin().await;
             assert!(bell.answers());
             assert_eq!(bell.ask().await, None);
-            assert_eq!(bell.ask().await, Some(Touched { inbox: true, starred: HashSet::new() }));
+            assert_eq!(bell.ask().await, Some(Touched { inbox: true, ..Touched::default() }));
             assert_eq!(bell.ask().await, None);
         });
         let asked = asked.lock().unwrap();
@@ -542,6 +549,15 @@ mod tests {
         let touched = touched_by(starred.as_array().unwrap());
         assert!(!touched.inbox);
         assert_eq!(touched.starred, HashSet::from([0x19b5a0c2f1d3e4aa]));
+
+        let moved = json!([{ "labelsAdded": [
+            { "labelIds": ["CATEGORY_PERSONAL"], "message": { "id": "1a", "labelIds": ["INBOX", "CATEGORY_PERSONAL"] } }
+        ] }]);
+        assert!(touched_by(moved.as_array().unwrap()).tabs);
+        let arrived = json!([{ "messagesAdded": [
+            { "message": { "id": "1a", "labelIds": ["INBOX", "CATEGORY_UPDATES"] } }
+        ] }]);
+        assert!(!touched_by(arrived.as_array().unwrap()).tabs);
 
         let deleted = json!([{ "messagesDeleted": [{ "message": {} }] }]);
         assert!(touched_by(deleted.as_array().unwrap()).inbox, "it does not say where from");

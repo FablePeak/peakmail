@@ -60,11 +60,12 @@ pub(crate) fn watch(conn: &Connection) -> Result<()> {
          CREATE TEMP TRIGGER touched_by_delete AFTER DELETE ON main.messages BEGIN {old} END;
          CREATE TEMP TRIGGER touched_by_update
          AFTER UPDATE OF mailbox_id, thread_id, from_name, from_addr, subject, date_ts, snippet,
-                         flags, size, has_attachments ON main.messages
+                         flags, size, has_attachments, category ON main.messages
          WHEN (OLD.mailbox_id, OLD.thread_id, OLD.from_name, OLD.from_addr, OLD.subject, OLD.date_ts,
-               OLD.snippet, OLD.flags, OLD.size, OLD.has_attachments)
+               OLD.snippet, OLD.flags, OLD.size, OLD.has_attachments, OLD.category)
               IS NOT (NEW.mailbox_id, NEW.thread_id, NEW.from_name, NEW.from_addr, NEW.subject,
-                      NEW.date_ts, NEW.snippet, NEW.flags, NEW.size, NEW.has_attachments)
+                      NEW.date_ts, NEW.snippet, NEW.flags, NEW.size, NEW.has_attachments,
+                      NEW.category)
          BEGIN {old} {new} END;
 
          -- Which folders are inboxes decides what some lists are made of.
@@ -107,7 +108,7 @@ impl Store {
         since: ListMark,
         also: &HashSet<ThreadId>,
     ) -> Result<Option<ListChanges>> {
-        if !matches!(query, Query::All | Query::Unread | Query::Flagged) {
+        if !matches!(query.parts().1, Query::All | Query::Unread | Query::Flagged) {
             return Ok(None);
         }
         let this = self.lock();

@@ -9,6 +9,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod badge;
+#[cfg(windows)]
+mod badge_windows;
 mod folder_menu;
 mod peek;
 mod notify;
@@ -25,6 +27,7 @@ mod clients_mail;
 mod clients_profile;
 mod clients_window;
 mod crash;
+mod date_menu;
 mod dates;
 mod default_mail;
 #[cfg(windows)]
@@ -226,6 +229,7 @@ fn main() -> Result<()> {
     // there is no way to tell which phase swung. `RUST_LOG=peakmail=debug` prints
     // them.
     let launched = Instant::now();
+    peakmail_store::search::use_local_time(clock::local_offset);
 
     // Before anything else: most of this app runs inside Cocoa callbacks,
     // where a panic cannot unwind and the process aborts with the message

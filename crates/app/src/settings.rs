@@ -100,6 +100,10 @@ pub struct Settings {
     /// once for each company. Written only once changed, like those below.
     #[serde(skip_serializing_if = "is_on")]
     pub sender_logos: bool,
+    /// Whether an inbox that Gmail sorts is shown in its tabs. Off, it is one
+    /// list with everything in it, and everything in it counts.
+    #[serde(skip_serializing_if = "is_on")]
+    pub inbox_tabs: bool,
     /// Whether mail that arrives by itself is announced by the system.
     ///
     /// This and the three after it are written only once changed: a file with
@@ -174,6 +178,7 @@ impl Default for Settings {
             scanning: Vec::new(),
             clients: false,
             sender_logos: true,
+            inbox_tabs: true,
             notify_mail: true,
             notify_updates: true,
             check_updates: true,

@@ -756,7 +756,7 @@ impl<'a> HtmlParser<'a> {
     /// product shots — so they get their own block rather than trying to flow
     /// inside a paragraph, which the text system cannot do anyway.
     fn push_image(&mut self, raw: &str) {
-        let alt = attr(raw, "alt").unwrap_or_default().trim().to_string();
+        let alt = picture_name(&attr(raw, "alt").unwrap_or_default()).to_string();
         let width = attr(raw, "width").as_deref().and_then(parse_dimension);
         let height = attr(raw, "height").as_deref().and_then(parse_dimension);
 
@@ -1713,31 +1713,111 @@ pub fn is_blank(text: &str) -> bool {
     text.chars().all(|ch| ch.is_whitespace() || is_invisible(ch) || is_joiner(ch))
 }
 
-/// Builds the one-line preview shown in the message list.
-pub fn snippet(plain: &str, html: &str, max_chars: usize) -> String {
-    let source: String = if plain.trim().is_empty() {
-        html_to_blocks(html)
-            .iter()
-            .filter(|b| !matches!(b, Block::Quote { .. }))
-            .map(Block::text)
-            .collect::<Vec<_>>()
-            .join(" ")
-    } else {
-        // Skip quoted lines: a reply's preview should show the reply.
-        plain
-            .lines()
-            .filter(|l| !l.trim_start().starts_with('>'))
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-
-    let collapsed = collapse_ws(&source);
-    let trimmed = collapsed.trim();
-
-    match trimmed.char_indices().nth(max_chars) {
-        Some((ix, _)) => format!("{}\u{2026}", trimmed[..ix].trim_end()),
-        None => trimmed.to_string(),
+/// What a picture is called, without the lone `#` or `-` that stands where a
+/// name was asked for and nobody gave one.
+pub(crate) fn picture_name(alt: &str) -> &str {
+    match alt.trim() {
+        alt if alt.len() == 1 && alt.starts_with(|ch: char| ch.is_ascii_punctuation()) => "",
+        alt => alt,
     }
+}
+
+/// Builds the one-line preview shown in the message list.
+///
+/// From the HTML where there is any, as webmail does it: the plain half of a
+/// newsletter is often made by a machine, and opens with a bare address or the
+/// stylesheet. See [`opening`].
+pub fn snippet(plain: &str, html: &str, max_chars: usize) -> String {
+    let from_html = opening(html, max_chars);
+    if !is_blank(&from_html) {
+        return cut(&from_html, max_chars);
+    }
+    // Skip quoted lines: a reply's preview should show the reply.
+    let said = plain.lines().filter(|l| !l.trim_start().starts_with('>')).collect::<Vec<_>>().join(" ");
+    cut(&said, max_chars)
+}
+
+/// The first `max_chars` on one line, with an ellipsis where there is more.
+///
+/// The padding a teaser is followed by counts as well, and is there for just
+/// that: to keep what comes after it out of this line.
+fn cut(text: &str, max_chars: usize) -> String {
+    let text = text.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+    match text.char_indices().nth(max_chars) {
+        Some((ix, _)) => {
+            let head = text[..ix].trim_end_matches(' ');
+            let padded = head.ends_with(|ch: char| is_invisible(ch) || is_joiner(ch) || ch.is_whitespace());
+            let shown = collapse_ws(head);
+            format!("{}{}", shown.trim(), if padded { "" } else { "\u{2026}" })
+        }
+        None => collapse_ws(&text).trim().to_string(),
+    }
+}
+
+/// The words an HTML message opens with, at least `enough` characters of them
+/// if it has that many.
+///
+/// Not the text of [`html_to_blocks`]: this has what the sender hid, for that
+/// is the teaser written for just this line, and what a picture is described as
+/// where it stands on a line of its own, as Gmail has it. And it stops early,
+/// where that takes in all of a page to show its first words.
+fn opening(html: &str, enough: usize) -> String {
+    let input = html.as_bytes();
+    let mut text = String::new();
+    let mut seen = 0;
+    let mut pos = 0;
+    while pos < input.len() && seen <= enough {
+        let rest = &input[pos..];
+        if rest[0] != b'<' {
+            let len = rest.iter().position(|&b| b == b'<').unwrap_or(rest.len());
+            let run = decode_entities(&String::from_utf8_lossy(&rest[..len]));
+            seen += run.split_ascii_whitespace().map(|word| word.chars().count() + 1).sum::<usize>();
+            text.push_str(&run);
+            pos += len;
+            continue;
+        }
+        if rest.starts_with(b"<!--") {
+            pos += find_sub(rest, b"-->").map_or(rest.len(), |ix| ix + 3);
+            continue;
+        }
+        let close = rest.iter().position(|&b| b == b'>');
+        let inner = close.map(|close| String::from_utf8_lossy(&rest[1..close])).unwrap_or_default();
+        let named = inner.trim_start_matches('/');
+        let name: String =
+            named.chars().take_while(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect();
+        let Some(close) = close.filter(|_| !name.is_empty() || inner.starts_with(['!', '?'])) else {
+            // A stray `<` that is not a tag.
+            text.push('<');
+            seen += 1;
+            pos += 1;
+            continue;
+        };
+        pos += close + 1;
+        let opens = !inner.starts_with('/');
+        match name.as_str() {
+            "script" | "style" | "head" | "title" if opens => {
+                pos = match_end(input, pos, name.as_bytes()).1;
+            }
+            // What is being answered, not the answer.
+            "blockquote" if opens => pos = match_end(input, pos, b"blockquote").1,
+            "img" => {
+                let alone = || {
+                    let style = attr(named, "style").unwrap_or_default();
+                    declarations(&style).any(|(name, value)| name == "display" && value.contains("block"))
+                };
+                if let Some(alt) = attr(named, "alt").filter(|alt| !is_blank(alt) && alone()) {
+                    seen += alt.chars().count();
+                    text.push(' ');
+                    text.push_str(&alt);
+                    text.push(' ');
+                }
+            }
+            "a" | "abbr" | "b" | "big" | "code" | "del" | "em" | "font" | "i" | "ins" | "kbd" | "label"
+            | "mark" | "s" | "small" | "span" | "strike" | "strong" | "sub" | "sup" | "tt" | "u" | "wbr" => {}
+            _ => text.push(' '),
+        }
+    }
+    text
 }
 
 #[cfg(test)]
@@ -1761,6 +1841,38 @@ mod tests {
             "<style>p { color: red }</style><p>Hello</p><script>alert('x')</script>",
         );
         assert_eq!(text_of(&blocks), "Hello");
+    }
+
+    #[test]
+    fn a_preview_opens_as_the_message_does() {
+        let html = r#"<html><head><style>* { box-sizing: border-box }</style><title>T</title></head><body>
+            <div style="display:none">Your code is 279954&nbsp;&zwnj;&nbsp;&zwnj;</div>
+            <img src="x.png" alt="Shop" style="display: block"><img src="y.png" alt="icon"><table><tr><td><b>Hel</b>lo</td><td>there &amp; all</td></tr></table>
+            <!-- <p>not this</p> --></body></html>"#;
+        let plain = "<https://shop.example> = Hello";
+        assert_eq!(snippet(plain, html, 80), "Your code is 279954 Shop Hello there & all");
+        assert_eq!(snippet(plain, "", 80), plain, "all there is");
+        assert_eq!(snippet(plain, "<style>p { color: red }</style> <br>", 80), plain);
+    }
+
+    #[test]
+    fn a_preview_is_of_the_answer_and_not_what_it_answers() {
+        assert_eq!(snippet("", "<p>Yes, 1 < 2</p><blockquote>So?</blockquote><p>Ana</p>", 80), "Yes, 1 < 2 Ana");
+        assert_eq!(snippet("", "Done<br>&gt; not cut", 80), "Done > not cut");
+    }
+
+    #[test]
+    fn a_teaser_with_padding_after_it_is_all_there_is_to_a_preview() {
+        let html = format!("<div>Half price today.{}</div><p>View in a browser</p>", "&zwnj;&nbsp;".repeat(60));
+        assert_eq!(snippet("", &html, 80), "Half price today.");
+        assert_eq!(snippet("", "<div>Half price.&zwnj;&nbsp;</div><p>Now</p>", 80), "Half price. Now");
+    }
+
+    #[test]
+    fn a_preview_reads_no_further_than_it_shows() {
+        let long = format!("<p>{}</p>{}", "word ".repeat(50), "<p>tail</p>".repeat(1000));
+        assert!(opening(&long, 80).len() < 300);
+        assert_eq!(snippet("", &long, 9), "word word\u{2026}");
     }
 
     #[test]

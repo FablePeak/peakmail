@@ -140,8 +140,17 @@ messages are shown when more than that match. Operators narrow further:
 | `from:ana` | sender name or address | `is:unread` | also `is:read` |
 | `to:bo` | recipient, including Cc | `is:flagged` | also `is:unflagged` |
 | `subject:"the roof"` | words in the subject | `has:attachment` | carries a file |
-| `in:archive` | folder name | `after:2026-01-31` | also `after:7d`, `today` |
-| | | `before:2026-01-31` | |
+| `in:archive` | folder name | `on:23/10/2026` | also `today`, `10/2026`, `2026` |
+| | | `after:31/01/2026` | also `after:7d`, `yesterday` |
+| | | `before:31/01/2026` | |
+
+A date is a day, a month or a year, day first (`23/10/2026`, `10/2026`) or year
+first (`2026-10-23`). `23/10` is the last one there was. Days begin at midnight
+where you are. The button in the search field has the usual spans and a calendar;
+what it does is write one of these.
+
+The words that were found are marked in the list, in the sender, the subject and
+the first lines.
 
 The rule the parser is built around is that **nothing typed into the box is an
 error**. An unbalanced quote, a stray colon, a date that is not a date — all of
@@ -149,6 +158,20 @@ it comes back as a search that runs. An operator it does not recognise is not
 rejected; it falls through and becomes ordinary search text, so `10:30` and a
 pasted URL search for what you typed. A mail client that refuses to search
 while you are still typing is one you stop typing into.
+
+### Gmail's tabs
+
+An inbox that Gmail sorts is shown in Gmail's tabs: Primary, Promotions, Social,
+Updates and Forums. Gmail does the sorting; PeakMail asks it which tab each message
+is in as mail arrives, and looks again when you move something there. A message is
+in the tab Gmail put it in, so one conversation can have mail in two of them. What has
+a star is in Primary as well, wherever else it is, which is how Gmail is set unless you
+changed it there.
+
+The number beside the inbox, and on the taskbar, is then the unread conversations in
+Primary, as it is in Gmail. **Mark mailbox read** marks the open tab. A search and the Priority
+list cover all of them, and so do notifications. To have one list again, turn off
+**Show Gmail's tabs** in Settings.
 
 ### Around the list
 
@@ -159,6 +182,9 @@ button dispatches the same action its keystroke does. The flag also *reports*:
 it is lit when the selected message is flagged.
 
 ### Conversations
+
+In a Gmail account the conversations are Gmail's own. Elsewhere a message joins the one
+it is a reply to; the same subject is not enough.
 
 A conversation opens with its older messages folded to a line each and the
 newest open. Press a line to open that message, and its header to fold it again.

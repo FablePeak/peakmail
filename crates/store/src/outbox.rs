@@ -791,7 +791,7 @@ mod tests {
 
         // The first message is unread; the second arrived read.
         let _ = id;
-        store.mark_all_read(crate::Scope::Mailbox(inbox)).unwrap();
+        store.mark_all_read(crate::Scope::Mailbox(inbox), None).unwrap();
 
         let ops = claim(&store, account);
         assert_eq!(ops.len(), 1, "only the unread one owes the server anything");

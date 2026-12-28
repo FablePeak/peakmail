@@ -280,7 +280,7 @@ impl Workspace {
                 .iter()
                 .filter(|m| m.role == MailboxRole::Inbox)
         };
-        let unread: u32 = inboxes().map(|m| m.unread).sum();
+        let unread: u32 = inboxes().map(Mailbox::waiting).sum();
         let total: u32 = inboxes().map(|m| m.total).sum();
         let here = self.scope == Scope::Everything;
 
@@ -405,7 +405,7 @@ impl Workspace {
             true => folders
                 .iter()
                 .filter(|m| m.role == MailboxRole::Inbox)
-                .map(|m| m.unread)
+                .map(|m| m.waiting())
                 .sum(),
             false => 0,
         };
