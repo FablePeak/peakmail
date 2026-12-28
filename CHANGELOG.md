@@ -5,6 +5,22 @@ A section here for a version, if there is one, is its release notes;
 notes are the commit subjects since the last tag. Write for someone who has the
 app and not the source: what changed for them, not which files moved.
 
+## 0.4.3
+
+**Changing tab in a Gmail inbox is lighter.** The tab you press lights up at once, and
+opening one takes about a third of the work it did. Only the newest conversations of a tab
+are read to begin with; the rest follow when you scroll towards them, select all, go to the
+end or turn the order round. Until then the list says how many messages the tab holds.
+
+**The tabs no longer run into each other.** In a narrow list the count of the open tab
+was drawn over the tabs beside it. It keeps its place now, and where there is no room for
+the other counts, a dot says which tabs have something unread.
+
+**A narrow window is easier to read in.** Letters made for a fixed width, such as
+LinkedIn's, are fitted to the window instead of being cut off at both sides. The buttons
+over a message stay on one line, and the subject of a conversation has the width to itself
+instead of a word to a line.
+
 ## 0.4.2
 
 **Your Gmail inbox has Gmail's tabs:** Primary, Promotions, Social, Updates and Forums,
