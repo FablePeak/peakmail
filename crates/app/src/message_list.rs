@@ -565,10 +565,17 @@ impl Workspace {
 
         // The count has no room here, and the filters need what there is.
         let narrow = self.list_width() < 330.;
-        let all = self.all_ticked();
+        let all = self.all_marked();
         let counted: SharedString = match (searching, self.settings.messages.conversations) {
-            // Said once it is known, rather than corrected a moment later.
-            _ if self.paged => SharedString::default(),
+            // How many rows there will be is not known, but how many messages
+            // a tab holds is.
+            _ if self.paged => match (self.open_tab().and(self.tab_counts()), filter) {
+                (Some(tabs), crate::workspace::Filter::All) => {
+                    let total = tabs[self.inbox_tab.index()].total as usize;
+                    trn(total, "{n} message", "{n} messages").into()
+                }
+                _ => SharedString::default(),
+            },
             // A search stops at a limit, and says that it did.
             (true, _) if self.search_is_cut() => {
                 trn(count, "Newest {n} result", "Newest {n} results").into()
@@ -679,11 +686,6 @@ impl Workspace {
                         svg().path(crate::icons::SORT).size(px(16.)).text_color(theme.text_muted),
                     ),
             )
-    }
-
-    /// Whether every message is marked.
-    fn all_ticked(&self) -> bool {
-        !self.envelopes.is_empty() && self.marked.len() == self.envelopes.len()
     }
 
     /// Whether a search found as many messages as one may.
@@ -906,6 +908,7 @@ impl Workspace {
     /// The row at `index`, with the date heading over it when it is the first
     /// under one.
     fn render_row_at(&mut self, index: usize, cx: &mut Context<Self>, defer: bool) -> AnyElement {
+        self.watch_for_rest(cx);
         let Some(envelope) = self.envelopes.get(index) else {
             return div().h(self.settings.messages.row_height()).into_any_element();
         };

@@ -64,7 +64,7 @@ impl ListHandle {
         self.element.scroll_to(nsh_core::geometry::Point { x: px(0.), y: px(y) }, false);
     }
 
-    #[cfg(debug_assertions)]
+    /// The first and the last row on screen, as of the last frame.
     pub(crate) fn visible_range(&self) -> Option<(usize, usize)> {
         self.visible.get()
     }

@@ -576,6 +576,11 @@ pub struct Workspace {
     /// Whether the rows are only the first page of the list, whose length is
     /// not known yet.
     pub(crate) paged: bool,
+    /// Why the rest of such a list is wanted, once something needs it. Until
+    /// then it is not read: of most tabs only the top is ever looked at.
+    rest: Option<Rest>,
+    /// Whether [`Self::watch_for_rest`] is about to look.
+    rest_watched: bool,
     /// Whether the next reload is for another tab of the same inbox.
     tab_opened: bool,
     /// Changes made here that the store has not finished writing. What is read
@@ -845,6 +850,8 @@ impl Workspace {
             recheck: Default::default(),
             rows_of: None,
             paged: false,
+            rest: None,
+            rest_watched: false,
             tab_opened: false,
             writing: 0,
             written: 0,
@@ -1047,6 +1054,7 @@ impl Workspace {
         // The rows up are the last tab's until this one's are read, and
         // nothing may be done to them under the name of another.
         self.rows_of = None;
+        self.rest = None;
         self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.tab_opened = true;
         self.reload(cx);
@@ -1365,15 +1373,23 @@ impl Workspace {
         // measured at 250,000 messages, a search went from 131ms to 153ms.
         let asked = (scope, query.clone(), grouped);
         let asked_is_search = query.is_search();
-        let page_first = (self.envelopes.is_empty() || self.landed_query.as_ref() != Some(&asked))
+        let same = self.landed_query.as_ref() == Some(&asked);
+        if !same {
+            self.rest = None;
+        }
+        let page_first = (self.envelopes.is_empty() || !same || self.paged)
+            && self.rest.is_none()
             && !matches!(&query, Query::Text(text) if !text.trim().is_empty())
             && self.sort != SortOrder::Oldest
             && sort_now.is_none()
             && !counting;
         // The list on screen, and nothing about it but its messages can have
         // changed: only those conversations are read.
+        // A tab stays at its first page for as long as that is all there is to
+        // see of it. See `want_rest`.
+        let page_only = page_first && (tab_opened || same && self.paged) && self.revealing.is_none();
         let changes_since = self.list_mark.filter(|_| {
-            self.landed_query.as_ref() == Some(&asked)
+            same
                 && self.sort == SortOrder::Newest
                 && sort_now.is_none()
                 && !counting
@@ -1409,7 +1425,11 @@ impl Workspace {
                     (None, false) => store.envelopes(scope, &query, FIRST_PAGE),
                 };
                 if let Ok(page) = page {
+                    let full = page.len() >= FIRST_PAGE;
                     let _ = page_tx.try_send(page);
+                    if page_only && full {
+                        return Ok(Reading::Page);
+                    }
                 }
                 // On the way through the tabs only the page of each is seen,
                 // and the rest is most of the work.
@@ -1456,13 +1476,34 @@ impl Workspace {
                     if this.generation != generation {
                         return false;
                     }
+                    let stays = page_only && page.len() >= FIRST_PAGE;
+                    // Read before something done here was written. Nothing
+                    // comes after this page to put it right.
+                    if stays && !this.holds_all(since) {
+                        this.reload_owed = true;
+                        if same {
+                            this.reload_when_written(cx);
+                            return false;
+                        }
+                    }
                     this.list_landed = true;
                     this.rows_of = Some(scope);
                     this.replace_rows(page.into(), cx);
                     this.paged = true;
-                    this.selected = this.chosen
-                        .and_then(|id| row_for(&this.envelopes, id))
-                        .unwrap_or(0);
+                    let shown = this.chosen.and_then(|id| row_for(&this.envelopes, id));
+                    this.selected = shown.unwrap_or(0);
+                    if stays {
+                        this.perf.record_query(started.elapsed(), this.envelopes.len());
+                        this.landed_query = Some(asked.clone());
+                        this.recheck.clear();
+                        this.label_counts = Vec::new();
+                        this.status = this.status_after_reload.take().unwrap_or_default();
+                        this.decorate_messages(cx);
+                        // Further down than this page goes.
+                        if this.chosen.is_some() && shown.is_none() {
+                            this.want_rest(Rest::Rows, cx);
+                        }
+                    }
                     let had_open = this.open.is_some();
                     if this.revealing.is_none() {
                         this.sync_open_message(Showing::Landed, cx);
@@ -1473,6 +1514,9 @@ impl Workspace {
                         true => cx.notify_panes(LIST_LANDED),
                         false => cx.notify(),
                     }
+                    if stays && this.reload_owed {
+                        this.reload_when_written(cx);
+                    }
                     true
                 });
                 if !matches!(landed, Ok(true)) {
@@ -1482,6 +1526,10 @@ impl Workspace {
 
             // Superseded by a newer reload before it ran: that one will land.
             let Some(result) = query.await else { return };
+            // All of it that was asked for is up already.
+            if matches!(result, Ok(Reading::Page)) {
+                return;
+            }
             let elapsed = started.elapsed();
             let mut to_count = None;
 
@@ -1505,10 +1553,14 @@ impl Workspace {
                 let revealing = this.revealing.take();
                 let mut why = Showing::Landed;
                 let had_open = this.open.is_some();
+                let rest = this.rest.take();
+                // Still every row of the page, and nothing else was picked.
+                let all_marked = rest == Some(Rest::Marked) && this.all_marked();
 
                 match result {
                     Ok(reading) => {
                         match reading {
+                            Reading::Page => {}
                             Reading::Changes(changes) => {
                                 this.perf.record_query(elapsed, changes.rows.len());
                                 this.envelopes.patch(&changes.threads, changes.rows);
@@ -1548,6 +1600,11 @@ impl Workspace {
                             this.scroll_to_message(at, ScrollStrategy::Center);
                             // Asked for by name, so it is being read.
                             why = Showing::Chosen;
+                        }
+                        match rest {
+                            Some(Rest::Marked) if all_marked => this.select_all_messages(cx),
+                            Some(Rest::Last) => this.select(this.envelopes.len().saturating_sub(1), cx),
+                            _ => {}
                         }
                         this.status = this.status_after_reload.take().unwrap_or_default();
                     }
@@ -1592,6 +1649,48 @@ impl Workspace {
             })
             .ok();
         }));
+    }
+
+    /// Reads the rest of a list that is only its first page, because of `why`.
+    pub(crate) fn want_rest(&mut self, why: Rest, cx: &mut Context<Self>) {
+        if !self.paged {
+            return;
+        }
+        let asked = self.rest.replace(why).is_some();
+        // On its way already, and this is one more thing to do when it lands.
+        if !asked {
+            self.reload(cx);
+        }
+    }
+
+    /// Called as rows are drawn: sends for the rest of the list once those on
+    /// screen are near the end of its first page.
+    pub(crate) fn watch_for_rest(&mut self, cx: &mut Context<Self>) {
+        if !self.paged || self.rest.is_some() || self.rest_watched {
+            return;
+        }
+        self.rest_watched = true;
+        cx.spawn(async move |this, cx| {
+            // Not by which row is drawn: a tab just opened first fills the
+            // cells of where the last one was scrolled to. The list says where
+            // it is after the frame.
+            nsh_core::element::next_frame().await;
+            nsh_core::element::next_frame().await;
+            this.update(cx, |this, cx| {
+                this.rest_watched = false;
+                let rows = this.folds().shown(this.envelopes.len());
+                let near = this.list_scroll.visible_range().is_some_and(|(_, last)| last + REST_AHEAD >= rows);
+                if near && this.rest.is_none() {
+                    this.want_rest(Rest::Rows, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn all_marked(&self) -> bool {
+        !self.envelopes.is_empty() && self.marked.len() == self.envelopes.len()
     }
 
     pub fn selected_envelope(&self) -> Option<&Envelope> {
@@ -1733,6 +1832,7 @@ impl Workspace {
     }
 
     pub fn select_all_messages(&mut self, cx: &mut Context<Self>) {
+        self.want_rest(Rest::Marked, cx);
         let all = self.envelopes.all_marks();
         if Arc::ptr_eq(&self.marked, &all) {
             return;
@@ -1920,6 +2020,10 @@ impl Workspace {
         self.selected = index.min(self.envelopes.len() - 1);
         self.chosen = self.selected_envelope().map(|e| e.id);
         self.revealing = None;
+        // Somewhere else now than on the way to the end.
+        if self.rest == Some(Rest::Last) {
+            self.rest = Some(Rest::Rows);
+        }
         self.thread_at.set(None);
         // Moving without a modifier collapses the selection: the alternative
         // is a set that silently outlives the intent that built it.
@@ -2333,6 +2437,14 @@ impl Workspace {
     }
 
     fn select_last(&mut self, _: &SelectLast, _: &mut Window, cx: &mut Context<Self>) {
+        self.to_last(cx);
+    }
+
+    pub(crate) fn to_last(&mut self, cx: &mut Context<Self>) {
+        if self.paged {
+            self.want_rest(Rest::Last, cx);
+            return;
+        }
         self.select(self.envelopes.len().saturating_sub(1), cx);
     }
 
@@ -3088,6 +3200,12 @@ impl Workspace {
     /// a question worth a round trip to SQLite.
     pub fn toggle_sort(&mut self, cx: &mut Context<Self>) {
         self.sort = self.sort.flipped();
+        // The other end of the list has not been read.
+        if self.paged {
+            self.want_rest(Rest::Rows, cx);
+            cx.notify();
+            return;
+        }
         self.envelopes.reverse();
         if let Some(order) = self.ordered_marks.get_mut() {
             Arc::make_mut(order).reverse();
@@ -6004,8 +6122,21 @@ fn mark_from_internet(path: &std::path::Path) {
     }
 }
 
+/// What needs more of a list than its first page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rest {
+    /// Its rows: the list was scrolled down, or turned over.
+    Rows,
+    /// Every one of them was marked.
+    Marked,
+    /// The cursor goes to the last.
+    Last,
+}
+
 /// What reading the list came to.
 enum Reading {
+    /// The first page, which is up already, and no more was wanted.
+    Page,
     Whole {
         rows: MessageRows,
         counts: Vec<(String, usize)>,
@@ -6021,7 +6152,12 @@ enum Reading {
 /// than any window is tall, few enough to read in a couple of milliseconds.
 const FIRST_PAGE: usize = 300;
 
-/// How long a tab is stayed on before the rest of it is read.
+/// How many rows before the end of the first page the rest is sent for: enough
+/// that it is there before a turn of the wheel gets to it.
+const REST_AHEAD: usize = 180;
+
+/// How long a tab is stayed on before the rest of it is read, when its first
+/// page is not all that is wanted.
 const TAB_RESTS: Duration = Duration::from_millis(250);
 
 /// How close together two selections have to be to count as travelling.

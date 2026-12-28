@@ -283,6 +283,14 @@ async fn tabs(workspace: Entity<Workspace>) -> anyhow::Result<()> {
     };
     smol::Timer::after(Duration::from_secs(2)).await;
 
+    // What the frames asked for here cost by themselves.
+    let (began, worked) = (Instant::now(), cpu_time());
+    while began.elapsed() < Duration::from_secs(3) {
+        next_frame().await;
+        state()?;
+    }
+    println!("tab-stress still cpu_per_900ms={:.0}ms", (cpu_time() - worked).as_secs_f64() * 300.);
+
     for (phase, pause) in [("slow", 900), ("quick", 120)] {
         let (mut first, mut whole, mut frames, mut opened) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         ROWS.set(0);
@@ -343,7 +351,45 @@ async fn tabs(workspace: Entity<Workspace>) -> anyhow::Result<()> {
             took.as_secs_f64() * 1000. / steps as f64,
         );
     }
+    rest(&workspace).await?;
     println!("tab-stress OK");
+    Ok(())
+}
+
+/// Whatever needs more of a tab than its first page gets all of it.
+async fn rest(workspace: &Entity<Workspace>) -> anyhow::Result<()> {
+    type Ask = fn(&mut Workspace, &mut ui::Context<Workspace>);
+    type Holds = fn(&Workspace) -> bool;
+    let asks: [(&str, Ask, Holds); 4] = [
+        ("scroll", |w, _| w.list_scroll.scroll_pixels(9_000.), |_| true),
+        ("mark all", |w, cx| w.select_all_messages(cx), |w| w.all_marked()),
+        ("end", |w, cx| w.to_last(cx), |w| w.selected + 1 == w.envelopes.len()),
+        ("turn over", |w, cx| w.toggle_sort(cx), |w| {
+            w.envelopes.get(0).map(|e| e.date) < w.envelopes.get(w.envelopes.len() - 1).map(|e| e.date)
+        }),
+    ];
+    for (at, (what, ask, holds)) in asks.into_iter().enumerate() {
+        let tab = [InboxTab::Promotions, InboxTab::Updates][at % 2];
+        ui::with_app(|app| workspace.update(app, |w, cx| w.set_tab(tab, cx)));
+        smol::Timer::after(Duration::from_millis(700)).await;
+        let look = |then: Holds| {
+            ui::with_app(|app| workspace.update(app, |w, _| (w.paged, w.envelopes.len(), then(w))))
+                .ok_or_else(|| anyhow::anyhow!("window closed"))
+        };
+        let (paged, first, _) = look(holds)?;
+        let asked = Instant::now();
+        ui::with_app(|app| workspace.update(app, ask));
+        loop {
+            next_frame().await;
+            let (paged, all, holds) = look(holds)?;
+            if !paged && holds {
+                println!("tab-stress rest {what:?} paged={} rows={first}..{all} in {}ms", first < all, asked.elapsed().as_millis());
+                break;
+            }
+            anyhow::ensure!(asked.elapsed() < Duration::from_secs(5), "{what}: the rest did not come");
+        }
+        anyhow::ensure!(paged, "{what}: a tab was read whole before anything needed it");
+    }
     Ok(())
 }
 

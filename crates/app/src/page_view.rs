@@ -172,22 +172,36 @@ fn placed(view: View, place: Place) -> View {
     }
 }
 
+/// The widest a box may insist on being. One that asks for more gives way where
+/// the pane is narrower, rather than being cut off at both sides.
+const INSISTS: f32 = 240.;
+
 fn at_least(view: View, width: Length) -> View {
     match width {
         Length::Auto => view,
+        Length::Px(w) if w > INSISTS => view.min_w(px(0.)),
         Length::Px(w) => view.min_w(px(w)),
         Length::Percent(p) => view.min_w(relative((p / 100.).min(1.))),
     }
 }
 
+/// What a box says of its width, of which only one can hold where the pane is
+/// narrower than either: a width is never more than there is room for.
+fn given(width: Length, most: Length) -> (Length, Length) {
+    match (width, most) {
+        (Length::Px(w), Length::Px(limit)) => (Length::Px(w.min(limit)), Length::Auto),
+        other => other,
+    }
+}
+
 fn wide(view: View, width: Length, most: Length) -> View {
+    let (width, most) = given(width, most);
     let view = match width {
         Length::Auto => view,
         Length::Px(w) => view.w(px(w)),
         Length::Percent(p) => view.w(relative((p / 100.).min(1.))),
     };
     match most {
-        Length::Px(w) if width != Length::Percent(100.) => view.max_w(px(w)),
         // As wide as there is room for, up to so much.
         Length::Px(w) => view.max_w(px(w)),
         Length::Percent(p) => view.max_w(relative((p / 100.).min(1.))),
@@ -408,6 +422,13 @@ impl Sheet<'_> {
                     .size_full(),
             );
         }
+        // What it would have been at least, for a parent that is as wide as
+        // what is in it.
+        if let (Length::Auto, Length::Px(w)) = (block.frame.width, block.frame.min_width)
+            && w > INSISTS
+        {
+            view = view.child(element::view().w(px(w)).max_w_full());
+        }
         if let Some((mark, look)) = &block.marker {
             let size = look.size.unwrap_or(self.size());
             let line = block.children.first().and_then(|n| match n {
@@ -481,7 +502,7 @@ impl Sheet<'_> {
             .map(|(at, track)| match track {
                 Track::Auto => "auto".to_string(),
                 // A wide one gives way where the pane is narrow.
-                Track::Px(w) if *w > 240. => format!("minmax(0px, {w}px)"),
+                Track::Px(w) if *w > INSISTS => format!("minmax(0px, {w}px)"),
                 Track::Px(w) => format!("{w}px"),
                 // Hardly any: as narrow as its words let it be, though not
                 // those of a cell that goes over others too.
@@ -620,9 +641,7 @@ impl Sheet<'_> {
             (width, ..) => width,
         };
         let mut most = picture.max_width;
-        if let (Length::Px(w), Length::Px(limit)) = (width, most) {
-            (width, most) = (Length::Px(w.min(limit)), Length::Auto);
-        }
+        (width, most) = given(width, most);
         // Said this way round, its height is that of the width it gets and
         // not of all the room there was.
         if let (Length::Percent(100. ..), Length::Px(limit)) = (width, most) {
@@ -767,6 +786,18 @@ mod tests {
 
     fn dark_themes() -> impl Iterator<Item = Theme> {
         ThemeId::ALL.into_iter().map(Theme::new).filter(|t| !t.is_light)
+    }
+
+    /// A width of 512 and a most of 512 is still a box in a pane of 250.
+    #[test]
+    fn a_fixed_width_leaves_the_pane_the_last_word() {
+        let (px, share) = (Length::Px, Length::Percent);
+        assert_eq!(given(px(512.), px(512.)), (px(512.), Length::Auto));
+        assert_eq!(given(px(600.), px(480.)), (px(480.), Length::Auto));
+        // These hold at any width of the pane already.
+        for kept in [(share(100.), px(600.)), (px(600.), share(90.)), (px(600.), Length::Auto), (Length::Auto, px(600.))] {
+            assert_eq!(given(kept.0, kept.1), kept);
+        }
     }
 
     #[test]
