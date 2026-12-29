@@ -391,6 +391,16 @@ impl SidebarState {
         self.account_order = emails;
     }
 
+    /// Carries an account's place and its folds over to its new address.
+    pub fn readdress(&mut self, from: &str, to: &str) {
+        self.account_order
+            .iter_mut()
+            .chain(&mut self.collapsed_accounts)
+            .chain(self.collapsed_folders.iter_mut().map(|f| &mut f.account))
+            .filter(|email| email.eq_ignore_ascii_case(from))
+            .for_each(|email| *email = to.to_string());
+    }
+
     pub fn account_collapsed(&self, email: &str) -> bool {
         self.collapsed_accounts.iter().any(|a| a.eq_ignore_ascii_case(email))
     }
@@ -804,6 +814,22 @@ mod tests {
         settings.save_to(&path).unwrap();
         assert_eq!(Settings::load_from(&path).unwrap(), settings);
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn an_account_given_another_address_keeps_its_place_and_its_folds() {
+        let mut sidebar = SidebarState::default();
+        sidebar.set_account_order(vec!["b@example.com".into(), "a@example.com".into()]);
+        sidebar.toggle_account("b@example.com");
+        sidebar.toggle_folder("b@example.com", "Lists");
+        sidebar.toggle_folder("a@example.com", "Lists");
+
+        sidebar.readdress("B@example.com", "new@example.com");
+        assert_eq!(sidebar.account_order(), ["new@example.com", "a@example.com"]);
+        assert!(sidebar.account_collapsed("new@example.com"));
+        assert!(!sidebar.account_collapsed("b@example.com"));
+        assert!(sidebar.folder_collapsed("new@example.com", "Lists"));
+        assert!(sidebar.folder_collapsed("a@example.com", "Lists"), "the other one is left alone");
     }
 
     #[test]

@@ -205,6 +205,9 @@ pub struct AccountEditor {
     pub own_client: bool,
     pub stored_client: StoredClient,
     pub problems: Vec<String>,
+    /// The address Save has said will cost the mail downloaded from the one
+    /// before it. Pressed again with the same address, it goes ahead.
+    confirmed_address: Option<String>,
     pub busy: bool,
 }
 
@@ -278,6 +281,7 @@ impl AccountEditor {
                 false => StoredClient::BuiltIn,
             },
             problems: Vec::new(),
+            confirmed_address: None,
             busy: false,
         }
     }
@@ -806,6 +810,34 @@ impl Workspace {
         let place = index.or_else(|| {
             config.accounts.iter().position(|a| a.email.eq_ignore_ascii_case(&draft.email))
         });
+        let before = place.and_then(|i| config.accounts.get(i)).cloned();
+        // A server or an address that changed is only seen by connecting again.
+        let moved = before.as_ref().is_some_and(|before| reads_elsewhere(before, &draft));
+        let readdressed = before.filter(|before| before.email != draft.email);
+
+        // Mail from the old address goes when the new one is another mailbox,
+        // and that is said before it is done.
+        if let Some(before) = readdressed.as_ref().filter(|before| !same_mailbox(before, &draft)) {
+            let downloaded = self.downloaded_from(&before.email);
+            if downloaded > 0
+                && let Some(editor) = self.editor_mut()
+                && editor.confirmed_address.as_ref() != Some(&draft.email)
+            {
+                editor.confirmed_address = Some(draft.email.clone());
+                editor.problems = vec![trf(
+                    "{email} is another mailbox, so the {count} messages downloaded from {old} \
+                     will be removed from this computer. Nothing is deleted on the server. \
+                     Press Save again to go on.",
+                    &[
+                        ("email", &draft.email),
+                        ("count", &crate::i18n::grouped(downloaded as usize)),
+                        ("old", &before.email),
+                    ],
+                )];
+                cx.notify();
+                return;
+            }
+        }
         config.upsert(place, draft.clone());
 
         if let Some(editor) = self.editor_mut() {
@@ -847,11 +879,18 @@ impl Workspace {
                                 is_error: false,
                             });
                         }
-                        // A sync would carry the colour across too, but an
-                        // account that is merely configured and not yet
-                        // reachable may not see one for a long time, and the
-                        // dot you just chose should be the dot in the sidebar.
-                        this.store.set_account_color(&draft.email, draft.color).ok();
+                        if let Some(before) = &readdressed {
+                            this.leave_address(before, &draft, cx);
+                        }
+                        // A sync would carry the name and the colour across
+                        // too, but an account that is merely configured and
+                        // not yet reachable may not see one for a long time,
+                        // and what you just chose should be in the sidebar.
+                        if let Err(e) =
+                            this.store.update_account(&draft.email, &draft.name, draft.color)
+                        {
+                            log::warn!("could not update {} locally: {e:#}", draft.email);
+                        }
                         // The sidebar shows accounts, so it is now stale.
                         this.refresh_folders(cx);
                         this.refresh_account_credentials(cx);
@@ -861,7 +900,7 @@ impl Workspace {
                             // that is where it gets synced: the copy that
                             // opens there starts on it straight away.
                             this.leave_demo(None, cx);
-                        } else if added || reconnected {
+                        } else if added || reconnected || moved {
                             // A new account's mail, now rather than at the
                             // next launch: on a first run, an empty window
                             // after pressing Save reads as a failure.
@@ -898,6 +937,55 @@ impl Workspace {
             .ok();
         })
         .detach();
+    }
+
+    /// Takes an account's old address out of the sidebar, once it is saved
+    /// under a new one.
+    ///
+    /// Its mail stays when it is the same mailbox under another name, and goes
+    /// when it is not: see [`peakmail_store::Store::readdress_account`].
+    fn leave_address(&mut self, before: &AccountConfig, after: &AccountConfig, cx: &mut Context<Self>) {
+        self.account_problems.remove(&crate::workspace::account_key(&before.email));
+        self.settings.sidebar.readdress(&before.email, &after.email);
+        self.persist_settings(cx);
+
+        let local = |email: &str| {
+            self.accounts.iter().find(|a| a.email.eq_ignore_ascii_case(email)).map(|a| a.id)
+        };
+        let Some(id) = local(&before.email) else { return };
+        // Mail left from an earlier time at the new address is already the
+        // account's, and there is room for one.
+        let free = local(&after.email).is_none_or(|there| there == id);
+
+        let left = if same_mailbox(before, after) && free {
+            self.store.readdress_account(id, &after.email)
+        } else {
+            // Standing in a folder that is about to stop existing would leave
+            // a live title over an empty list.
+            if self.scope_belongs_to(id) {
+                self.scope = Scope::Everything;
+            }
+            // Listed under the new address at once, not from its first login on:
+            // one that is refused would otherwise be nowhere to be seen.
+            self.store
+                .delete_account(id)
+                .and_then(|_| self.store.add_account(&after.name, &after.email, after.color))
+                .map(|_| ())
+        };
+        if let Err(e) = left {
+            log::error!("could not take {} out of the store: {e:#}", before.email);
+        }
+        self.reload(cx);
+    }
+
+    /// How many messages on this computer came from `email`.
+    fn downloaded_from(&self, email: &str) -> u32 {
+        self.accounts
+            .iter()
+            .filter(|a| a.email.eq_ignore_ascii_case(email))
+            .flat_map(|a| self.mailboxes.iter().filter(move |m| m.account_id == a.id))
+            .map(|m| m.total)
+            .sum()
     }
 
     /// Removes an account: from the file, from the keychain, and from the
@@ -1331,6 +1419,25 @@ fn migrate_secrets(from: &str, to: &str, signed_in: bool) {
     oauth::forget(from);
 }
 
+/// Whether an edit changed where an account's mail is read from, as opposed
+/// to what it is called or how it sends.
+fn reads_elsewhere(before: &AccountConfig, after: &AccountConfig) -> bool {
+    before.email != after.email
+        || before.imap_host != after.imap_host
+        || before.imap_port != after.imap_port
+        || before.imap_user != after.imap_user
+        || before.imap_security != after.imap_security
+        || before.auth != after.auth
+}
+
+/// Whether an account given a new address still opens the same mailbox: it
+/// logs in as before, or the address is only written another way.
+fn same_mailbox(before: &AccountConfig, after: &AccountConfig) -> bool {
+    before.email.eq_ignore_ascii_case(&after.email)
+        || (before.imap_host.eq_ignore_ascii_case(&after.imap_host)
+            && before.user().eq_ignore_ascii_case(after.user()))
+}
+
 /// Whether `chosen` names a different client from the one `stored` belongs
 /// to. `None` on either side is the app's own.
 ///
@@ -1638,18 +1745,7 @@ impl Workspace {
             .settings_ui
             .as_ref()
             .is_some_and(|s| s.accounts.confirming_removal == Some(index));
-        let downloaded: u32 = self
-            .accounts
-            .iter()
-            .find(|a| a.email.eq_ignore_ascii_case(&account.email))
-            .map(|local| {
-                self.mailboxes
-                    .iter()
-                    .filter(|m| m.account_id == local.id)
-                    .map(|m| m.total)
-                    .sum()
-            })
-            .unwrap_or(0);
+        let downloaded = self.downloaded_from(&account.email);
 
         let mut summary = vec![account.email.clone()];
         if provider.id != ProviderId::Other {
@@ -2465,6 +2561,37 @@ mod tests {
 
         // A keychain that has not answered yet blocks nothing.
         assert!(!client_differs(&StoredClient::Unknown, Some(mine)));
+    }
+
+    #[test]
+    fn only_an_edit_to_where_mail_is_read_from_connects_again() {
+        let before = AccountConfig { email: "me@example.com".into(), ..Default::default() };
+
+        let renamed = AccountConfig { name: "Work".into(), color: 4, ..before.clone() };
+        assert!(!reads_elsewhere(&before, &renamed));
+
+        let readdressed = AccountConfig { email: "you@example.com".into(), ..before.clone() };
+        assert!(reads_elsewhere(&before, &readdressed));
+        let rehosted = AccountConfig { imap_host: "imap.example.com".into(), ..before.clone() };
+        assert!(reads_elsewhere(&before, &rehosted));
+    }
+
+    #[test]
+    fn a_new_address_is_another_mailbox_unless_it_logs_in_as_before() {
+        let before = AccountConfig {
+            email: "me@example.com".into(),
+            imap_host: "imap.example.com".into(),
+            ..Default::default()
+        };
+        let to = |email: &str| AccountConfig { email: email.into(), ..before.clone() };
+        assert!(same_mailbox(&before, &to("Me@Example.com")));
+        assert!(!same_mailbox(&before, &to("you@example.com")), "the address is the login");
+
+        // An alias of a mailbox with a login of its own.
+        let login = |account: AccountConfig| AccountConfig { imap_user: Some("u123".into()), ..account };
+        assert!(same_mailbox(&login(before.clone()), &login(to("alias@example.com"))));
+        let elsewhere = AccountConfig { imap_host: "imap.example.net".into(), ..login(to("alias@example.com")) };
+        assert!(!same_mailbox(&login(before.clone()), &elsewhere), "the same login somewhere else");
     }
 
     #[test]

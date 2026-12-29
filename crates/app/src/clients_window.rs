@@ -267,7 +267,7 @@ impl ClientsWindow {
         if let Some(workspace) = workspace.upgrade() {
             subscriptions.push(cx.observe(&workspace, |this: &mut Self, workspace, cx| {
                 let accounts = workspace.read(cx).accounts.clone();
-                if accounts.len() != this.accounts.len() {
+                if accounts != this.accounts {
                     this.accounts = accounts;
                     this.load(cx);
                 }

@@ -399,17 +399,29 @@ impl Store {
         Ok(AccountId(id))
     }
 
-    /// Recolours an account that is already here.
+    /// Renames and recolours an account that is already here, and does nothing
+    /// for one that is not.
     ///
-    /// Saving the settings should recolour the sidebar now, not at the next
+    /// Saving the settings should show in the sidebar now, not at the next
     /// sync — which for an account that is merely configured and not yet
     /// reachable may be a long way off.
-    pub fn set_account_color(&self, email: &str, color: u8) -> Result<()> {
+    pub fn update_account(&self, email: &str, name: &str, color: u8) -> Result<()> {
         let this = self.lock();
         this.conn.execute(
-            "UPDATE accounts SET color = ?2 WHERE email = ?1",
-            params![email, color],
+            "UPDATE accounts SET name = ?2, color = ?3 WHERE email = ?1",
+            params![email, name, color],
         )?;
+        Ok(())
+    }
+
+    /// Gives an account another address, keeping its mail.
+    ///
+    /// Only for the same mailbox under another name. Another mailbox numbers
+    /// its messages from one as well, so mail kept from the first would be
+    /// taken for the second's.
+    pub fn readdress_account(&self, id: AccountId, email: &str) -> Result<()> {
+        let this = self.lock();
+        this.conn.execute("UPDATE accounts SET email = ?2 WHERE id = ?1", params![id.0, email])?;
         Ok(())
     }
 
@@ -4441,7 +4453,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_accounts_colour_can_be_changed() {
+    fn an_accounts_name_and_colour_can_be_changed() {
         let store = Store::in_memory().unwrap();
         store.add_account("Me", "me@example.com", 2).unwrap();
         assert_eq!(store.accounts().unwrap()[0].color, 2);
@@ -4451,8 +4463,25 @@ pub(crate) mod tests {
         assert_eq!(store.accounts().unwrap()[0].color, 5, "an upsert recolours too");
 
         // And saving the settings does not wait for one.
-        store.set_account_color("me@example.com", 7).unwrap();
-        assert_eq!(store.accounts().unwrap()[0].color, 7);
+        store.update_account("me@example.com", "Work", 7).unwrap();
+        let accounts = store.accounts().unwrap();
+        assert_eq!((accounts[0].name.as_str(), accounts[0].color), ("Work", 7));
+
+        // An account no sync has registered yet is left for the sync.
+        store.update_account("new@example.com", "New", 1).unwrap();
+        assert_eq!(store.accounts().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_account_given_another_address_keeps_its_mail() {
+        let (store, inbox, account) = store_with_mailbox();
+        store.ingest(&[message(inbox, account, 7, "Still here")]).unwrap();
+
+        store.readdress_account(account, "new@example.com").unwrap();
+        // What the next sync does, which has to find it rather than make another.
+        assert_eq!(store.add_account("Me", "new@example.com", 0).unwrap(), account);
+        assert_eq!(store.accounts().unwrap().len(), 1);
+        assert_eq!(store.envelopes(Scope::Mailbox(inbox), &Query::default(), 10).unwrap().len(), 1);
     }
 
     #[test]

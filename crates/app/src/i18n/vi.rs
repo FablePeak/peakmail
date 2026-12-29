@@ -112,6 +112,7 @@ pub const VIETNAMESE: &[(&str, &str)] = &[
     ("Removed {email} and 1 downloaded message.", "Đã xoá {email} và 1 thư đã tải về."),
     ("Removed {email} and {count} downloaded messages.", "Đã xoá {email} và {count} thư đã tải về."),
     ("Could not remove: {error}", "Không xoá được: {error}"),
+    ("{email} is another mailbox, so the {count} messages downloaded from {old} will be removed from this computer. Nothing is deleted on the server. Press Save again to go on.", "{email} là một hộp thư khác, nên {count} thư đã tải về từ {old} sẽ bị xoá khỏi máy này. Thư trên máy chủ không bị xoá. Bấm Lưu lần nữa để tiếp tục."),
     ("Mail is synced from every account listed here. Passwords and sign-ins are kept in {store}, not in the config file.", "Thư được đồng bộ từ mọi tài khoản trong danh sách này. Mật khẩu và phiên đăng nhập được giữ trong {store}, không nằm trong tệp cấu hình."),
     ("Stored in {path}", "Lưu tại {path}"),
     ("{name} opens them now.", "Hiện {name} đang mở các liên kết này."),

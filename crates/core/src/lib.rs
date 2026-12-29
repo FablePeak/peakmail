@@ -211,7 +211,7 @@ impl MailboxRole {
 }
 
 /// A configured account. Credentials never live here — see `peakmail_net::Credentials`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
     pub id: AccountId,
     pub name: String,
