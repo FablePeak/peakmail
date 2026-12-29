@@ -5,15 +5,20 @@
 //! actions the keymap does. Adding a command to `actions::commands()` makes it
 //! reachable here, from a keystroke, and from a click, with no further wiring.
 
+use std::ops::Range;
+
 use crate::ui::prelude::*;
 use crate::ui::{Context, Entity, SharedString, Subscription, Window, div, px, svg};
+use nsh_core::element::text;
 use peakmail_core::MailboxId;
 
 use crate::{
     actions::{Command, commands},
     text_input::{InputChanged, TextInput},
     i18n::tr,
-    icons, popup,
+    icons,
+    message_list::with_marks,
+    popup,
     theme::{Theme, tokens},
     workspace::Workspace,
 };
@@ -97,65 +102,103 @@ impl PaletteState {
 /// *starts a word* is what makes `mr` mean "Mark … read" rather than the `r`
 /// two letters into "Mark". A single greedy pass has to pick one and gets the
 /// other wrong, so both are run and the higher score wins.
+///
+/// The words as they were typed are looked for as well. Neither pass finds
+/// them when their letters come up earlier: `den` is in "Đến", and not in
+/// the "d" of one word and the "en" of another.
 fn score(needle: &str, haystack: &str) -> Option<i32> {
-    if needle.is_empty() {
-        return Some(0);
-    }
-
-    let mut lowered = haystack.to_lowercase();
-    let needle: String = needle.to_lowercase();
-    // Typed without its accents, Vietnamese still finds what it means: "thu"
-    // is how "th\u{1b0}" gets typed without an input method.
-    if needle.is_ascii() {
-        lowered = lowered.chars().map(crate::i18n::unaccented).collect();
-    }
-    let chars: Vec<char> = lowered.chars().collect();
-
-    let nearest = walk(&needle, &chars, false);
-    let boundaries = walk(&needle, &chars, true);
-    nearest.into_iter().chain(boundaries).max()
+    best_match(needle, haystack).map(|(score, _)| score)
 }
 
-/// One pass over the haystack.
+/// The score, and which characters of the haystack it was given for.
+fn best_match(needle: &str, haystack: &str) -> Option<(i32, Vec<usize>)> {
+    if needle.trim().is_empty() {
+        return Some((0, Vec::new()));
+    }
+
+    // Typed without its accents, Vietnamese still finds what it means: "thu"
+    // is how "th\u{1b0}" gets typed without an input method.
+    let plain = needle.is_ascii();
+    // One character for each, so that a place in here is a place in the name.
+    let chars: Vec<char> = haystack
+        .chars()
+        .map(|c| c.to_lowercase().next().unwrap_or(c))
+        .map(|c| if plain { crate::i18n::unaccented(c) } else { c })
+        .collect();
+    let typed: Vec<char> = needle.trim().to_lowercase().chars().collect();
+
+    // The last of equals is taken below, so the first place comes last.
+    let whole = (0..chars.len())
+        .rev()
+        .filter(|&at| chars[at..].starts_with(&typed))
+        .map(|at| (at..at + typed.len()).filter(|&i| !chars[i].is_whitespace()).collect());
+
+    [walk(&typed, &chars, false), walk(&typed, &chars, true)]
+        .into_iter()
+        .flatten()
+        .chain(whole)
+        .map(|found: Vec<usize>| (worth(&found, &chars), found))
+        .max_by_key(|(score, _)| *score)
+}
+
+fn starts_word(chars: &[char], at: usize) -> bool {
+    at == 0 || chars[at - 1] == ' '
+}
+
+/// One pass over the haystack: where each letter typed was found.
 ///
 /// `prefer_boundaries` takes the next match that begins a word when there is
 /// one, rather than the next match of any kind.
-fn walk(needle: &str, chars: &[char], prefer_boundaries: bool) -> Option<i32> {
-    let starts_word = |i: usize| i == 0 || chars[i - 1] == ' ';
-
+fn walk(needle: &[char], chars: &[char], prefer_boundaries: bool) -> Option<Vec<usize>> {
     let mut from = 0usize;
-    let mut total = 0i32;
-    let mut last: Option<usize> = None;
+    let mut found = Vec::with_capacity(needle.len());
 
-    for wanted in needle.chars() {
-        if wanted.is_whitespace() {
-            continue;
-        }
-
+    for &wanted in needle.iter().filter(|c| !c.is_whitespace()) {
         let nearest = (from..chars.len()).find(|&i| chars[i] == wanted)?;
-        let found = match prefer_boundaries {
+        let at = match prefer_boundaries {
             true => (from..chars.len())
-                .find(|&i| chars[i] == wanted && starts_word(i))
+                .find(|&i| chars[i] == wanted && starts_word(chars, i))
                 .unwrap_or(nearest),
             false => nearest,
         };
+        found.push(at);
+        from = at + 1;
+    }
 
+    Some(found)
+}
+
+/// How good a match is that found the letters typed in these places.
+fn worth(found: &[usize], chars: &[char]) -> i32 {
+    let mut last: Option<usize> = None;
+    let mut total = 0;
+    for &at in found {
         total += match last {
             // Adjacent characters are worth far more than distant ones.
-            Some(prev) if found == prev + 1 => 8,
+            Some(prev) if at == prev + 1 => 8,
             Some(_) => 1,
             None => 4,
         };
         // A match at a word boundary usually means the user typed initials.
-        if starts_word(found) {
+        if starts_word(chars, at) {
             total += 6;
         }
-
-        last = Some(found);
-        from = found + 1;
+        last = Some(at);
     }
+    total
+}
 
-    Some(total)
+/// The parts of a name that what was typed was found in, to be marked.
+fn marks(filter: &str, name: &str) -> Vec<Range<usize>> {
+    let Some((_, found)) = best_match(filter, name) else { return Vec::new() };
+    let mut spans: Vec<Range<usize>> = Vec::new();
+    for (at, c) in name.char_indices().enumerate().filter(|(i, _)| found.contains(i)).map(|(_, c)| c) {
+        match spans.last_mut() {
+            Some(span) if span.end == at => span.end += c.len_utf8(),
+            _ => spans.push(at..at + c.len_utf8()),
+        }
+    }
+    spans
 }
 
 /// Ranks the app's own commands against the current filter.
@@ -213,7 +256,14 @@ fn row(
     is_selected: bool,
     name: SharedString,
     hint: SharedString,
+    filter: &str,
 ) -> crate::ui::Div {
+    let marks = marks(filter, &name);
+    let words = div().flex_1().min_w_0().truncate().text_color(theme.text);
+    let words = match marks.is_empty() {
+        true => words.child(name),
+        false => words.child(with_marks(text(SharedString::default()), &name, marks, theme)),
+    };
     div()
         .id(("command", index))
         .flex()
@@ -225,16 +275,11 @@ fn row(
         .flex_shrink_0()
         .rounded(px(tokens::CONTROL_RADIUS))
         .cursor_pointer()
-        .when(is_selected, |s| s.bg(theme.selected))
+        // Not the plain grey, which is all but that of the row under the
+        // pointer: two rows looked chosen, and Enter runs one of them.
+        .when(is_selected, |s| s.bg(theme.selected_row))
         .when(!is_selected, |s| s.hover(|s| s.bg(theme.hover)))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_color(theme.text)
-                .child(name),
-        )
+        .child(words)
         // No chip where there is nothing to put in it. A command with no
         // keystroke, or a folder with only one account to belong to, would
         // otherwise get an empty pill on every row — a column of grey blanks
@@ -274,7 +319,7 @@ impl Workspace {
                 .enumerate()
                 .map(|(ix, (command, _))| {
                     let action = command.action.boxed_clone();
-                    row(theme, ix, ix == selected, command.name, crate::keys::written(&command.keystroke).into())
+                    row(theme, ix, ix == selected, command.name, crate::keys::written(&command.keystroke).into(), &filter)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.palette = None;
                             window.focus(&this.list_focus);
@@ -291,7 +336,7 @@ impl Workspace {
                 .enumerate()
                 .map(|(ix, (folder, _))| {
                     let target = folder.id;
-                    row(theme, ix, ix == selected, folder.path, folder.account)
+                    row(theme, ix, ix == selected, folder.path, folder.account, &filter)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.palette = None;
                             window.focus(&this.list_focus);
@@ -318,7 +363,8 @@ impl Workspace {
                 .child(
                     popup::sheet("palette", theme)
                         .w(px(560.))
-                        .max_h(px(446.))
+                        // Room for every row of [`VISIBLE`]: the last was cut.
+                        .max_h(px(460.))
                         .child(
                             div()
                                 .flex()
@@ -420,6 +466,39 @@ mod tests {
 
         assert!(matching_folders(&folders, "zzz").is_empty());
         assert_eq!(matching_folders(&folders, "").len(), 2, "no filter shows everything");
+    }
+
+    /// The parts of `name` marked for `filter`.
+    fn marked<'a>(filter: &str, name: &'a str) -> Vec<&'a str> {
+        marks(filter, name).into_iter().map(|span| &name[span]).collect()
+    }
+
+    #[test]
+    fn what_was_typed_is_marked_where_it_was_found() {
+        assert_eq!(marked("arch", "Archive message"), ["Arch"]);
+        assert_eq!(marked("tf", "Toggle flag"), ["T", "f"]);
+        assert_eq!(marked("", "Archive message"), [""; 0]);
+        assert_eq!(marked("  ", "Archive message"), [""; 0]);
+        assert_eq!(marked("zzz", "Archive message"), [""; 0]);
+    }
+
+    #[test]
+    fn a_vietnamese_name_is_marked_with_or_without_the_accents_typed() {
+        let name = "Nh\u{1ead}n th\u{1b0} m\u{1edb}i \u{2014} ch\u{1ec9} h\u{1ed9}p th\u{1b0} \u{111}\u{1ebf}n";
+        assert_eq!(marked("thu moi", name), ["th\u{1b0}", "m\u{1edb}i"]);
+        assert_eq!(marked("th\u{1b0} m\u{1edb}i", name), ["th\u{1b0}", "m\u{1edb}i"]);
+        assert_eq!(marked("den", name), ["\u{111}\u{1ebf}n"], "the word, not letters on the way to it");
+    }
+
+    #[test]
+    fn a_word_that_comes_twice_is_marked_where_it_comes_first() {
+        assert_eq!(marks("mark", "Priority: mark or unmark this").first(), Some(&(10..14)));
+    }
+
+    #[test]
+    fn the_words_typed_beat_their_letters_scattered() {
+        let whole = score("den", "Nh\u{1ead}n th\u{1b0} \u{111}\u{1ebf}n");
+        assert!(whole > score("den", "\u{110}\u{e1}nh d\u{1ea5}u kh\u{f4}ng c\u{1ea7}n xem"));
     }
 
     #[test]

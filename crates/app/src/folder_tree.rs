@@ -199,7 +199,8 @@ pub fn display_name(role: MailboxRole, name: &str) -> String {
         MailboxRole::Sent => &["sent", "sent mail", "sent items", "sent messages"],
         MailboxRole::Drafts => &["drafts", "draft"],
         MailboxRole::Archive => &["archive", "archives"],
-        MailboxRole::Trash => &["trash", "bin", "deleted items", "deleted messages"],
+        // Outlook.com says only "Deleted".
+        MailboxRole::Trash => &["trash", "bin", "deleted", "deleted items", "deleted messages"],
         MailboxRole::Junk => &["junk", "spam", "junk email", "junk e-mail"],
         _ => &[],
     };

@@ -235,7 +235,7 @@ fn marked_words(
 }
 
 /// Puts a text into `words` in pieces, those of `spans` on a background.
-fn with_marks(
+pub(crate) fn with_marks(
     mut words: nsh_core::element::Text,
     text: &str,
     spans: Vec<std::ops::Range<usize>>,
