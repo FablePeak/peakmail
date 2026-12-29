@@ -1438,6 +1438,13 @@ async fn authenticate(
     outcome.map_err(|e| {
         let reason = describe(&e);
         let message = match credentials {
+            // Google drops every app password when the account's own changes,
+            // and says no more about it than that the credentials are wrong.
+            Credentials::Password(_) if config.imap_host.trim() == "imap.gmail.com" => format!(
+                "{user}: {reason} — Google may have revoked the app password, which it does when \
+                 your Google password changes. Make a new one and put it in Settings \u{203a} \
+                 Accounts"
+            ),
             Credentials::Password(_) => format!("{user}: {reason}"),
             // Microsoft turns away a good token in the same words as a bad one
             // when the mailbox has IMAP switched off, which is how it starts.

@@ -622,6 +622,8 @@ pub struct Workspace {
     /// One watcher per account, holding an idle IMAP connection. Dropping
     /// these is what stops them.
     watch_tasks: Vec<Task<()>>,
+    /// The accounts those are for, as they were set up when each was started.
+    watched: Vec<peakmail_net::config::AccountConfig>,
     /// The debounced sync a watcher asked for.
     watch_sync_task: Option<Task<()>>,
     /// Accounts a watcher has said changed, by address, waiting for a sync.
@@ -867,6 +869,7 @@ impl Workspace {
             backfill_task: None,
             backfilling: false,
             watch_tasks: Vec::new(),
+            watched: Vec::new(),
             watch_sync_task: None,
             pending_syncs: std::collections::BTreeSet::new(),
             sync_again: false,
@@ -5322,12 +5325,13 @@ impl Workspace {
         }
         let Ok(config) = Config::load(Config::default_path()) else { return };
 
-        // Rebuilt when the number of accounts changes rather than started
-        // once: an account added in Settings has to be watched too, and one
-        // removed has to stop being.
-        if self.watch_tasks.len() == config.accounts.len() {
+        // Rebuilt when the accounts change rather than started once: one added
+        // in Settings has to be watched too, one removed has to stop being, and
+        // one that signs in another way now cannot be watched the old way.
+        if self.watched == config.accounts {
             return;
         }
+        self.watched = config.accounts.clone();
         self.watch_tasks.clear();
         self.watch_sync_task = None;
 
@@ -5371,6 +5375,15 @@ impl Workspace {
                 drop(watcher);
             }));
         }
+    }
+
+    /// Has every account watched afresh from the next sync on.
+    ///
+    /// For one that was signed in to again. Its watcher may be an hour from
+    /// the next attempt, after a login that was refused, and it would show no
+    /// new mail until then.
+    pub(crate) fn watch_afresh(&mut self) {
+        self.watched.clear();
     }
 
     /// What to do about something a watcher said.
@@ -5724,7 +5737,13 @@ impl Workspace {
             Some(_) => {}
             // Every account is about to be looked at, which covers whatever
             // the watchers were waiting on.
-            None => self.pending_syncs.clear(),
+            None => {
+                self.pending_syncs.clear();
+                // Now rather than once this is over: the first sync of an
+                // account just added goes through its whole mailbox, and mail
+                // that comes meanwhile would not be seen for as long.
+                self.start_watching(cx);
+            }
         }
 
         // Named for what it is doing, because the two take very different

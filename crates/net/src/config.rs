@@ -101,7 +101,7 @@ pub enum Credentials {
     Bearer(String),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AccountConfig {
     /// Display name in the sidebar, e.g. `Work`.
     pub name: String,
@@ -321,9 +321,9 @@ impl Config {
 #   security add-generic-password -s peakmail -a me@example.com -w
 #
 # Most providers reject your normal login password over IMAP and want an
-# app-specific password instead. Gmail and Outlook are the exceptions worth
-# knowing: set auth = "google-oauth" or "microsoft-oauth" and sign in from the
-# settings pane, and there is no password to manage at all.
+# app-specific password instead. Gmail does, or signs in through the browser with
+# auth = "google-oauth". Outlook takes no password at all: set
+# auth = "microsoft-oauth" and sign in from the settings pane.
 
 [[accounts]]
 name = "Work"
@@ -357,9 +357,9 @@ sync_connections = 4
 
 color = 0
 
-# A Gmail account. Nothing to configure beyond the servers: open Settings >
-# Accounts and press "Sign in with Google". The refresh token that comes back
-# lives in the keychain, never here.
+# A Gmail account that signs in through the browser: open Settings > Accounts
+# and press "Sign in with Google". The refresh token that comes back lives in
+# the keychain, never here. With an app password, auth is "password".
 #
 # [[accounts]]
 # name = "Gmail"
@@ -368,7 +368,7 @@ color = 0
 # imap_host = "imap.gmail.com"
 # smtp_host = "smtp.gmail.com"
 
-# Outlook.com works the same way, with "Sign in with Microsoft". A work or
+# Outlook.com signs in the same way, with "Sign in with Microsoft". A work or
 # school account on Microsoft 365 sends through smtp.office365.com instead.
 #
 # [[accounts]]
@@ -596,6 +596,9 @@ pub struct Provider {
     pub smtp_port: u16,
     pub smtp_security: Security,
     pub auth: Auth,
+    /// Where the provider makes an app password, if it takes one as well as
+    /// its own sign-in. `None` where there is no such choice.
+    pub app_passwords_at: Option<&'static str>,
     /// The one thing about this provider that trips people up when signing in
     /// the way it recommends.
     pub note: &'static str,
@@ -628,11 +631,12 @@ pub const PROVIDERS: &[Provider] = &[
         smtp_port: 465,
         smtp_security: Security::Tls,
         auth: Auth::GoogleOauth,
+        app_passwords_at: Some("https://myaccount.google.com/apppasswords"),
         note: "Signing in opens your browser. PeakMail never sees your Google password, and \
                you can revoke its access at any time from your Google account.",
-        password_note: "Gmail rejects your Google password. Turn on 2-Step Verification, then \
-                        generate an app password at myaccount.google.com/apppasswords \u{2014} \
-                        or sign in with Google instead, which is easier.",
+        password_note: "Gmail takes an app password here, not your Google password. Turn on \
+                        2-Step Verification, have Google make one, and paste it below. A work \
+                        or school account, or one with Advanced Protection, may not offer it.",
     },
     Provider {
         id: ProviderId::Outlook,
@@ -647,6 +651,7 @@ pub const PROVIDERS: &[Provider] = &[
         smtp_port: 587,
         smtp_security: Security::Starttls,
         auth: Auth::MicrosoftOauth,
+        app_passwords_at: None,
         note: "Signing in opens your browser. PeakMail never sees your Microsoft password. First \
                turn on IMAP at outlook.com, under Settings \u{203a} Mail \u{203a} Forwarding and \
                IMAP: Microsoft leaves it off.",
@@ -664,6 +669,7 @@ pub const PROVIDERS: &[Provider] = &[
         smtp_port: 587,
         smtp_security: Security::Starttls,
         auth: Auth::MicrosoftOauth,
+        app_passwords_at: None,
         note: "For a work or school account. Signing in opens your browser, and PeakMail never \
                sees your password. Your organization may have to approve PeakMail first, and to \
                allow IMAP and SMTP for your mailbox.",
@@ -681,6 +687,7 @@ pub const PROVIDERS: &[Provider] = &[
         smtp_port: 465,
         smtp_security: Security::Tls,
         auth: Auth::Password,
+        app_passwords_at: None,
         note: "Enter the servers your provider documents.",
         password_note: "Enter the servers your provider documents. IMAP is usually 993 with \
                         SSL/TLS, or 143 with STARTTLS.",
@@ -753,14 +760,30 @@ impl Provider {
         self.id != ProviderId::Other
     }
 
+    /// Whether signing in this way is one of the ways the preset has.
+    pub fn offers(&self, auth: Auth) -> bool {
+        auth == self.auth || (auth == Auth::Password && self.app_passwords_at.is_some())
+    }
+
+    /// How a new account signs in, unless somebody chooses otherwise.
+    ///
+    /// The browser is the easier way, but it needs a client, and a build may
+    /// have been given none. Then an app password is, where there is one:
+    /// making a client of one's own is far more work than making a password.
+    pub fn way_in(&self, browser_ready: bool) -> Auth {
+        match self.app_passwords_at {
+            Some(_) if !browser_ready => Auth::Password,
+            _ => self.auth,
+        }
+    }
+
     /// Whether an account is set up exactly the way this preset sets accounts
     /// up.
     ///
     /// The domain alone is not enough to claim an account *is* the preset. A
-    /// Gmail address signing in with an app password, or pointed at a proxy,
-    /// is a hand-configured account that happens to end in `gmail.com` — and
-    /// hiding its servers behind a preset it does not match would show it
-    /// settings it is not using.
+    /// Gmail address pointed at a proxy is a hand-configured account that
+    /// happens to end in `gmail.com` — and hiding its servers behind a preset
+    /// it does not match would show it settings it is not using.
     pub fn matches(&self, account: &AccountConfig) -> bool {
         account.imap_host == self.imap_host
             && account.imap_port == self.imap_port
@@ -768,7 +791,7 @@ impl Provider {
             && account.smtp_host.as_deref().unwrap_or_default() == self.smtp_host
             && account.smtp_port == self.smtp_port
             && account.smtp_security == self.smtp_security
-            && account.auth == self.auth
+            && self.offers(account.auth)
             // A login name that is not the address is a hand-configuration
             // too, and one the preset has nothing to say about.
             && account.imap_user.as_deref().unwrap_or_default().is_empty()
@@ -824,6 +847,18 @@ impl Provider {
         account.smtp_security = self.smtp_security;
         account.auth = self.auth;
     }
+}
+
+/// The app password in what somebody pasted, or `None` if it is not one.
+///
+/// Google makes sixteen letters and shows them in fours. The spaces between
+/// are not part of it, and copied off the page they can be no-break ones, which
+/// the server would refuse. Anything of another length is most likely the
+/// password of the Google account itself, which Gmail turns away.
+pub fn app_password(typed: &str) -> Option<String> {
+    let password: String = typed.chars().filter(|c| !c.is_whitespace()).collect();
+    let fits = password.len() == 16 && password.chars().all(|c| c.is_ascii_alphanumeric());
+    fits.then_some(password)
 }
 
 /// A command line, for the system's own shell to run.
@@ -1253,6 +1288,47 @@ mod tests {
     }
 
     #[test]
+    fn gmail_with_an_app_password_is_still_the_gmail_preset() {
+        let gmail = Provider::get(ProviderId::Google);
+        let mut account = AccountConfig { email: "me@gmail.com".into(), ..base() };
+        gmail.apply_to(&mut account);
+        account.auth = Auth::Password;
+        assert_eq!(Provider::for_account(&account).id, ProviderId::Google);
+
+        // Microsoft takes no passwords, so one there was set up by hand.
+        let mut account = AccountConfig { email: "me@outlook.com".into(), ..base() };
+        Provider::get(ProviderId::Outlook).apply_to(&mut account);
+        account.auth = Auth::Password;
+        assert_eq!(Provider::for_account(&account).id, ProviderId::Other);
+    }
+
+    #[test]
+    fn a_build_that_cannot_open_googles_page_asks_for_an_app_password() {
+        let gmail = Provider::get(ProviderId::Google);
+        assert_eq!(gmail.way_in(true), Auth::GoogleOauth);
+        assert_eq!(gmail.way_in(false), Auth::Password);
+
+        // There is no second way into these, client or not.
+        for id in [ProviderId::Outlook, ProviderId::Microsoft365] {
+            assert_eq!(Provider::get(id).way_in(false), Auth::MicrosoftOauth);
+        }
+        assert_eq!(Provider::get(ProviderId::Other).way_in(false), Auth::Password);
+    }
+
+    #[test]
+    fn an_app_password_is_taken_however_it_was_pasted() {
+        let made = Some("abcdefghijklmnop".to_string());
+        assert_eq!(app_password("abcdefghijklmnop"), made);
+        assert_eq!(app_password(" abcd efgh ijkl mnop "), made);
+        assert_eq!(app_password("abcd\u{a0}efgh\u{a0}ijkl\u{a0}mnop"), made, "as Google's page has it");
+
+        assert_eq!(app_password("hunter2"), None);
+        assert_eq!(app_password("my long Google password!"), None);
+        assert_eq!(app_password("m\u{1ead}tkh\u{1ea9}ucuat\u{f4}iday"), None);
+        assert_eq!(app_password(""), None);
+    }
+
+    #[test]
     fn a_gmail_address_configured_by_hand_is_not_the_preset() {
         // A Gmail address is not the same claim as "set up the Gmail way".
         // Anything hand-configured has to keep showing its own settings, or
@@ -1261,8 +1337,8 @@ mod tests {
         let mut base_gmail = AccountConfig { email: "me@gmail.com".into(), ..base() };
         preset.apply_to(&mut base_gmail);
 
-        let app_password = AccountConfig { auth: Auth::Password, ..base_gmail.clone() };
-        assert_eq!(Provider::for_account(&app_password).id, ProviderId::Other);
+        let microsoft = AccountConfig { auth: Auth::MicrosoftOauth, ..base_gmail.clone() };
+        assert_eq!(Provider::for_account(&microsoft).id, ProviderId::Other);
 
         let proxied = AccountConfig { imap_host: "imap.example.com".into(), ..base_gmail.clone() };
         assert_eq!(Provider::for_account(&proxied).id, ProviderId::Other);

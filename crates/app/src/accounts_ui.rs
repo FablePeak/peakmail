@@ -17,8 +17,8 @@ use crate::ui::{
     Stateful, Window, div, px, transparent_black,
 };
 use peakmail_net::{
-    AccountConfig, Auth, Config, Issuer, Probe, Provider, ProviderId, Security, Slot, oauth, probe,
-    secrets,
+    AccountConfig, Auth, Config, Issuer, Probe, Provider, ProviderId, Security, Slot,
+    config::app_password, oauth, probe, secrets,
 };
 use peakmail_store::Scope;
 
@@ -162,6 +162,10 @@ impl StoredClient {
 /// Where making a client of one's own is walked through.
 const GOOGLE_CLIENT_GUIDE: &str = "https://github.com/FablePeak/peakmail/blob/master/docs/accounts.md#using-your-own-google-cloud-client";
 const MICROSOFT_CLIENT_GUIDE: &str = "https://github.com/FablePeak/peakmail/blob/master/docs/accounts.md#the-microsoft-client";
+
+/// Google makes no app passwords before this is on, and says only that the
+/// setting is not available.
+const TWO_STEP_VERIFICATION: &str = "https://myaccount.google.com/signinoptions/twosv";
 
 /// How tall the signature's box is: a few lines of a typed signature
 /// without scrolling, and a window onto a longer one.
@@ -322,6 +326,23 @@ impl AccountEditor {
 
     fn value(&self, field: Field, cx: &Context<Workspace>) -> String {
         self.input(field).read(cx).text().trim().to_string()
+    }
+
+    /// The password to store or to test, empty for the one already stored, or
+    /// what is wrong with what was typed.
+    fn password(&self, cx: &Context<Workspace>) -> Result<String, &'static str> {
+        // Typed before the form was switched to the browser, it is no longer
+        // how this account signs in.
+        if self.auth != Auth::Password {
+            return Ok(String::new());
+        }
+        let typed = self.value(Field::Password, cx);
+        match Provider::get(self.provider).app_passwords_at {
+            Some(_) => {
+                checked_app_password(&typed, self.had_token && self.carried.auth == Auth::Password)
+            }
+            None => Ok(typed),
+        }
     }
 
     /// The account the form currently describes.
@@ -516,7 +537,9 @@ impl Workspace {
             ..Default::default()
         };
         // The one most people come with. The others are a press away.
-        Provider::get(ProviderId::Google).apply_to(&mut account);
+        let google = Provider::get(ProviderId::Google);
+        google.apply_to(&mut account);
+        account.auth = way_in(google);
 
         let mut editor = AccountEditor::new(None, &account, false, cx);
         // Told, for with no address yet there is nothing to guess it from.
@@ -643,7 +666,11 @@ impl Workspace {
         let mut draft = editor.carried.clone();
         provider.apply_to(&mut draft);
 
-        editor.auth = draft.auth;
+        // An account that is this provider's already keeps its own way in.
+        editor.auth = match editor.index.is_some() && provider.matches(&editor.carried) {
+            true => editor.carried.auth,
+            false => way_in(provider),
+        };
         editor.imap_security = draft.imap_security;
         editor.smtp_security = draft.smtp_security;
         // A preset that changed the servers invalidates whatever the last
@@ -713,7 +740,7 @@ impl Workspace {
 
         let draft = editor.to_config(cx);
         let index = editor.index;
-        let password = editor.value(Field::Password, cx);
+        let typed = editor.password(cx);
         let signed_in = editor.signed_in.is_some() && editor.signed_in == draft.auth.issuer();
 
         let mut problems: Vec<String> = draft
@@ -727,6 +754,10 @@ impl Workspace {
                 None => crate::i18n::translated(problem),
             })
             .collect();
+        let password = typed.unwrap_or_else(|problem| {
+            problems.push(problem.to_string());
+            String::new()
+        });
         // An OAuth account with no token would save happily and then fail on
         // every sync, so the one thing the button cannot do for you is
         // required before it lets you leave.
@@ -836,6 +867,7 @@ impl Workspace {
                             // after pressing Save reads as a failure.
                             this.account_problems
                                 .remove(&crate::workspace::account_key(&draft.email));
+                            this.watch_afresh();
                             this.sync_everything_soon(cx);
                             if added {
                                 // And the window it arrives in, not the one
@@ -1072,9 +1104,13 @@ impl Workspace {
         };
 
         let draft = editor.to_config(cx);
-        let password = editor.value(Field::Password, cx);
+        let typed = editor.password(cx);
 
-        let problems = draft.problems();
+        let mut problems = draft.problems();
+        let password = typed.unwrap_or_else(|problem| {
+            problems.push(problem.to_string());
+            String::new()
+        });
         if !problems.is_empty() {
             if let Some(editor) = self.editor_mut() {
                 editor.problems = problems;
@@ -1311,6 +1347,25 @@ fn client_differs(stored: &StoredClient, chosen: Option<&str>) -> bool {
 /// one made while editing, or the one it had, given as how it signed in then.
 fn has_sign_in(auth: Auth, made: Option<Issuer>, had: Option<Auth>) -> bool {
     auth.issuer().is_some() && (made == auth.issuer() || had == Some(auth))
+}
+
+/// How a new account with `provider` signs in, in this build.
+fn way_in(provider: &Provider) -> Auth {
+    let ready = provider.auth.issuer().is_none_or(oauth::ClientCredentials::is_available);
+    provider.way_in(ready)
+}
+
+/// The app password that was typed, or what to say about it. Nothing typed is
+/// fine where one is `stored`, and comes back empty.
+fn checked_app_password(typed: &str, stored: bool) -> Result<String, &'static str> {
+    match typed.trim() {
+        "" if stored => Ok(String::new()),
+        "" => Err(tr("Paste the app password Google made for PeakMail.")),
+        typed => app_password(typed).ok_or(tr(
+            "That is not an app password. Google\u{2019}s have 16 letters, and your Google \
+             password does not work here.",
+        )),
+    }
 }
 
 /// Hands a URL to the platform's browser. Not through a shell: see [`crate::links`].
@@ -1767,9 +1822,8 @@ impl Workspace {
                     .child(hint(theme, tr("Marks this account's mail and folders in the sidebar."))),
             ))
             // Authentication. A preset already knows how its provider signs
-            // in — Gmail is OAuth — so the choice is offered only where
-            // there is one to make. Picking it is the whole point of picking
-            // the provider.
+            // in, so the whole choice is offered only without one. Gmail's
+            // second way is a link beside the first.
             .when(!preset, |this| {
                 this.child(
                     group(theme, tr("Sign in with")).child(
@@ -1948,11 +2002,13 @@ impl Workspace {
     }
 
     fn render_password_auth(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let editing = self
-            .settings_ui
-            .as_ref()
-            .and_then(|s| s.accounts.editor.as_ref())
-            .is_some_and(|editor| editor.index.is_some());
+        let Some(editor) = self.settings_ui.as_ref().and_then(|s| s.accounts.editor.as_ref())
+        else {
+            return div().into_any_element();
+        };
+        let provider = Provider::get(editor.provider);
+        // One that came with a sign-in through the browser has no password.
+        let editing = editor.index.is_some() && editor.carried.auth == Auth::Password;
 
         // No group label here: the field's own tr("Password") is the label, and a
         // heading above it would just say the word twice.
@@ -1970,6 +2026,11 @@ impl Workspace {
                     true => tr("Leave blank to keep the password already stored. Anything typed \
                              here replaces it.")
                         .to_string(),
+                    false if provider.app_passwords_at.is_some() => trf(
+                        "The 16 letters Google shows, with or without the spaces. Stored in \
+                         {place}, never in the config file.",
+                        &[("place", &tr(peakmail_net::secrets::kept_in()))],
+                    ),
                     false => trf(
                         "Stored in {place}, never in the config file. Most providers want an \
                          app-specific password rather than your login password.",
@@ -1977,6 +2038,36 @@ impl Workspace {
                     ),
                 },
             ))
+            .when_some(provider.app_passwords_at, |this, page| {
+                let browser = provider.auth;
+                this.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            button("accounts-app-password", theme, ButtonKind::Secondary)
+                                .on_click(move |_, _, _| open_in_browser(page))
+                                .child(tr("Make an App Password")),
+                        )
+                        .child(
+                            link("accounts-two-step", theme, theme.accent)
+                                .on_click(|_, _, _| open_in_browser(TWO_STEP_VERIFICATION))
+                                .child(tr("Turn On 2-Step Verification")),
+                        )
+                        .child(
+                            link("accounts-by-browser", theme, theme.text_faint)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.choose_account_auth(browser, cx)
+                                }))
+                                .child(match way_in(provider) == browser {
+                                    true => tr("Sign in with Google instead"),
+                                    false => tr("Use your own Google Cloud client"),
+                                }),
+                        ),
+                )
+            })
             .into_any_element()
     }
 
@@ -2029,6 +2120,7 @@ impl Workspace {
         // to, so the fields stay and the switch is not offered.
         let available = oauth::ClientCredentials::is_available(issuer);
         let own = editor.own_client;
+        let takes_app_password = Provider::get(editor.provider).app_passwords_at.is_some();
 
         let fields_hint = match (issuer, available, stored_own) {
             (Issuer::Google, false, _) => tr("This build has no Google client of its own, so signing in needs one \
@@ -2063,12 +2155,7 @@ impl Workspace {
                 .child(hint(theme, fields_hint))
                 .child(
                     div().flex().child(
-                        div()
-                            .id("accounts-client-guide")
-                            .cursor_pointer()
-                            .text_size(theme.small_text_size)
-                            .text_color(theme.accent)
-                            .hover(|s| s.underline())
+                        link("accounts-client-guide", theme, theme.accent)
                             .on_click(move |_, _, _| open_in_browser(match issuer {
                                 Issuer::Google => GOOGLE_CLIENT_GUIDE,
                                 Issuer::Microsoft => MICROSOFT_CLIENT_GUIDE,
@@ -2100,12 +2187,7 @@ impl Workspace {
                     // and it should read as a way out, not a second step.
                     .when(available, |this| {
                         this.child(
-                            div()
-                                .id("accounts-own-client")
-                                .cursor_pointer()
-                                .text_size(theme.small_text_size)
-                                .text_color(theme.text_faint)
-                                .hover(|s| s.underline())
+                            link("accounts-own-client", theme, theme.text_faint)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.use_own_client(!own, cx)
                                 }))
@@ -2114,6 +2196,15 @@ impl Workspace {
                                     (false, Issuer::Google) => tr("Use your own Google Cloud client"),
                                     (false, Issuer::Microsoft) => tr("Use your own Microsoft Entra app"),
                                 }),
+                        )
+                    })
+                    .when(takes_app_password, |this| {
+                        this.child(
+                            link("accounts-by-password", theme, theme.text_faint)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.choose_account_auth(Auth::Password, cx)
+                                }))
+                                .child(tr("Use an app password instead")),
                         )
                     }),
             )
@@ -2271,6 +2362,16 @@ fn hint(theme: &Theme, text: impl Into<SharedString>) -> Div {
     div().text_size(theme.small_text_size).text_color(theme.text_faint).child(text.into())
 }
 
+/// Small text to press, for a way out rather than the next step.
+fn link(id: &'static str, theme: &Theme, color: crate::ui::Hsla) -> Stateful<Div> {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .text_size(theme.small_text_size)
+        .text_color(color)
+        .hover(|s| s.underline())
+}
+
 /// A one-of-many toggle.
 fn chip(id: impl Into<ElementId>, theme: &Theme, selected: bool) -> Stateful<Div> {
     div()
@@ -2378,6 +2479,20 @@ mod tests {
         assert!(!has_sign_in(microsoft, Some(Issuer::Google), Some(google)));
         assert!(!has_sign_in(microsoft, None, Some(Auth::Password)));
         assert!(!has_sign_in(Auth::Password, None, Some(Auth::Password)), "nothing to sign in to");
+    }
+
+    #[test]
+    fn a_gmail_account_is_not_saved_with_a_password_that_cannot_work() {
+        let made = Ok("abcdefghijklmnop".to_string());
+        assert_eq!(checked_app_password("abcd efgh ijkl mnop", false), made);
+        assert_eq!(checked_app_password("abcd efgh ijkl mnop", true), made, "a new one replaces it");
+
+        // The usual mistake is the password of the Google account itself.
+        assert!(checked_app_password("hunter2", false).is_err());
+        assert!(checked_app_password("hunter2", true).is_err());
+
+        assert!(checked_app_password("", false).is_err(), "nothing to sign in with");
+        assert_eq!(checked_app_password("", true), Ok(String::new()), "keeps the stored one");
     }
 
     #[test]

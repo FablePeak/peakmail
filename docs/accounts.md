@@ -4,14 +4,35 @@
 
 Press `ctrl-,` and go to **Accounts**. There are three kinds:
 
-**Gmail** is one button. Pick *Gmail* and press **Sign in with Google** — your
-browser opens, you approve, and that is the setup: the account is saved under
-your name there, and its mail starts to arrive. If Google shows a box for
-reading, composing and sending your mail, tick it. PeakMail
-never sees your Google password, and access is revocable from your Google
-account's security settings at any time.
+**Gmail** takes an *app password*: sixteen letters that Google makes for one app,
+which you can take back without changing your own password.
 
-**Outlook** works the same way, with **Sign in with Microsoft**. Pick
+1. Turn on [2-Step Verification](https://myaccount.google.com/signinoptions/twosv)
+   for your Google account, if it is not on yet.
+2. In PeakMail, pick *Gmail* and press **Make an App Password**. Google's page
+   opens: give it a name, such as PeakMail, and copy the letters it shows.
+3. Type your address, paste the letters, with or without the spaces, and press
+   **Save**.
+
+It sends, receives and does everything else there is to do. Two things to know:
+
+- Google drops app passwords when you change your Google password. Make a new one
+  and put it in under **Edit**.
+- Google may not offer them for a work or school account, one with Advanced
+  Protection, or one whose 2-Step Verification uses security keys only.
+
+A build that has [a Google client](#the-google-oauth-client) shows **Sign in with
+Google** instead: your browser opens, you approve, and that is the setup. The
+account is saved under your name there, and its mail starts to arrive. If Google
+shows a box for reading, composing and sending your mail, tick it. PeakMail
+never sees your Google password, and access is revocable from your Google
+account's security settings at any time. New mail also shows a little sooner this
+way, within seconds rather than up to half a minute in the inbox and two minutes
+elsewhere, because only this sign-in is good for
+[asking Gmail what has changed](development.md). **Use an app password instead**
+is beside the button.
+
+**Outlook** is one button, **Sign in with Microsoft**, and your browser. Pick
 *Outlook.com* for a personal account (outlook.com, hotmail.com, live.com,
 msn.com) or *Microsoft 365* for a work or school one. Two things can be in the
 way, and neither is in PeakMail:
@@ -40,8 +61,8 @@ so in the pane.
 
 Google sign-in needs an OAuth client, and it belongs to *the app*, not to the
 user — that is what makes setup one button instead of a trip to a cloud
-console. A build with no client of its own asks for
-[one of yours](#using-your-own-google-cloud-client) in the pane instead.
+console. A build with no client of its own asks for an app password, and takes
+[a client of yours](#using-your-own-google-cloud-client) as well.
 
 To give a build one: in the [Google Cloud console](https://console.cloud.google.com/apis/credentials),
 enable the Gmail API and create an OAuth client of type **Desktop app**, then
