@@ -1,6 +1,6 @@
 # PeakMail backlog
 
-What is still to do, checked against the code of 0.4.3. Each entry is scoped to
+What is still to do, checked against the code of 0.4.4. Each entry is scoped to
 be independently shippable.
 
 The numbers are from the original list, written for Spool, the project PeakMail
@@ -12,7 +12,8 @@ is missing here is done. The original list is in this file's history.
 ## Mail
 
 ### OAuth for other providers
-Google and Microsoft sign in through the browser. Everything else needs a
+Google and Microsoft sign in through the browser, and Gmail takes an app password as well,
+which is the way in where a build has no Google client. Everything else needs a
 password or an app password.
 
 ## Windows

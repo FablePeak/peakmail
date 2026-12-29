@@ -5,6 +5,27 @@ A section here for a version, if there is one, is its release notes;
 notes are the commit subjects since the last tag. Write for someone who has the
 app and not the source: what changed for them, not which files moved.
 
+## 0.4.4
+
+**Gmail with an app password.** Pick Gmail when you add an account, press Make an App
+Password, and paste the sixteen letters Google shows, with or without the spaces. It
+needs 2-Step Verification on your Google account, and the form has a link that turns it
+on. Something that cannot be an app password, such as your Google password, is caught
+before it is sent anywhere.
+
+**Outlook in one button.** Pick Outlook, press Sign in with Microsoft and approve in your
+browser. Outlook.com and Hotmail want IMAP switched on once first, under Settings › Mail
+› Forwarding and IMAP. A work or school account may need its administrator to agree.
+
+**New mail shows while an account is still being fetched.** After you added an account,
+mail that arrived was not shown until everything older had been downloaded, which for a
+large mailbox could take half an hour. It now comes in within seconds. The same goes for an
+account you sign in to again after its password was refused, which could take an hour.
+
+**The command list marks what you typed,** with or without Vietnamese accents, and finds
+whole words before letters scattered about a name. The chosen command stands out from the
+one under the pointer, and the last one is no longer cut off.
+
 ## 0.4.3
 
 **Changing tab in a Gmail inbox is lighter.** The tab you press lights up at once, and
