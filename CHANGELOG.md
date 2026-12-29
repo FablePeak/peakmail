@@ -5,6 +5,19 @@ A section here for a version, if there is one, is its release notes;
 notes are the commit subjects since the last tag. Write for someone who has the
 app and not the source: what changed for them, not which files moved.
 
+## 0.4.5
+
+**New versions are found without starting PeakMail again.** It looked for one once an
+hour, and when the network failed at that moment it said nothing and waited another hour.
+Now it tries twice more within seconds, and if there is still no answer, again about five
+minutes later. A download that breaks off is tried again too. As before, nothing is
+installed until you press the button.
+
+**All Mail and unread mail open faster.** With several accounts, the first page of All
+Mail takes about a quarter of the time it did, and reading all of it takes much less
+memory. In a large inbox with little left unread, showing only the unread mail took up to
+two seconds the first time, and is now there at once.
+
 ## 0.4.4
 
 **Gmail with an app password.** Pick Gmail when you add an account, press Make an App

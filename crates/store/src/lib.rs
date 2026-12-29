@@ -2376,6 +2376,27 @@ fn query_conversations(
     Ok(rows)
 }
 
+/// Up to how many unread messages a list finds by their flags and sorts, rather
+/// than walking the folder newest first.
+///
+/// The walk is the quicker where much is unread. Where little is, it reads all
+/// the folder to find it: in an inbox of 53,000 with 58 unread that took 2s the
+/// first time and 62ms after that, and this 55 and 7.
+const FEW_UNREAD: i64 = 3_000;
+
+/// Whether a folder has few messages that pass `filter`, which asks for unread
+/// ones and at most for a tab. Both are in the index, so no message is read for it.
+fn few_unread(conn: &Connection, folder: i64, filter: &str) -> Result<bool> {
+    let found: i64 = conn
+        .prepare_cached(&format!(
+            "SELECT COUNT(*) FROM (
+                 SELECT 1 FROM messages m INDEXED BY idx_messages_mailbox_flags
+                 WHERE m.mailbox_id = ?{filter} LIMIT ?)"
+        ))?
+        .query_row([folder, FEW_UNREAD + 1], |r| r.get(0))?;
+    Ok(found <= FEW_UNREAD)
+}
+
 /// Runs the list query and hands its rows, newest first, to `consume`.
 fn with_envelopes<R>(
     conn: &Connection,
@@ -2393,15 +2414,9 @@ fn with_envelopes<R>(
         return Ok(consume(&mut rows.into_iter()));
     }
 
-    // Bound in the order the placeholders appear: scope, then the limit.
-    let mut values: Vec<Value> = Vec::new();
-
-    let scope_sql: String = match scope {
-        Scope::Drafts => "1 = 0".to_string(),
-        Scope::Mailbox(id) => {
-            values.push(id.0.into());
-            "m.mailbox_id = ?".to_string()
-        }
+    let folders: Vec<i64> = match scope {
+        Scope::Drafts => Vec::new(),
+        Scope::Mailbox(id) => vec![id.0],
         // The account's inbox, not the account's every folder. A Gmail
         // account keeps a copy of each message in All Mail as well as in
         // the label it arrived under, so "everything in this account" is
@@ -2414,49 +2429,13 @@ fn with_envelopes<R>(
         // stops walking `(mailbox_id, date_ts)` in order and sorts the
         // whole result instead — 232ms against a 14,000-message inbox,
         // where naming the folder is 6ms.
-        Scope::Account(id) => {
-            let inboxes = inbox_ids(conn, id)?;
-            match inboxes.len() {
-                // An account still syncing has no inbox yet. Nothing is
-                // the honest answer, and the folders arriving reloads it.
-                0 => "1 = 0".to_string(),
-                _ => {
-                    let places = vec!["?"; inboxes.len()].join(", ");
-                    values.extend(inboxes.into_iter().map(Value::from));
-                    format!("m.mailbox_id IN ({places})")
-                }
-            }
-        }
-        // A search from All Mail is a search of all mail. Searching only
-        // what is still waiting would hide the message you archived last
-        // week, which is usually the one you are looking for.
-        Scope::Everything if query.is_search() => "1 = 1".to_string(),
+        Scope::Account(id) => inbox_ids(conn, id)?,
         // Every account's inbox, for the same reasons as one account's.
         // Listing every folder kept whatever you archived or deleted from
         // All Mail on screen: the row had only moved to another folder that
         // the list also held. And a conversation took in its replies from
         // Sent, so archiving it filed your own sent mail away with it.
-        Scope::Everything => {
-            let inboxes = every_inbox_id(conn)?;
-            match inboxes.len() {
-                0 => "1 = 0".to_string(),
-                // One account: its inbox, walked in date order off the index.
-                1 => {
-                    values.extend(inboxes.into_iter().map(Value::from));
-                    "m.mailbox_id = ?".to_string()
-                }
-                // Several: no single index walk gives them in date order, and
-                // fetching each inbox through the index and then sorting is the
-                // slow way round — 90ms for the first page of a 150,000-message
-                // store against 30ms for scanning the table, which is what
-                // listing every folder did. The `+` keeps SQLite on the scan.
-                _ => {
-                    let places = vec!["?"; inboxes.len()].join(", ");
-                    values.extend(inboxes.into_iter().map(Value::from));
-                    format!("+m.mailbox_id IN ({places})")
-                }
-            }
-        }
+        Scope::Everything => every_inbox_id(conn)?,
     };
 
     let mut filter_sql = String::new();
@@ -2479,17 +2458,35 @@ fn with_envelopes<R>(
     // second is what SQLite takes by itself, and it reads every message in the
     // folder to find a page of them. Opening an inbox of 53,000 took 2.4s the
     // first time and 70ms after that, for 1,700 messages.
-    let mut way_in = "";
-    let mut scope_sql = scope_sql;
-    if let Some(threads) = threads {
-        way_in = " INDEXED BY idx_messages_thread";
-        if !scope_sql.starts_with('+') {
-            scope_sql = scope_sql.replace("m.mailbox_id", "+m.mailbox_id");
+    let places = |n: usize| vec!["?"; n].join(", ");
+    let mut values: Vec<Value> = folders.iter().map(|&id| id.into()).collect();
+    // Each query to run: the index it goes by, if it is not left to SQLite, and
+    // what it is of.
+    let ways: Vec<(&str, String)> = match threads {
+        Some(threads) => {
+            values.extend(threads.iter().map(|&t| Value::from(t)));
+            let of = format!("+m.mailbox_id IN ({}) AND m.thread_id IN ({})", places(folders.len()), places(threads.len()));
+            vec![(" INDEXED BY idx_messages_thread", of)]
         }
-        filter_sql.push_str(&format!(" AND m.thread_id IN ({})", vec!["?"; threads.len()].join(", ")));
-        values.extend(threads.iter().map(|&t| Value::from(t)));
-    }
-
+        // An account still syncing has no inbox yet. Nothing is the honest
+        // answer, and the folders arriving reloads it.
+        None if folders.is_empty() => vec![("", "1 = 0".to_string())],
+        // Each folder by itself, walked in date order off its index. The first
+        // tab has one of its own, which is short where the others have most of
+        // the mail, and is walked for what is unread there as well.
+        None => {
+            let by_flags = *query == Query::Unread && tab != Some(InboxTab::Primary);
+            let mut ways = Vec::with_capacity(folders.len());
+            for &folder in &folders {
+                let way_in = match by_flags && few_unread(conn, folder, &filter_sql)? {
+                    true => " INDEXED BY idx_messages_mailbox_flags",
+                    false => "",
+                };
+                ways.push((way_in, "m.mailbox_id = ?".to_string()));
+            }
+            ways
+        }
+    };
     values.push((limit as i64).into());
 
     // In Priority, what the message needs from you says more than its first
@@ -2501,14 +2498,23 @@ fn with_envelopes<R>(
         _ => "m.snippet",
     };
 
-    let sql = format!(
-        "SELECT m.id, m.account_id, m.mailbox_id, m.thread_id, m.from_name, m.from_addr,
-                m.subject, m.date_ts, {snippet_sql}, m.flags, m.has_attachments, m.size
-         FROM messages m{way_in}
-         WHERE {scope_sql}{filter_sql}
-         ORDER BY m.date_ts DESC
-         LIMIT ?"
-    );
+    // Several folders are merged: SQLite steps through all of them at once and
+    // takes the newest each time, so it reads what the list shows and sorts
+    // nothing. One query over `IN (…)` reads every message and sorts them,
+    // which for the first page of 65,000 in two inboxes is 34ms against 4.
+    let selects: Vec<String> = ways
+        .iter()
+        .map(|(way_in, of)| {
+            format!(
+                "SELECT m.id, m.account_id, m.mailbox_id, m.thread_id, m.from_name, m.from_addr,
+                        m.subject, m.date_ts, {snippet_sql}, m.flags, m.has_attachments, m.size
+                 FROM messages m{way_in}
+                 WHERE {of}{filter_sql}"
+            )
+        })
+        .collect();
+    // By its place, the date: a merged query has no `m` to name it by.
+    let sql = format!("{} ORDER BY 8 DESC LIMIT ?", selects.join(" UNION ALL "));
 
     let mut stmt = conn.prepare_cached(&sql)?;
     let mut failed = None;
@@ -4218,6 +4224,87 @@ pub(crate) mod tests {
         assert_eq!(store.mark_all_read(Scope::Everything, None).unwrap(), 2);
         let filed = store.envelopes(Scope::Mailbox(archive), &Query::All, 10).unwrap();
         assert!(!filed[0].flags.is_seen(), "the archived message was never on screen");
+    }
+
+    /// Several inboxes are walked side by side; what comes out has to be what
+    /// reading all of it and sorting would give, however short the page.
+    #[test]
+    fn all_mail_is_every_inbox_in_one_order() {
+        let (store, inbox, account) = store_with_mailbox();
+        let archive = store.upsert_mailbox(account, "Archive", MailboxRole::Archive).unwrap();
+        let mut inboxes = vec![(inbox, account)];
+        for n in 1..4 {
+            let other = store.add_account("Other", &format!("other{n}@example.com"), 1).unwrap();
+            inboxes.push((store.upsert_mailbox(other, "INBOX", MailboxRole::Inbox).unwrap(), other));
+        }
+        // Unevenly spread, and the last inbox stays empty.
+        let mail: Vec<_> = (1..=60)
+            .map(|n: u32| {
+                let (folder, owner) = match n % 7 {
+                    0 => (archive, account),
+                    n => inboxes[n as usize % 3],
+                };
+                let mut mail = message(folder, owner, n, &format!("Letter {n}"));
+                mail.flags = Flags::default().with(Flags::SEEN, !n.is_multiple_of(5)).with(Flags::FLAGGED, n.is_multiple_of(4));
+                mail
+            })
+            .collect();
+        store.ingest(&mail).unwrap();
+
+        type Keeps = fn(&IncomingMessage) -> bool;
+        let filters: [(Query, Keeps); 4] = [
+            (Query::All, |_| true),
+            (Query::Unread, |m| !m.flags.is_seen()),
+            (Query::Flagged, |m| m.flags.0 & Flags::FLAGGED != 0),
+            (Query::In(InboxTab::Primary, Box::new(Query::Unread)), |m| !m.flags.is_seen()),
+        ];
+        for (query, keeps) in &filters {
+            let mut expected: Vec<_> = mail.iter().filter(|m| m.mailbox_id != archive && keeps(m)).collect();
+            expected.sort_by_key(|m| std::cmp::Reverse(m.date));
+            let expected: Vec<_> = expected.iter().map(|m| m.subject.as_str()).collect();
+            for limit in [1, 4, 100] {
+                let listed = store.envelopes(Scope::Everything, query, limit).unwrap();
+                let listed: Vec<_> = listed.iter().map(|row| row.subject.as_str()).collect();
+                assert_eq!(listed, expected[..limit.min(expected.len())], "{query:?}, {limit} of them");
+            }
+            let page = store.conversations_page(Scope::Everything, query, 4).unwrap();
+            assert_eq!(page.len(), 4.min(expected.len()), "{query:?}");
+            assert_eq!(page[0].subject, expected[0], "{query:?}");
+        }
+    }
+
+    /// Few of them are found by their flags, many by walking the folder: a list
+    /// of either is the same.
+    #[test]
+    fn unread_mail_is_the_same_however_much_there_is() {
+        let (store, inbox, account) = store_with_mailbox();
+        let other = store.add_account("Other", "other@example.com", 1).unwrap();
+        let second = store.upsert_mailbox(other, "INBOX", MailboxRole::Inbox).unwrap();
+        let many = FEW_UNREAD as u32 + 1;
+        // All of one inbox is unread, and one in ten of the other.
+        let mail: Vec<_> = (1..=2 * many)
+            .map(|n| {
+                let (folder, owner) = if n <= many { (inbox, account) } else { (second, other) };
+                let mut mail = message(folder, owner, n, "Letter");
+                mail.plain = String::new();
+                mail.date = 1_700_000_000 + i64::from(n) * 7_919 % 100_003;
+                mail.flags = Flags::default().with(Flags::SEEN, n > many && !n.is_multiple_of(10));
+                mail
+            })
+            .collect();
+        store.ingest(&mail).unwrap();
+        for (folder, few) in [(inbox, false), (second, true)] {
+            let conn = &store.lock().conn;
+            assert_eq!(few_unread(conn, folder.0, " AND m.flags & 1 = 0").unwrap(), few);
+        }
+
+        let mut expected: Vec<i64> = mail.iter().filter(|m| !m.flags.is_seen()).map(|m| m.date).collect();
+        expected.sort_unstable_by_key(|&date| std::cmp::Reverse(date));
+        for limit in [50, 100_000] {
+            let listed = store.envelopes(Scope::Everything, &Query::Unread, limit).unwrap();
+            let listed: Vec<i64> = listed.iter().map(|row| row.date).collect();
+            assert_eq!(listed, expected[..limit.min(expected.len())]);
+        }
     }
 
     #[test]

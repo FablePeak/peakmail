@@ -36,22 +36,3 @@ answer for it.
 
 Closing this is a store change: a raw-header blob or a key/value table, written
 at ingest. Worth deciding deliberately, since it grows every message on disk.
-
-## Performance
-
-### 30. The unified list has no index to sort by
-One account's inbox is walked in date order off `idx_messages_mailbox_date`.
-With several, no single index gives them in date order, so `Scope::Everything`
-deliberately scans the table and sorts: the comment in `with_envelopes` puts
-that at 30ms for the first page of a 150,000-message store, against 90ms for
-going through the index and then sorting.
-
-Two things to try: an index on `date_ts` alone, or walking each inbox's index
-and merging the results. Measure the write cost of another index on `messages`
-against the read win.
-
-### 31. The unread filter has no index of its own
-`m.flags & 1 = 0` cannot use an index on `flags`. In a single folder it is
-tested while walking the date index; over several inboxes it is part of the
-same scan as #30. A partial index on the expression, or a stored column, would
-answer it.

@@ -28,8 +28,10 @@ pub use windows::{
     take_over, verify,
 };
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
@@ -110,6 +112,37 @@ pub struct Release {
     pub page_url: String,
     /// What the file has to hash to, where the release says.
     pub sha256: Option<String>,
+}
+
+/// How long to wait before each further try at reaching the release server.
+const PAUSES: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(6)];
+
+/// No further try is begun once this long has gone by: somebody may be
+/// looking at "Checking...".
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// Tries again when [`check`] or [`download`] fails.
+///
+/// Both go through two servers, and one name that did not resolve or one
+/// connection that dropped used to cost the whole of it, though the next
+/// second would have done.
+pub async fn insist<T, F: Future<Output = Result<T>>>(attempt: impl FnMut() -> F) -> Result<T> {
+    insist_after(&PAUSES, attempt).await
+}
+
+async fn insist_after<T, F: Future<Output = Result<T>>>(
+    pauses: &[Duration],
+    mut attempt: impl FnMut() -> F,
+) -> Result<T> {
+    let began = Instant::now();
+    for pause in pauses {
+        match attempt().await {
+            Err(e) if began.elapsed() < PATIENCE => log::info!("trying the release server again: {e:#}"),
+            done => return done,
+        }
+        smol::Timer::after(*pause).await;
+    }
+    attempt().await
 }
 
 /// Asks what the latest release is, and returns it only if it is newer.
@@ -648,6 +681,25 @@ impl UpdateState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_release_server_that_does_not_answer_is_asked_again() {
+        let ask = |failures: usize| {
+            let mut asked = 0;
+            let answer = smol::block_on(insist_after(&[Duration::ZERO; 2], || {
+                asked += 1;
+                let answer = match asked > failures {
+                    true => Ok(asked),
+                    false => Err(anyhow::anyhow!("no such host, {asked}")),
+                };
+                async move { answer }
+            }));
+            (answer.map_err(|e| e.to_string()), asked)
+        };
+        assert_eq!(ask(0), (Ok(1), 1), "an answer is not asked for twice");
+        assert_eq!(ask(2), (Ok(3), 3));
+        assert_eq!(ask(9), (Err("no such host, 3".into()), 3), "and it does give up");
+    }
 
     #[test]
     fn a_linux_copy_is_offered_only_a_newer_linux_download() {

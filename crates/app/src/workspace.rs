@@ -57,6 +57,18 @@ pub(crate) const LIST_LIMIT: usize = 200_000;
 /// small file from the releases page.
 const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
 
+/// How soon it asks again when no answer came: a computer that has just woken
+/// may be without a network for a minute, and an hour is long to wait for that.
+const UPDATE_RETRY_EVERY: Duration = Duration::from_secs(5 * 60);
+
+/// Whether to look for a newer version, this long after it was last looked for.
+fn update_due(since_asked: Option<Duration>, unanswered: bool) -> bool {
+    let every = if unanswered { UPDATE_RETRY_EVERY } else { UPDATE_CHECK_EVERY };
+    // A little early is on time: the timer is not exact, and one that found it
+    // a moment short would wait another turn.
+    since_asked.is_none_or(|since| since >= every - Duration::from_secs(60))
+}
+
 /// How long a search of a letter or two waits for the next one.
 const SEARCH_PAUSE: Duration = Duration::from_millis(150);
 
@@ -535,6 +547,8 @@ pub struct Workspace {
     pub(crate) update_checked: Option<i64>,
     /// When it was last looked for, answer or not.
     update_asked: Option<Instant>,
+    /// Whether that time ended without an answer.
+    update_unanswered: bool,
     /// The version last announced: each is said once.
     update_announced: Option<crate::update::Version>,
     /// Who opens `mailto:` links — PeakMail, or another app it could offer to
@@ -838,6 +852,7 @@ impl Workspace {
             update: None,
             update_checked: None,
             update_asked: None,
+            update_unanswered: false,
             update_announced: None,
             default_mail: crate::default_mail::Handler::Unknown,
             claiming_default_mail: false,
@@ -946,13 +961,14 @@ impl Workspace {
         // they press run would be a notification with no action behind it.
         if crate::update::checks_by_itself() {
             this.check_for_updates_if_due(cx);
-            // And again every hour while it stays open: a copy that is never
-            // quit would otherwise never hear of a release. A computer that
+            // And again every hour while it stays open, or sooner when no
+            // answer came: a copy that is never quit would otherwise never
+            // hear of a release. A computer that
             // slept through the hour is asked for when the window comes
             // forward, by `check_for_updates_if_due`.
             cx.spawn(async move |this, cx| {
                 loop {
-                    cx.background_executor().timer(UPDATE_CHECK_EVERY).await;
+                    cx.background_executor().timer(UPDATE_RETRY_EVERY).await;
                     if this.update(cx, |this, cx| this.check_for_updates_if_due(cx)).is_err() {
                         break;
                     }
@@ -3992,11 +4008,13 @@ impl Workspace {
         }
 
         cx.spawn(async move |this, cx| {
-            let found = crate::update::check().await;
+            let found = crate::update::insist(crate::update::check).await;
 
             this.update(cx, |this, cx| {
-                if found.is_ok() {
-                    this.update_checked = Some(crate::clock::now_seconds());
+                this.update_unanswered = found.is_err();
+                match &found {
+                    Ok(_) => this.update_checked = Some(crate::clock::now_seconds()),
+                    Err(e) => log::warn!("could not check for updates: {e:#}"),
                 }
                 // What a background check says of an update already offered
                 // counts only when it is of a newer one still. And one that
@@ -4021,7 +4039,10 @@ impl Workspace {
                     // A background check that could not reach the network is
                     // not worth a word: the machine was asleep, or the wifi
                     // is a captive portal, and either way it will run again.
-                    Err(_) if !asked_for => None,
+                    // Nor does it take back what a check that was asked for said.
+                    Err(_) if !asked_for => {
+                        this.update.take().filter(|u| matches!(u.stage, Stage::Failed(_)))
+                    }
                     Err(e) => Some(UpdateState::new(Stage::Failed(trf(
                         "Could not check for updates: {error}",
                         &[("error", &format!("{e:#}"))],
@@ -4040,12 +4061,9 @@ impl Workspace {
     /// Looks for a newer PeakMail by itself, when it is time to and that is
     /// wanted.
     pub(crate) fn check_for_updates_if_due(&mut self, cx: &mut Context<Self>) {
-        // A little early is on time: the hourly timer is not exact, and one
-        // that found it a moment short would wait another hour.
-        let recent = UPDATE_CHECK_EVERY - Duration::from_secs(60);
         if self.settings.check_updates
             && crate::update::checks_by_itself()
-            && self.update_asked.is_none_or(|asked| asked.elapsed() >= recent)
+            && update_due(self.update_asked.map(|asked| asked.elapsed()), self.update_unanswered)
         {
             self.check_for_updates(false, cx);
         }
@@ -4135,7 +4153,7 @@ impl Workspace {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let dmg = crate::update::download(&release).await;
+            let dmg = crate::update::insist(|| crate::update::download(&release)).await;
 
             // Mounting and the three checks are blocking work -- four
             // subprocesses -- and belong off the frame thread.
@@ -7265,7 +7283,17 @@ pub const FRAME_BUDGET: Duration = Duration::from_micros(8_333);
 
 #[cfg(test)]
 mod tests {
-    use super::{Showing, starts_reading};
+    use super::{Duration, Showing, starts_reading, update_due};
+
+    #[test]
+    fn a_check_without_an_answer_is_made_again_sooner() {
+        let minutes = |n: u64| Some(Duration::from_secs(n * 60));
+        assert!(update_due(None, false), "at the start");
+        assert!(!update_due(minutes(5), false));
+        assert!(update_due(minutes(60), false));
+        assert!(update_due(minutes(5), true));
+        assert!(!update_due(minutes(1), true), "but not at every turn");
+    }
 
     #[test]
     fn mail_that_arrives_under_the_cursor_is_not_read() {
