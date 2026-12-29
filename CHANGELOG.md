@@ -5,6 +5,38 @@ A section here for a version, if there is one, is its release notes;
 notes are the commit subjects since the last tag. Write for someone who has the
 app and not the source: what changed for them, not which files moved.
 
+## 0.5.0
+
+**Conversations match Gmail's, in mail you already had too.** Some were split in two and
+others run together, so the inbox showed more unread than Gmail did. They are sorted out
+once, the first time this version checks for mail, which takes a few seconds in a large
+mailbox. The list opens faster for it.
+
+**An answer you have not sent stays out of the conversation.** On Gmail, a draft reply was
+shown among the messages as if it had gone. It also no longer counts as the answer a
+reminder was waiting for.
+
+**An open conversation keeps up.** An answer that is sent, or that arrives, while you are
+reading shows up by itself. You had to open the conversation again to see it.
+
+**Reply all to a message of your own** keeps the people you copied under Cc. They
+were moved to To.
+
+**`in:sent` finds the Sent folder whatever its name is,** such as Gmail's "Thư đã gửi".
+The same goes for the inbox, drafts, archive, trash and spam, in English or Vietnamese.
+
+**Vietnamese is no longer underlined in red** while you write. Windows was checking it as
+English. A message in English is still checked.
+
+**Changes to an account show at once.** A new name is in the sidebar as soon as you save,
+and a new server, login or address connects again straight away. If the address is of
+another mailbox, the mail downloaded from the old one is taken off this computer, after
+Save has said how much and you press it again. What is on the server is not touched.
+
+**Smaller things.** In the spam folder the button over a message says Not spam. A sender
+has the same letters in the list and beside the message. The offer to load older
+mail no longer flashes by when a new message comes in.
+
 ## 0.4.5
 
 **New versions are found without starting PeakMail again.** It looked for one once an
