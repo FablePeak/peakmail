@@ -295,6 +295,13 @@ pub async fn sync_account(
         .add_account(&config.name, &config.email, config.color)
         .context("registering the account locally")?;
 
+    // Once in the life of a store, and said to have changed something, or the
+    // list on screen would stay as it was until mail came.
+    let regrouped = store.regroup().unwrap_or_else(|e| {
+        log::warn!("could not work the conversations out again: {e:#}");
+        0
+    });
+
     let mut session = connect(&config, &credentials).await?;
 
     // What this run is going to walk. Checking for new mail asks the store
@@ -389,7 +396,7 @@ pub async fn sync_account(
         fetched: 0,
         pushed: Default::default(),
         ingested: Vec::new(),
-        reconciled: 0,
+        reconciled: regrouped,
         account: config.name.clone(),
         removed,
         skipped: Vec::new(),
@@ -1638,12 +1645,13 @@ async fn sync_folder(
         .await
         .with_context(|| format!("selecting {}", folder.path))?;
 
-    // Recorded here because the `SELECT` has just said it: the list can then
-    // show how much of a folder is actually downloaded without a round trip
-    // of its own.
-    if let Err(e) = store.set_server_total(mailbox_id, status.exists) {
-        log::warn!("could not record the size of {}: {e:#}", folder.path);
-    }
+    // The `SELECT` has just said it: the list can then show how much of a
+    // folder is actually downloaded without a round trip of its own.
+    let record_size = || {
+        if let Err(e) = store.set_server_total(mailbox_id, status.exists) {
+            log::warn!("could not record the size of {}: {e:#}", folder.path);
+        }
+    };
 
     // Nobody is told of mail that was there before the folder was first looked
     // into, nor of what is read again because the server renumbered it.
@@ -1668,6 +1676,7 @@ async fn sync_folder(
     }
 
     if status.exists == 0 {
+        record_size();
         // Emptied somewhere else. The server is unambiguous here in a way it
         // never is inside `refresh_flags` -- which is not even reached, since
         // there is nothing to ask about -- so this is where a folder that has
@@ -1691,6 +1700,13 @@ async fn sync_folder(
     }
 
     let since = store.max_uid(mailbox_id)?;
+    // At once where there is much to fetch, for whoever watches it come in. A
+    // message or two is here in a moment, and would be offered until then as
+    // older mail left to download.
+    let much = since == 0 || status.uid_next.is_none_or(|next| next.saturating_sub(since) > FETCH_BATCH);
+    if much {
+        record_size();
+    }
     let ranges = match (since, status.uid_next) {
         // More may be missing than one request should bring back: a first sync
         // that was cut short, or a long time away. Everything in one answer
@@ -1799,6 +1815,9 @@ async fn sync_folder(
         if stored > before {
             progress(Progress::Fetched { folder: folder.path.clone(), count: stored });
         }
+    }
+    if !much {
+        record_size();
     }
     if !arrived.is_empty() {
         progress(Progress::Arrived { mail: arrived, count: unread });

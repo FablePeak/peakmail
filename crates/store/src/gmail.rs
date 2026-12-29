@@ -9,13 +9,13 @@
 //!
 //! What is unread is counted in conversations as well, as Gmail does it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use peakmail_core::{Envelope, Flags, Group, InboxTab, Mailbox, MailboxId, ThreadId};
 use rusqlite::{Connection, OptionalExtension as _, params};
 
-use crate::{Inner, Store, display_name, previews, tabs};
+use crate::{Inner, Store, display_name, drafts, previews, tabs};
 
 /// A message as Gmail knows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,14 +133,27 @@ pub(crate) fn count_whole(conn: &Connection, rows: &mut [Envelope]) -> Result<()
     }
     // What `Store::thread` shows: each message once, and no drafts nor what was
     // thrown away.
-    let select = |only: &str| {
-        format!(
-            "SELECT thread_id, COUNT(DISTINCT gm_msgid) FROM messages INDEXED BY idx_messages_thread
-             WHERE gm_msgid IS NOT NULL AND flags & {draft} = 0
-               AND mailbox_id NOT IN (SELECT id FROM mailboxes WHERE role IN ('trash', 'junk')) {only}
-             GROUP BY thread_id",
-            draft = Flags::DRAFT,
-        )
+    let from = format!(
+        "FROM messages INDEXED BY idx_messages_thread
+         WHERE gm_msgid IS NOT NULL AND flags & {draft} = 0
+           AND mailbox_id NOT IN (SELECT id FROM mailboxes WHERE role IN ('trash', 'junk'))",
+        draft = Flags::DRAFT,
+    );
+    let select =
+        |only: &str| format!("SELECT thread_id, COUNT(DISTINCT gm_msgid) {from} {only} GROUP BY thread_id");
+    // The few conversations with something half written in them, which its copy
+    // in All Mail does not say it is.
+    let mut being_written: HashMap<i64, u32> = HashMap::new();
+    {
+        let mut stmt = conn.prepare_cached(&format!("SELECT DISTINCT gm_msgid {from} AND thread_id = ?1"))?;
+        for (thread, unsent) in drafts::unsent(conn)? {
+            let all = stmt.query_map([thread], |r| r.get(0))?.collect::<Result<HashSet<i64>, _>>()?;
+            being_written.insert(thread, all.intersection(&unsent).count() as u32);
+        }
+    }
+    let say_whole = |row: &mut Envelope, whole: u32| {
+        let unsent = being_written.get(&row.thread_id.0).copied().unwrap_or(0);
+        say_whole(row, whole.saturating_sub(unsent));
     };
     if rows.len() < MANY {
         let mut stmt = conn.prepare_cached(&select("AND thread_id = ?1"))?;
@@ -350,6 +363,39 @@ mod tests {
         assert_eq!(store.thread(&row).unwrap().len(), 3, "as many as it says");
         let gone = store.conversations(Scope::Mailbox(trash), &Query::All, 9).unwrap().remove(0);
         assert_eq!(store.thread(&gone).unwrap().len(), 4, "but opened itself, it is shown");
+    }
+
+    #[test]
+    fn an_answer_still_being_written_is_not_in_the_conversation() {
+        let (store, inbox, account) = store_with_mailbox();
+        let all = store.upsert_mailbox(account, "All", MailboxRole::Archive).unwrap();
+        let written = store.upsert_mailbox(account, "Drafts", MailboxRole::Drafts).unwrap();
+        // The draft as the folder has it, and as All Mail does: not marked.
+        let mut draft = mail(written, account, 7, 2);
+        draft.flags = Flags(Flags::DRAFT | Flags::SEEN);
+        store.ingest(&[mail(inbox, account, 1, 1), draft]).unwrap();
+        store.put_in_conversations(inbox, &[said(1, 1, 7)]).unwrap();
+        store.put_in_conversations(written, &[said(7, 2, 7)]).unwrap();
+        store.copy_gmail(account, all, &[(11, Flags::default(), 1), (12, Flags(Flags::SEEN), 2)]).unwrap();
+
+        let open = |scope| store.conversations(Scope::Mailbox(scope), &Query::All, 9).unwrap().remove(0);
+        let row = open(inbox);
+        assert_eq!((row.conversation_size(), store.thread(&row).unwrap().len()), (1, 1));
+        assert_eq!(store.thread(&open(written)).unwrap().len(), 2, "opened itself, it is shown");
+        assert_eq!(store.thread(&open(all)).unwrap().len(), 2, "there as well");
+
+        // Off the server, and so out of both.
+        let copy = store.draft_copies_to_remove(account).unwrap();
+        assert!(copy.is_empty());
+        let mine = store.save_draft(None, &Default::default(), 1, crate::DraftFiles::Replace).unwrap();
+        let push = crate::drafts::DraftToPush { id: mine, revision: 1 };
+        store.draft_pushed(push, account, "2@example.com", Some(7)).unwrap();
+        store.delete_draft(mine).unwrap();
+        for copy in store.draft_copies_to_remove(account).unwrap() {
+            store.draft_copy_removed(account, &copy).unwrap();
+        }
+        let left = |folder| store.envelopes(Scope::Mailbox(folder), &Query::All, 9).unwrap().len();
+        assert_eq!((left(inbox), left(written), left(all)), (1, 0, 1));
     }
 
     #[test]

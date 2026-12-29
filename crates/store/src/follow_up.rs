@@ -96,6 +96,11 @@ impl Store {
                  WHERE r.account_id = follow_ups.account_id
                    AND r.date_ts > follow_ups.sent_at
                    AND r.flags & ?1 = 0
+                   -- Nor on Gmail, where All Mail has it too, and unmarked.
+                   AND NOT EXISTS (
+                       SELECT 1 FROM messages d JOIN mailboxes b ON b.id = d.mailbox_id
+                       WHERE d.rfc_message_id = r.rfc_message_id AND r.rfc_message_id != ''
+                         AND d.account_id = r.account_id AND b.role = 'drafts')
                    AND instr(r.rfc_message_id, follow_ups.message_id) = 0
                    AND (instr(r.in_reply_to, follow_ups.message_id) > 0
                         OR instr(r.refs, follow_ups.message_id) > 0
@@ -269,6 +274,24 @@ mod tests {
         arrives(&f, "<r1@example.com>", "Re: Pricing", SENT_AT + DAY, "<sent-1@example.com>", vec![]);
         assert_eq!(f.store.settle_reminders().unwrap(), 1);
         assert!(f.store.reminders_to_check(SENT_AT + 9 * DAY, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_answer_still_being_written_does_not_settle_it() {
+        let f = fixture();
+        // As All Mail has it on Gmail, which does not say that it is a draft.
+        arrives(&f, "<d1@example.com>", "Re: Pricing", SENT_AT + DAY, "<sent-1@example.com>", vec![]);
+        let folder = f.store.upsert_mailbox(f.account, "Drafts", MailboxRole::Drafts).unwrap();
+        f.store
+            .ingest(&[IncomingMessage {
+                account_id: f.account,
+                mailbox_id: folder,
+                uid: Some(1),
+                rfc_message_id: "<d1@example.com>".into(),
+                ..Default::default()
+            }])
+            .unwrap();
+        assert_eq!(f.store.settle_reminders().unwrap(), 0);
     }
 
     #[test]

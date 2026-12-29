@@ -130,7 +130,9 @@ files mail into by role.
 ### Search
 
 A search covers every folder but Trash and Junk, whichever one is open; open one
-of those two to search it, or name any folder with `in:`.
+of those two to search it, or name any folder with `in:`. The usual ones go by
+what they are for as well, whatever the server calls them: `in:sent` finds
+Gmail's "Thư đã gửi".
 Words match subject, sender and body, quoted and prefix-wildcarded so results
 narrow as you type. Accents do not matter: `dang` finds Đặng. The newest 5,000
 messages are shown when more than that match. Operators narrow further:

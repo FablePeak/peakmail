@@ -10,7 +10,7 @@ use crate::ui::{
 
 use crate::{
     actions::{
-        Archive, Compose, DeleteMessage, Forward, MarkAsSpam, OpenClients,
+        Archive, Compose, DeleteMessage, Forward, MarkAsSpam, NotSpam, OpenClients,
         OpenSettings,
         Reply, ReplyAll, ToggleCommandPalette, ToggleFlag, ToggleRead, ToggleSidebar,
     },
@@ -222,15 +222,27 @@ impl Workspace {
                 Some(theme.icon_archive),
                 Box::new(Archive),
             ))
-            .child(button(
-                "toolbar-junk",
-                icons::FOLDER_JUNK,
-                tr("Report junk"),
-                has,
-                false,
-                Some(theme.icon_junk),
-                Box::new(MarkAsSpam),
-            ))
+            // Out of the junk folder, for what is in it.
+            .child(match selected.is_some_and(|envelope| self.is_in_junk(envelope)) {
+                true => button(
+                    "toolbar-not-junk",
+                    icons::FOLDER_INBOX,
+                    tr("Not spam"),
+                    has,
+                    false,
+                    Some(theme.icon_junk),
+                    Box::new(NotSpam),
+                ),
+                false => button(
+                    "toolbar-junk",
+                    icons::FOLDER_JUNK,
+                    tr("Report junk"),
+                    has,
+                    false,
+                    Some(theme.icon_junk),
+                    Box::new(MarkAsSpam),
+                ),
+            })
             .child(separator(theme))
             .child(button("toolbar-reply", icons::REPLY, tr("Reply"), has, false, Some(theme.icon_reply), Box::new(Reply)))
             .child(button("toolbar-reply-all", icons::REPLY_ALL, tr("Reply all"), has, false, Some(theme.icon_reply), Box::new(ReplyAll)))

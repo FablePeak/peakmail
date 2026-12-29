@@ -18,7 +18,7 @@ use crate::ui::{
 };
 use crate::ui::{Picture, pane, panes};
 use nsh_core::element::{ParentElement as _, dynamic};
-use peakmail_core::{Envelope, InboxTab, MailboxRole, MessageId};
+use peakmail_core::{Envelope, InboxTab, MailboxRole, MessageId, address};
 use peakmail_store::search::Marks;
 
 use crate::{
@@ -254,15 +254,6 @@ pub(crate) fn with_marks(
         words = words.child(piece(&text[at..]));
     }
     words
-}
-
-/// One or two letters to stand for a sender: the first of the first word and
-/// of the last.
-fn initials(name: &str) -> String {
-    let mut words = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
-    let first = words.next().and_then(|w| w.chars().next());
-    let last = words.last().and_then(|w| w.chars().next());
-    first.into_iter().chain(last).flat_map(char::to_uppercase).collect()
 }
 
 impl Workspace {
@@ -1615,7 +1606,7 @@ fn detail_row(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(letters)
                 .child(
-                    boxed_words(initials(first), px(tokens::AVATAR), 1).text_center(),
+                    boxed_words(address::initials(first), px(tokens::AVATAR), 1).text_center(),
                 )
         }))
         .child(
@@ -1766,7 +1757,7 @@ mod tests {
     #[test]
     fn a_row_wears_the_badge_of_the_first_name_it_shows() {
         let mut row = envelope("Wes Jones", "Re: The proposal");
-        assert_eq!(initials(first_sender(&row)), "WJ");
+        assert_eq!(address::initials(first_sender(&row)), "WJ");
 
         row.group = Some(peakmail_core::Group {
             ids: vec![peakmail_core::MessageId(1), peakmail_core::MessageId(2)],
@@ -1774,7 +1765,7 @@ mod tests {
             whole: 0,
             participants: vec!["Bo".into(), "Wes".into()],
         });
-        assert_eq!(initials(first_sender(&row)), "B");
+        assert_eq!(address::initials(first_sender(&row)), "B");
         assert!(senders(&row).starts_with(first_sender(&row)));
 
         // One person, one colour: as a participant's first name alone, and

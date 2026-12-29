@@ -14,6 +14,8 @@
 //! A draft begun elsewhere is an ordinary message in the Drafts folder until
 //! it is opened here, and then becomes a row with that message as its copy.
 
+use std::collections::{HashMap, HashSet};
+
 use anyhow::Result;
 use peakmail_core::{AccountId, Flags, MailboxId, MessageId, address, draft::Draft};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -43,6 +45,32 @@ pub struct DraftCopy {
     /// Which message with that id, once known. Another client may keep the id
     /// when it changes a draft, and what it wrote is not ours to remove.
     pub uid: Option<u32>,
+}
+
+/// The messages of Gmail's (`gm_msgid`) that are still being written, by the
+/// conversation they are in.
+///
+/// Gmail has a draft in All Mail as well, and says nowhere but in the Drafts
+/// folder that it is one: seen from All Mail it is a message like any other.
+/// So one with a copy in that folder is a draft wherever it is, and so is a
+/// copy that went up from here and is not in the folder's list yet, or is to
+/// come down.
+pub(crate) fn unsent(conn: &Connection) -> Result<HashMap<i64, HashSet<i64>>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT thread_id, gm_msgid FROM messages
+         WHERE mailbox_id IN (SELECT id FROM mailboxes WHERE role = 'drafts') AND gm_msgid IS NOT NULL
+         UNION
+         SELECT thread_id, gm_msgid FROM messages
+         WHERE rfc_message_id IN (SELECT copy_id FROM drafts WHERE copy_id != ''
+                                  UNION SELECT message_id FROM draft_copies_gone)
+           AND gm_msgid IS NOT NULL",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut unsent: HashMap<i64, HashSet<i64>> = HashMap::new();
+    while let Some(row) = rows.next()? {
+        unsent.entry(row.get(0)?).or_default().insert(row.get(1)?);
+    }
+    Ok(unsent)
 }
 
 impl Store {
@@ -175,16 +203,23 @@ impl Store {
         Ok(())
     }
 
-    /// The copy is off the server, so the message it was synced as goes too.
+    /// The copy is off the server, so the message it was synced as goes too,
+    /// and on Gmail the same message in All Mail.
     pub fn draft_copy_removed(&self, account: AccountId, copy: &DraftCopy) -> Result<()> {
         let mut this = self.lock();
         let tx = this.conn.transaction()?;
         tx.execute("DELETE FROM draft_copies_gone WHERE id = ?1", [copy.id])?;
         let ids: Vec<i64> = tx
             .prepare(
-                "SELECT m.id FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id
-                 WHERE m.rfc_message_id = ?2 AND m.account_id = ?1 AND b.role = 'drafts'
-                   AND (?3 IS NULL OR m.uid = ?3)",
+                "WITH filed AS (
+                     SELECT m.id, m.gm_msgid FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id
+                     WHERE m.rfc_message_id = ?2 AND m.account_id = ?1 AND b.role = 'drafts'
+                       AND (?3 IS NULL OR m.uid = ?3))
+                 SELECT id FROM filed
+                 UNION
+                 SELECT m.id FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id
+                 WHERE m.account_id = ?1 AND b.role = 'archive'
+                   AND m.gm_msgid IN (SELECT gm_msgid FROM filed)",
             )?
             .query_map(params![account.0, copy.message_id, copy.uid], |r| r.get(0))?
             .collect::<Result<_, _>>()?;

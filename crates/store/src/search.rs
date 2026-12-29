@@ -12,7 +12,7 @@
 use std::ops::Range;
 use std::sync::OnceLock;
 
-use peakmail_core::{Flags, civil_from_unix, unix_from_civil};
+use peakmail_core::{Flags, MailboxRole, civil_from_unix, unix_from_civil};
 use rusqlite::{Connection, functions::FunctionFlags, types::Value};
 
 /// A parsed search box: the free text, and everything used to narrow it.
@@ -23,7 +23,8 @@ pub struct Search {
     pub from: Vec<String>,
     pub to: Vec<String>,
     pub subject: Vec<String>,
-    /// `in:` — matched against a mailbox's name and its server path.
+    /// `in:` — matched against a mailbox's name, its server path and what it
+    /// is for.
     pub folder: Vec<String>,
     pub has_attachment: bool,
     /// `is:read` / `is:unread`.
@@ -51,6 +52,21 @@ pub const OPERATORS: &[(&str, &str)] = &[
     ("after:", "31/01/2026, or 7d"),
     ("before:", "31/01/2026, or 7d"),
 ];
+
+/// What the folders with a purpose go by, folded: a server names them in the
+/// account's language, so that Gmail's Sent is "Thư đã gửi", and the sidebar
+/// in the reader's.
+fn called(role: MailboxRole) -> &'static [&'static str] {
+    match role {
+        MailboxRole::Inbox => &["inbox", "hop thu den"],
+        MailboxRole::Sent => &["sent", "da gui", "thu da gui", "cac muc da gui"],
+        MailboxRole::Drafts => &["drafts", "nhap", "thu nhap"],
+        MailboxRole::Archive => &["archive", "all mail", "luu tru", "tat ca thu"],
+        MailboxRole::Trash => &["trash", "deleted", "bin", "thung rac", "da xoa", "cac muc da xoa"],
+        MailboxRole::Junk => &["junk", "spam", "thu rac"],
+        MailboxRole::Other => &[],
+    }
+}
 
 /// How far the reader's clock is from UTC at a moment, in seconds east.
 static LOCAL: OnceLock<fn(i64) -> i64> = OnceLock::new();
@@ -175,12 +191,14 @@ impl Search {
         (marks != Marks::default()).then_some(marks)
     }
 
-    /// Whether a folder, by its name and server path, is one `in:` asked for.
-    /// Compared as shown, which is what gets typed.
-    pub fn covers_folder(&self, name: &str, path: &str) -> bool {
+    /// Whether a folder, by its name, server path and what it is for, is one
+    /// `in:` asked for. Compared as shown, which is what gets typed.
+    pub fn covers_folder(&self, name: &str, path: &str, role: MailboxRole) -> bool {
         use peakmail_core::folder_name::decode;
         let (name, path) = (fold(&decode(name)), fold(&decode(path)));
-        self.folder.iter().map(|asked| fold(asked)).all(|asked| name.contains(&asked) || path.contains(&asked))
+        self.folder.iter().map(|asked| fold(asked)).all(|asked| {
+            name.contains(&asked) || path.contains(&asked) || called(role).iter().any(|name| name.starts_with(&asked))
+        })
     }
 
     /// The `AND …` clauses the other operators add, pushing their values onto
@@ -728,6 +746,23 @@ mod tests {
         let sql = parse("from:ana to:bo subject:roof in:work after:2026-01-01 before:2026-02-01")
             .clauses(&mut params);
         assert_eq!(sql.matches('?').count(), params.len());
+    }
+
+    #[test]
+    fn a_folder_is_found_by_what_it_is_for_in_any_language() {
+        let covers = |typed: &str, path: &str, role| parse(typed).covers_folder(path, path, role);
+        let sent = "[Gmail]/Th&AbA- &AREA4w- g&Hu0-i";
+        for typed in ["in:sent", "in:SENT", "in:\"đã gửi\"", "in:\"thu da gui\"", "in:\"các mục đã gửi\""] {
+            assert!(covers(typed, sent, MailboxRole::Sent), "{typed}");
+            assert!(!covers(typed, "[Gmail]/Th&APk-ng r&AOE-c", MailboxRole::Trash), "{typed}");
+        }
+        assert!(covers("in:trash", "[Gmail]/Th&APk-ng r&AOE-c", MailboxRole::Trash));
+        assert!(covers("in:spam", "Junk Email", MailboxRole::Junk));
+        assert!(covers("in:\"thư rác\"", "Junk Email", MailboxRole::Junk));
+        assert!(covers("in:drafts", "[Gmail]/Th&AbA- nh&AOE-p", MailboxRole::Drafts));
+        assert!(covers("in:work", "Clients/Work", MailboxRole::Other));
+        assert!(!covers("in:sent", "Clients/Work", MailboxRole::Other));
+        assert!(!covers("in:mail", "INBOX", MailboxRole::Archive), "a part of a name, only of its own");
     }
 
     #[test]

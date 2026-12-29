@@ -149,6 +149,7 @@ impl TextArea {
 
         let mut field = element::input()
             .multiline(true)
+            .auto_correct(!is_vietnamese(&self.content))
             .default_value(self.content.to_string())
             .placeholder(self.placeholder.to_string())
             .placeholder_color(colors.placeholder)
@@ -214,6 +215,15 @@ impl TextArea {
     }
 }
 
+/// Whether a text has letters that only Vietnamese is written with.
+///
+/// Windows checks the spelling by the keyboard's language, and Vietnamese is
+/// typed on an English one, through an input method: every word of it would be
+/// underlined.
+fn is_vietnamese(text: &str) -> bool {
+    text.chars().any(|c| matches!(c, 'ơ' | 'Ơ' | 'ư' | 'Ư' | '\u{1ea0}'..='\u{1ef9}'))
+}
+
 impl Embed for TextArea {
     fn embed(&self) -> AnyElement {
         crate::ui::hearing(|| self.field())
@@ -223,5 +233,20 @@ impl Embed for TextArea {
 impl Focusable for TextArea {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_vietnamese;
+
+    #[test]
+    fn vietnamese_is_told_by_letters_no_other_language_has() {
+        for text in ["Chào anh, tôi gửi lại báo cáo.", "Cảm ơn", "ƯU TIÊN"] {
+            assert!(is_vietnamese(text), "{text}");
+        }
+        for text in ["", "Thanks, see you at 9.", "Voilà, ça a été déjà vu", "Đorđe är från Malmö, să vii"] {
+            assert!(!is_vietnamese(text), "{text}");
+        }
     }
 }

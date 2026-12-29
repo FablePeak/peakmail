@@ -355,14 +355,15 @@ pub fn reply(original: Original<'_>, me: &Address, kind: ReplyKind, quoted_body:
     cc.retain(|a| !same_address(a, me));
 
     // Replying to your own sent message has nobody left in `to`; the original
-    // recipients are the right audience.
+    // recipients are the right audience, and whoever was copied still is.
     if to.is_empty() {
-        to = match kind {
-            ReplyKind::All => std::mem::take(&mut cc),
-            ReplyKind::Sender => original.to.to_vec(),
-        };
+        to = original.to.to_vec();
         dedupe(&mut to, &[]);
         to.retain(|a| !same_address(a, me));
+        cc.retain(|copied| !to.iter().any(|a| same_address(a, copied)));
+        if to.is_empty() {
+            to = std::mem::take(&mut cc);
+        }
     }
     // A note to oneself has no other audience, and is answered to oneself.
     if to.is_empty() && same_address(&envelope.from, me) {
@@ -1098,6 +1099,24 @@ mod tests {
         // And the plain reply, which has no copies to fall back on.
         let draft = reply(original, &me(), ReplyKind::Sender, "");
         assert_eq!(draft.to, vec![addr("Ana", "ana@example.com")]);
+    }
+
+    #[test]
+    fn reply_all_to_my_own_message_keeps_copies_as_copies() {
+        let envelope = envelope(me(), "Launch");
+        let to = vec![addr("Ana", "ana@example.com"), me()];
+        let cc = vec![addr("Bo", "bo@example.com"), addr("Ana", "ANA@example.com")];
+        let original = Original { to: &to, cc: &cc, ..from_message(&envelope, "abc@x") };
+
+        let draft = reply(original, &me(), ReplyKind::All, "");
+        assert_eq!(draft.to, vec![addr("Ana", "ana@example.com")]);
+        assert_eq!(draft.cc, vec![addr("Bo", "bo@example.com")]);
+        assert!(reply(original, &me(), ReplyKind::Sender, "").cc.is_empty());
+
+        // Sent to nobody but as a copy.
+        let original = Original { to: &[], cc: &cc[..1], ..from_message(&envelope, "abc@x") };
+        let draft = reply(original, &me(), ReplyKind::All, "");
+        assert_eq!((draft.to, draft.cc), (vec![addr("Bo", "bo@example.com")], vec![]));
     }
 
     #[test]

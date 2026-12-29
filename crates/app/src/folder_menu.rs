@@ -173,10 +173,7 @@ impl Workspace {
     ) -> Option<(Vec<AnyElement>, f32)> {
         let selected = self.selected_envelope()?;
         let one = !self.is_multi_select();
-        let in_junk = self
-            .mailboxes
-            .iter()
-            .any(|m| m.id == selected.mailbox_id && m.role == MailboxRole::Junk);
+        let in_junk = self.is_in_junk(selected);
         let flagged = selected.flags.is_flagged();
         let unread = selected.any_unread();
 

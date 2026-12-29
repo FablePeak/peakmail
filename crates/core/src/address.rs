@@ -74,21 +74,9 @@ impl Address {
         }
     }
 
-    /// One or two letters for the avatar chip in the list.
+    /// One or two letters for the avatar chip beside a message.
     pub fn initials(&self) -> String {
-        let source = if self.name.is_empty() { self.short() } else { &self.name };
-        let mut words = source
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| !w.is_empty());
-
-        let first = words.next().and_then(|w| w.chars().next());
-        let second = words.next().and_then(|w| w.chars().next());
-
-        match (first, second) {
-            (Some(a), Some(b)) => format!("{}{}", a.to_uppercase(), b.to_uppercase()),
-            (Some(a), None) => a.to_uppercase().to_string(),
-            _ => "?".into(),
-        }
+        initials(self.short())
     }
 
     /// Stable hash of the address, used to pick an avatar color. Deliberately
@@ -102,6 +90,21 @@ impl Address {
         }
         hash
     }
+}
+
+/// One or two letters to stand for a sender: the first of the first word and
+/// of the last. Of an address given for a name, what is before the `@`: the
+/// rest says who carries the mail.
+pub fn initials(name: &str) -> String {
+    let name = match name.split_once('@') {
+        Some((local, domain)) if !local.is_empty() && !domain.contains(char::is_whitespace) => local,
+        _ => name,
+    };
+    let mut words = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
+    let first = words.next().and_then(|w| w.chars().next());
+    let last = words.next_back().and_then(|w| w.chars().next());
+    let letters: String = first.into_iter().chain(last).flat_map(char::to_uppercase).collect();
+    if letters.is_empty() { "?".into() } else { letters }
 }
 
 impl std::fmt::Display for Address {
@@ -221,6 +224,10 @@ mod tests {
         assert_eq!(Address::new("Ana Ruiz", "a@b.com").initials(), "AR");
         assert_eq!(Address::new("Ana", "a@b.com").initials(), "A");
         assert_eq!(Address::bare("ana@b.com").initials(), "A");
+        assert_eq!(Address::new("Đặng Thu Hà", "a@b.com").initials(), "ĐH", "the first and the last");
+        assert_eq!(Address::new("ana.ruiz@gmail.com", "ana.ruiz@gmail.com").initials(), "AR", "not the C of .com");
+        assert_eq!(Address::new("Ana @ Acme Inc", "a@b.com").initials(), "AI", "a name with an at sign in it");
+        assert_eq!(Address::new("***", "a@b.com").initials(), "?");
     }
 
     #[test]

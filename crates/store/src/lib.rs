@@ -1163,26 +1163,33 @@ impl Store {
         let mut stmt = this.conn.prepare_cached(
             "SELECT m.id, m.account_id, m.mailbox_id, m.thread_id, m.from_name, m.from_addr,
                     m.subject, m.date_ts, m.snippet, m.flags, m.has_attachments, m.size,
-                    m.rfc_message_id, b.role
+                    m.rfc_message_id, b.role, m.gm_msgid
              FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id
              WHERE m.thread_id = ?1 ORDER BY m.date_ts ASC, m.id ASC",
         )?;
-        let rows = stmt.query_map([open.thread_id.0], |r| {
-            Ok((read_envelope(r)?, r.get::<_, String>(12)?, r.get::<_, String>(13)?))
-        })?;
+        let unsent = drafts::unsent(&this.conn)?.remove(&open.thread_id.0).unwrap_or_default();
+        let rows = stmt
+            .query_map([open.thread_id.0], |r| {
+                let envelope = read_envelope(r)?;
+                let role = MailboxRole::from_stored(r.get_ref(13)?.as_str()?);
+                let draft = envelope.flags.is_draft()
+                    || role == MailboxRole::Drafts
+                    || r.get::<_, Option<i64>>(14)?.is_some_and(|id| unsent.contains(&id));
+                Ok((envelope, r.get::<_, String>(12)?, role, draft))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let opened_draft = open.flags.is_draft() || rows.iter().any(|(e, _, _, draft)| *draft && e.id == open.id);
 
         let mut thread: Vec<Envelope> = Vec::new();
         // Where each message is in `thread`, and how good a copy that is.
         let mut kept = HashMap::new();
-        for row in rows {
-            let (envelope, message_id, role) = row?;
+        for (envelope, message_id, role, draft) in rows {
             // An answer that is still being written is not part of what was
             // said, unless it is what was opened.
-            if envelope.flags.is_draft() && !open.flags.is_draft() {
+            if draft && !opened_draft {
                 continue;
             }
             // Nor is what was thrown away, seen from anywhere else.
-            let role = MailboxRole::from_stored(&role);
             if matches!(role, MailboxRole::Trash | MailboxRole::Junk) && envelope.mailbox_id != open.mailbox_id {
                 continue;
             }
@@ -2593,7 +2600,7 @@ fn search_rows(conn: &Connection, scope: Scope, text: &str, limit: usize) -> Res
             MailboxRole::Other => 3,
             role => role.sort_key(),
         };
-        let asked = search.covers_folder(&row.get::<_, String>(2)?, &row.get::<_, String>(3)?);
+        let asked = search.covers_folder(&row.get::<_, String>(2)?, &row.get::<_, String>(3)?, role);
         folders.insert(row.get::<_, i64>(0)?, (row.get::<_, i64>(1)?, rank, asked));
     }
 

@@ -619,6 +619,8 @@ pub struct Workspace {
     /// The search waiting to see whether another letter follows.
     search_pause: Option<Task<()>>,
     body_task: Option<Task<()>>,
+    /// See [`Self::follow_open_thread`].
+    thread_task: Option<Task<()>>,
     /// What `body_task` is loading: the message, and whether as a thread.
     ///
     /// A click selects and then opens, and both ask for the same message.
@@ -878,6 +880,7 @@ impl Workspace {
             reload_task: None,
             search_pause: None,
             body_task: None,
+            thread_task: None,
             loading: None,
             overstay_task: None,
             sync_task: None,
@@ -1909,12 +1912,41 @@ impl Workspace {
             return;
         }
         if already_open && showing_thread && !self.thread.is_empty() {
+            if why == Showing::Landed {
+                self.follow_open_thread(envelope, cx);
+            }
             return;
         }
         if self.loading == Some((envelope.id, showing_thread)) {
             return;
         }
+        self.load_open_message(envelope, showing_thread, cx);
+    }
 
+    /// Reads the open conversation again if it is not made of the messages it
+    /// was: an answer has come or gone since, here or somewhere else.
+    fn follow_open_thread(&mut self, envelope: Envelope, cx: &mut Context<Self>) {
+        let store = self.store.clone();
+        let shown: Vec<MessageId> = self.thread.iter().map(|m| m.envelope.id).collect();
+        self.thread_task = Some(cx.spawn(async move |this, cx| {
+            let asked = envelope.clone();
+            let now = cx.background_executor().spawn(async move { store.thread(&asked) }).await;
+            let Ok(now) = now else { return };
+            // None is one that is on its way to another folder.
+            if now.is_empty() || now.iter().map(|e| e.id).eq(shown.iter().copied()) {
+                return;
+            }
+            this.update(cx, |this, cx| {
+                let open = this.open.as_ref().is_some_and(|open| open.envelope.id == envelope.id);
+                if open && this.loading.is_none() && this.selected_envelope().map(|e| e.id) == Some(envelope.id) {
+                    this.load_open_message(envelope, true, cx);
+                }
+            })
+            .ok();
+        }));
+    }
+
+    fn load_open_message(&mut self, envelope: Envelope, showing_thread: bool, cx: &mut Context<Self>) {
         let store = self.store.clone();
         let thread_view = showing_thread;
         let source = self.body_source;
@@ -2670,6 +2702,11 @@ impl Workspace {
             }
             None => self.say(trf("No {role} folder for that account", &[("role", &role.as_str())]), cx),
         }
+    }
+
+    /// Whether a message is filed as spam, and can only be said not to be.
+    pub(crate) fn is_in_junk(&self, envelope: &Envelope) -> bool {
+        self.mailboxes.iter().any(|m| m.id == envelope.mailbox_id && m.role == MailboxRole::Junk)
     }
 
     fn archive(&mut self, _: &Archive, _: &mut Window, cx: &mut Context<Self>) {
@@ -6923,7 +6960,7 @@ fn scope_holds(scope: Scope, search: Option<&Search>, mailboxes: &[Mailbox], mai
             m.id == mailbox
                 && match search.folder.is_empty() {
                     true => !matches!(m.role, MailboxRole::Trash | MailboxRole::Junk),
-                    false => search.covers_folder(&m.name, &m.path),
+                    false => search.covers_folder(&m.name, &m.path, m.role),
                 }
         }),
         (scope, _) => scope_lists(scope, mailboxes, mailbox),
