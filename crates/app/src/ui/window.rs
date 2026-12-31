@@ -624,6 +624,9 @@ fn open(id: WindowId, spec: WindowSpec, changed: Signal<u64>) {
         attributes.title_bar = Some(bar);
     }
     attributes.close_on_press = Some(false);
+    // A run of a wheel's notches is one motion, rather than one that starts
+    // again with each. The long lists move themselves: see `list_bar`.
+    attributes.smooth_wheel = Some(true);
     attributes.resizable = spec.fixed.then_some(false);
     attributes.minimizable = spec.fixed.then_some(false);
     attributes.maximizable = spec.fixed.then_some(false);

@@ -613,9 +613,12 @@ fn run(start: Start, cx: &mut App) {
             loop {
                 let pressed = nsh_core::element::next_notification_press().await;
                 let _ = cx.update(|cx| mailbox.update(cx, |_, window, _| window.activate_window()));
-                match notify::pressed(&pressed) {
+                match notify::pressed(&pressed.id) {
                     notify::Opens::Message(message) => {
-                        workspace.update(cx, |workspace, cx| workspace.open_notified(&message, cx));
+                        workspace.update(cx, |workspace, cx| match notify::is_reply(&pressed) {
+                            true => workspace.reply_to_notified(&message, cx),
+                            false => workspace.open_notified(&message, cx),
+                        });
                     }
                     notify::Opens::Updates => {
                         let _ = cx.update(|cx| {

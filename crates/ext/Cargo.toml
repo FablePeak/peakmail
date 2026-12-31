@@ -26,7 +26,6 @@ wasmtime = { version = "48", default-features = false, features = [
     "component-model",
     "runtime",
     "std",
-    "addr2line",
 ] }
 wasmtime-wasi = { version = "48.0.2", default-features = false, features = ["p2"] }
 

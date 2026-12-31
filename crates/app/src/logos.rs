@@ -106,13 +106,7 @@ impl Workspace {
         }
         let logo = self.logos.of(&company(&envelope.from.domain()?)?);
         if !self.logos.waiting.borrow().is_empty() && !self.logos.coming.replace(true) {
-            // Beside the mailbox, like everything else that belongs to it.
-            let folder = self
-                .store
-                .path()
-                .and_then(Path::parent)
-                .map_or_else(peakmail_core::paths::data_dir, Path::to_path_buf)
-                .join("logos");
+            let folder = self.logo_folder();
             cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(PAUSE).await;
@@ -156,6 +150,25 @@ impl Workspace {
         logo
     }
 
+    /// Beside the mailbox, like everything else that belongs to it.
+    fn logo_folder(&self) -> PathBuf {
+        self.store
+            .path()
+            .and_then(Path::parent)
+            .map_or_else(peakmail_core::paths::data_dir, Path::to_path_buf)
+            .join("logos")
+    }
+
+    /// The file of a sender's logo, for a notification. Only one that is here:
+    /// a notification does not wait for a company to answer.
+    pub(crate) fn logo_file(&self, addr: &str) -> Option<PathBuf> {
+        if !self.settings.sender_logos || self.settings.demo {
+            return None;
+        }
+        let (_, domain) = addr.rsplit_once('@')?;
+        kept_file(&self.logo_folder(), &company(&domain.to_ascii_lowercase())?)
+    }
+
     pub(crate) fn toggle_sender_logos(&mut self, cx: &mut Context<Self>) {
         self.settings.sender_logos = !self.settings.sender_logos;
         self.logos.revision += 1;
@@ -169,10 +182,22 @@ pub fn round(logo: &Picture, size: f32) -> crate::ui::Img {
     crate::ui::img(logo.source()).size(px(size)).flex_shrink_0()
 }
 
+/// Where the logo of a company is kept.
+fn file_of(folder: &Path, company: &str) -> PathBuf {
+    // With something before it: `con.com` is no name for a file on Windows.
+    folder.join(format!("_{company}.png"))
+}
+
+/// The file with the logo of a company, if it is here. An empty one says that
+/// the company has none.
+fn kept_file(folder: &Path, company: &str) -> Option<PathBuf> {
+    let file = file_of(folder, company);
+    std::fs::metadata(&file).is_ok_and(|m| m.is_file() && m.len() > 0).then_some(file)
+}
+
 /// From the disk if it is there and not too old, else from its owner.
 async fn look_up(folder: &Path, company: &str) -> Known {
-    // With something before it: `con.com` is no name for a file on Windows.
-    let file: PathBuf = folder.join(format!("_{company}.png"));
+    let file = file_of(folder, company);
     let known = |bytes: Vec<u8>| match bytes.is_empty() {
         true => Known::Nothing,
         false => Known::Logo(Arc::new(Picture::new(ImageFormat::Png, &bytes))),

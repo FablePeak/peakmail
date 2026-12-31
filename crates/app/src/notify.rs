@@ -10,6 +10,8 @@
 //! is *filed* into are not the folder it arrives in, and a first sync of two
 //! thousand messages must not become two thousand banners.
 
+use std::path::PathBuf;
+
 use peakmail_core::MessageId;
 use peakmail_net::Arrival;
 
@@ -22,6 +24,8 @@ pub struct Banner {
     pub title: String,
     pub body: String,
     pub opens: Opens,
+    /// The address it is from, when it is from one: whose logo goes with it.
+    pub sender: Option<String>,
 }
 
 /// What pressing a notification leads to, besides PeakMail itself.
@@ -60,6 +64,7 @@ pub fn banners(arrived: &[Arrival], total: usize) -> Vec<Banner> {
             title: crate::i18n::trf("{total} new messages", &[("total", &total)]),
             body: summarize_senders(arrived),
             opens: Opens::Mailbox,
+            sender: None,
         }];
     }
 
@@ -76,6 +81,7 @@ pub fn banners(arrived: &[Arrival], total: usize) -> Vec<Banner> {
                 date: arrival.date,
                 rfc_message_id: arrival.rfc_message_id.clone(),
             }),
+            sender: Some(arrival.from_addr.clone()),
         })
         .collect()
 }
@@ -107,8 +113,11 @@ fn summarize_senders(arrived: &[Arrival]) -> String {
 /// delivered — permission withheld, an unbundled build, a system that has
 /// notifications off — is not something to interrupt someone about a second
 /// time, and the mail is in the list either way.
+///
+/// `logo` finds the file of a sender's logo, from their address. Only Windows
+/// shows one so far.
 #[cfg(target_os = "macos")]
-pub fn post(banners: &[Banner]) {
+pub fn post(banners: &[Banner], _logo: impl Fn(&str) -> Option<PathBuf>) {
     use objc2_foundation::NSString;
     use objc2_user_notifications::{
         UNAuthorizationOptions, UNMutableNotificationContent, UNNotificationRequest,
@@ -173,7 +182,7 @@ fn bundled() -> bool {
 /// Posts the banners through the desktop's notification service, which GNOME,
 /// KDE and the rest all answer to. Silent about failing, as on the Mac.
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-pub fn post(banners: &[Banner]) {
+pub fn post(banners: &[Banner], _logo: impl Fn(&str) -> Option<PathBuf>) {
     if banners.is_empty() {
         return;
     }
@@ -236,23 +245,22 @@ fn escape_markup(text: &str) -> String {
 /// Also while PeakMail is in front. They were held back then, as the Mac does,
 /// and that was taken for notifications that did not work.
 #[cfg(windows)]
-pub fn post(banners: &[Banner]) {
+pub fn post(banners: &[Banner], logo: impl Fn(&str) -> Option<PathBuf>) {
     use std::sync::atomic::{AtomicU32, Ordering};
     static POSTED: AtomicU32 = AtomicU32::new(0);
 
     if banners.is_empty() {
         return;
     }
-    let banners = banners.to_vec();
+    let banners: Vec<(Banner, Option<PathBuf>)> =
+        banners.iter().map(|b| (b.clone(), b.sender.as_deref().and_then(&logo))).collect();
     crate::ui::spawn_local(async move {
-        for banner in banners {
+        for (banner, logo) in banners {
             // One with the name of another takes its place, so each has its
             // own: this run, and how many it has shown.
             let nth = POSTED.fetch_add(1, Ordering::Relaxed);
             let id = pressed_id(&banner.opens, std::process::id(), nth);
-            let shown = nsh_core::element::show_notification(
-                nsh_core::notifications::Notification::new(id, banner.title, banner.body),
-            );
+            let shown = nsh_core::element::show_notification(notification(id, banner, logo));
             if !shown.await {
                 log::debug!("Windows did not show a notification");
             }
@@ -261,8 +269,39 @@ pub fn post(banners: &[Banner]) {
     .detach();
 }
 
-/// What a notification is called, which is all that comes back when it is
-/// pressed. So it says what to open.
+/// One banner as Windows is given it.
+///
+/// Pressing a button brings PeakMail to the front, whatever the button says.
+/// So the one there is leads somewhere: "Mark as read" would put a window in
+/// front of somebody who asked not to be bothered.
+#[cfg(windows)]
+fn notification(
+    id: String,
+    banner: Banner,
+    logo: Option<PathBuf>,
+) -> nsh_core::notifications::Notification {
+    let mut shown = nsh_core::notifications::Notification::new(id, banner.title, banner.body);
+    if let Some(logo) = logo {
+        shown = shown.icon(logo.to_string_lossy().into_owned());
+    }
+    match banner.opens {
+        Opens::Message(_) => shown.action(REPLY, crate::i18n::tr("Reply")),
+        Opens::Mailbox | Opens::Updates => shown,
+    }
+}
+
+/// What the button that answers a message is called when it is pressed.
+#[cfg(windows)]
+const REPLY: &str = "reply";
+
+/// Whether what was pressed is the button that answers the message.
+#[cfg(windows)]
+pub fn is_reply(press: &nsh_core::notifications::NotificationPress) -> bool {
+    press.action.as_deref() == Some(REPLY)
+}
+
+/// What a notification is called, which comes back when it is pressed. So it
+/// says what to open.
 #[cfg(windows)]
 fn pressed_id(opens: &Opens, run: u32, nth: u32) -> String {
     match opens {
@@ -299,6 +338,7 @@ mod tests {
         Arrival {
             account: "Work".into(),
             from: from.into(),
+            from_addr: "ana@example.com".into(),
             subject: subject.into(),
             message: MessageId(7),
             date: -5,
@@ -318,6 +358,33 @@ mod tests {
         assert_eq!(pressed("something else"), Opens::Mailbox);
         assert_eq!(pressed("mail-x-1-2"), Opens::Mailbox);
         assert_eq!(pressed("mail-7-1-2"), Opens::Mailbox, "from before it said which message");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_a_message_can_be_answered_from_its_notification() {
+        let shown = |banner: &Banner| notification("mail-1".into(), banner.clone(), None);
+        let one = banners(&[arrival("Ana", "One")], 1);
+        let buttons: Vec<_> = shown(&one[0]).actions.into_iter().map(|a| a.id).collect();
+        assert_eq!(buttons, [REPLY]);
+        assert!(shown(&banners(&[arrival("Ana", "One")], 40)[0]).actions.is_empty());
+
+        let press = |action: Option<&str>| {
+            nsh_core::notifications::NotificationPress::new("mail-1", action.map(str::to_owned))
+        };
+        assert!(is_reply(&press(Some(REPLY))));
+        assert!(!is_reply(&press(None)), "the notification itself opens the message");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_sender_with_a_logo_is_shown_with_it() {
+        let one = banners(&[arrival("Ana", "One")], 1);
+        assert_eq!(one[0].sender.as_deref(), Some("ana@example.com"));
+        let logo = PathBuf::from(r"C:\logos\_example.com.png");
+        let shown = notification("mail-1".into(), one[0].clone(), Some(logo));
+        assert_eq!(&*shown.icon.expect("a logo").uri, r"C:\logos\_example.com.png");
+        assert!(notification("mail-1".into(), one[0].clone(), None).icon.is_none());
     }
 
     #[test]
@@ -389,7 +456,12 @@ mod tests {
         if std::env::var_os("PEAKMAIL_TEST_NOTIFY").is_none() {
             return;
         }
-        let banner = Banner { title: "Ana Ruiz".into(), body: "Q&A <tomorrow>".into(), opens: Opens::Mailbox };
+        let banner = Banner {
+            title: "Ana Ruiz".into(),
+            body: "Q&A <tomorrow>".into(),
+            opens: Opens::Mailbox,
+            sender: None,
+        };
         smol::block_on(post_over_dbus(&[banner])).expect("the notification service answered");
     }
 }

@@ -47,6 +47,8 @@ pub struct TextInput {
     content: SharedString,
     placeholder: SharedString,
     masked: bool,
+    /// Whether it is written in rather than filled in: its spelling is checked.
+    prose: bool,
     /// The caret's place, in UTF-16 units, as the field last reported it.
     selection: (u32, u32),
     /// Typed, and not yet in `content`: the app hears of it when it is free,
@@ -67,6 +69,7 @@ impl TextInput {
             content: SharedString::default(),
             placeholder: placeholder.into(),
             masked: false,
+            prose: false,
             selection: (0, 0),
             typed: Rc::default(),
             this: cx.weak_entity(),
@@ -76,6 +79,11 @@ impl TextInput {
     /// A field whose content is drawn as bullets, for passwords and tokens.
     pub fn masked(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
         Self { masked: true, ..Self::new(placeholder, cx) }
+    }
+
+    /// A field for words, such as a subject, with its misspellings underlined.
+    pub fn prose(self) -> Self {
+        Self { prose: true, ..self }
     }
 
     pub fn text(&self) -> &str {
@@ -133,8 +141,9 @@ impl TextInput {
             .selection_color(colors.selection)
             .masked(self.masked)
             // Addresses, server names, passwords and searches: nothing here
-            // is prose for the system to correct.
+            // is for the system to correct, and only prose is for it to check.
             .auto_correct(false)
+            .spell_check(self.prose && !crate::text_area::is_vietnamese(&self.content))
             .element_ref(&self.focus_handle.element())
             .w_full()
             .min_w_0()

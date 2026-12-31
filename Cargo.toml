@@ -29,11 +29,13 @@ serde_json = "1"
 toml = "0.9"
 smol = "2"
 futures = "0.3"
-log = "0.4"
+# The engine extensions run in can write out everything it compiles, at a level
+# below any PeakMail uses: a release leaves the code for that out.
+log = { version = "0.4", features = ["release_max_level_debug"] }
 env_logger = "0.11"
 
 # Ship it optimized, and small enough to download. Most of the program is not
-# what anybody waits for: built for size it is 36 MB instead of 51. What a
+# what anybody waits for: built for size it is 35 MB instead of 51. What a
 # search, a scroll or a picture does wait for is named below and built for
 # speed.
 #
@@ -58,8 +60,6 @@ opt-level = 3
 [profile.release.package.nsh-engine]
 opt-level = 3
 [profile.release.package.taffy]
-opt-level = 3
-[profile.release.package.harfrust]
 opt-level = 3
 [profile.release.package.zlib-rs]
 opt-level = 3
@@ -91,6 +91,80 @@ opt-level = "z"
 [profile.release.package.wasmtime-internal-cranelift]
 opt-level = "z"
 [profile.release.package.wasmtime-wasi]
+opt-level = "z"
+[profile.release.package.wasmtime-wasi-io]
+opt-level = "z"
+[profile.release.package.wasmtime-internal-core]
+opt-level = "z"
+[profile.release.package.wasmtime-internal-unwinder]
+opt-level = "z"
+[profile.release.package.wasm-encoder]
+opt-level = "z"
+[profile.release.package.cranelift-entity]
+opt-level = "z"
+[profile.release.package.cranelift-bforest]
+opt-level = "z"
+[profile.release.package.cranelift-native]
+opt-level = "z"
+[profile.release.package.pulley-interpreter]
+opt-level = "z"
+[profile.release.package.object]
+opt-level = "z"
+[profile.release.package.gimli]
+opt-level = "z"
+[profile.release.package.peakmail-ext]
+opt-level = "z"
+
+# What reads a drawing in a message or a logo, letters in it included. Filling
+# it in is tiny-skia's, which is not here.
+[profile.release.package.usvg]
+opt-level = "z"
+[profile.release.package.resvg]
+opt-level = "z"
+[profile.release.package.harfrust]
+opt-level = "z"
+[profile.release.package.roxmltree]
+opt-level = "z"
+[profile.release.package.simplecss]
+opt-level = "z"
+[profile.release.package.svgtypes]
+opt-level = "z"
+
+# What is needed once, or hardly ever: the settings, an update, a font from the
+# web, the filter for what is logged.
+[profile.release.package.toml]
+opt-level = "z"
+[profile.release.package.toml_parser]
+opt-level = "z"
+[profile.release.package.winnow]
+opt-level = "z"
+[profile.release.package.nsh-updater]
+opt-level = "z"
+[profile.release.package.nsh-package]
+opt-level = "z"
+[profile.release.package.zip]
+opt-level = "z"
+[profile.release.package.tar]
+opt-level = "z"
+[profile.release.package.zstd]
+opt-level = "z"
+[profile.release.package.zstd-safe]
+opt-level = "z"
+[profile.release.package.wuff]
+opt-level = "z"
+[profile.release.package.brotli-decompressor]
+opt-level = "z"
+[profile.release.package.env_filter]
+opt-level = "z"
+[profile.release.package.regex]
+opt-level = "z"
+[profile.release.package.regex-automata]
+opt-level = "z"
+[profile.release.package.regex-syntax]
+opt-level = "z"
+[profile.release.package.aho-corasick]
+opt-level = "z"
+[profile.release.package.nsh-base]
 opt-level = "z"
 
 # Dependencies are optimized even in dev builds, so the debug build of the app

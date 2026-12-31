@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 
 use std::ops::{Deref, DerefMut};
+use std::pin::Pin;
 use std::rc::{Rc, Weak};
 
 use nsh_core::element::{Owner, Signal, signal};
@@ -169,6 +170,9 @@ pub(super) fn install() {
 /// Runs a future on the UI thread.
 pub fn spawn_local<R: 'static>(future: impl Future<Output = R> + 'static) -> Task<R> {
     let sender = PUMP.with(|pump| pump.borrow().clone()).expect("the UI is running");
+    // Boxed, or the code that runs a task is built again for each of the
+    // hundred places that start one. The same goes for those in the background.
+    let future: Pin<Box<dyn Future<Output = R>>> = Box::pin(future);
     let (runnable, task) = async_task::spawn_local(future, move |runnable| {
         // Only fails once the app is going away.
         let _ = sender.try_send(Woken::new(runnable));
@@ -537,6 +541,7 @@ impl BackgroundExecutor {
         &self,
         future: impl Future<Output = R> + Send + 'static,
     ) -> Task<R> {
+        let future: Pin<Box<dyn Future<Output = R> + Send>> = Box::pin(future);
         smol::unblock(move || smol::block_on(future))
     }
 

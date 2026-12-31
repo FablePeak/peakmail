@@ -48,6 +48,7 @@ use crate::{
     manifest::Manifest,
     registry::Installed,
     services::Services,
+    wasi,
 };
 
 /// How often the epoch advances.
@@ -174,7 +175,7 @@ impl Engine {
 
         let mut linker: Linker<HostState> = Linker::new(&self.engine);
         // Linked first and linked empty. See `HostState::wasi`.
-        wt(wasmtime_wasi::p2::add_to_linker_sync(&mut linker)).context("linking wasi")?;
+        wt(wasi::link(&mut linker, &component)).context("linking wasi")?;
         wt(bindings::Extension::add_to_linker::<HostState, HasSelf<HostState>>(
             &mut linker,
             |state| state,

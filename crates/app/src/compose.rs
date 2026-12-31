@@ -297,7 +297,7 @@ impl Composer {
             field
         });
         let subject = cx.new(|cx| {
-            let mut input = TextInput::new(tr("Subject"), cx);
+            let mut input = TextInput::new(tr("Subject"), cx).prose();
             input.set_content(draft.subject.clone(), cx);
             input
         });
@@ -2399,7 +2399,36 @@ impl Workspace {
             let html = quotable_html(open.source, &body);
             return then(self, envelope, body, html, cx);
         }
+        self.with_stored_message(envelope, cx, then);
+    }
 
+    /// Opens a reply to a message that need not be on screen.
+    #[cfg(windows)]
+    pub(crate) fn reply_to_envelope(
+        &mut self,
+        envelope: peakmail_core::Envelope,
+        kind: ReplyKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_stored_message(envelope, cx, move |this, envelope, body, html, cx| {
+            this.reply_to_message(envelope, body, html, kind, cx);
+        });
+    }
+
+    /// Hands over a message with its body, and its HTML to quote, from the
+    /// store.
+    fn with_stored_message(
+        &mut self,
+        envelope: peakmail_core::Envelope,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(
+            &mut Self,
+            peakmail_core::Envelope,
+            peakmail_core::Body,
+            Option<String>,
+            &mut Context<Self>,
+        ) + 'static,
+    ) {
         let store = self.store.clone();
         let source = self.body_source;
         cx.spawn(async move |this, cx| {

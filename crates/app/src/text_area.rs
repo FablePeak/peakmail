@@ -149,7 +149,12 @@ impl TextArea {
 
         let mut field = element::input()
             .multiline(true)
-            .auto_correct(!is_vietnamese(&self.content))
+            // Underlined and left as typed. Windows also puts other words in
+            // place of what it takes for a mistake, and goes by the keyboard's
+            // language: Vietnamese has mistakes in it for as long as none of
+            // its own letters are written.
+            .spell_check(!is_vietnamese(&self.content))
+            .auto_correct(cfg!(target_os = "macos") && !is_vietnamese(&self.content))
             .default_value(self.content.to_string())
             .placeholder(self.placeholder.to_string())
             .placeholder_color(colors.placeholder)
@@ -220,7 +225,7 @@ impl TextArea {
 /// Windows checks the spelling by the keyboard's language, and Vietnamese is
 /// typed on an English one, through an input method: every word of it would be
 /// underlined.
-fn is_vietnamese(text: &str) -> bool {
+pub(crate) fn is_vietnamese(text: &str) -> bool {
     text.chars().any(|c| matches!(c, 'ơ' | 'Ơ' | 'ư' | 'Ư' | '\u{1ea0}'..='\u{1ef9}'))
 }
 

@@ -121,6 +121,8 @@ pub struct Arrival {
     pub account: String,
     /// The sender's name, or their address when they gave no name.
     pub from: String,
+    /// Their address, whether or not they gave a name.
+    pub from_addr: String,
     pub subject: String,
     /// The message itself, for pressing the notification to open: the row it
     /// is in, and what tells it from another message in that row later on.
@@ -1749,6 +1751,7 @@ async fn sync_folder(
                         true => copy.from.addr.clone(),
                         false => copy.from.name.clone(),
                     },
+                    from_addr: copy.from.addr.clone(),
                     subject: copy.subject.clone(),
                     message: copy.id,
                     date: copy.date,
@@ -1791,6 +1794,7 @@ async fn sync_folder(
                             true => msg.from.addr.clone(),
                             false => msg.from.name.clone(),
                         },
+                        from_addr: msg.from.addr.clone(),
                         subject: msg.subject.clone(),
                         message: ingested.id,
                         date: msg.date,

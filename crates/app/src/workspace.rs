@@ -3793,12 +3793,38 @@ impl Workspace {
     /// Shows the message a pressed notification was about.
     #[cfg(windows)]
     pub(crate) fn open_notified(&mut self, about: &crate::notify::Notified, cx: &mut Context<Self>) {
+        self.reveal_notified(about, cx);
+    }
+
+    /// Answers the message of a notification, from the button on it: the
+    /// message in the mailbox, and a reply to it in front.
+    #[cfg(windows)]
+    pub(crate) fn reply_to_notified(&mut self, about: &crate::notify::Notified, cx: &mut Context<Self>) {
+        if let Some(envelope) = self.reveal_notified(about, cx) {
+            self.reply_to_envelope(envelope, peakmail_core::draft::ReplyKind::Sender, cx);
+        }
+    }
+
+    fn reveal_notified(
+        &mut self,
+        about: &crate::notify::Notified,
+        cx: &mut Context<Self>,
+    ) -> Option<Envelope> {
         match self.store.notified(about.id, about.date, &about.rfc_message_id) {
-            Ok(Some(envelope)) => self.reveal_message(&envelope, cx),
+            Ok(Some(envelope)) => {
+                self.reveal_message(&envelope, cx);
+                return Some(envelope);
+            }
             // Said, or the message that happens to be open would pass for it.
             Ok(None) => self.say(tr("That message is no longer here"), cx),
             Err(e) => log::warn!("could not look for the message of a notification: {e:#}"),
         }
+        None
+    }
+
+    /// Posts notifications, with the logos of those they are from.
+    pub(crate) fn announce(&self, banners: &[crate::notify::Banner]) {
+        crate::notify::post(banners, |addr| self.logo_file(addr));
     }
 
     fn compose_action(&mut self, _: &Compose, _: &mut Window, cx: &mut Context<Self>) {
@@ -4118,10 +4144,11 @@ impl Workspace {
                 let news = (self.update_announced != Some(release.version)).then_some(release.version);
                 if self.settings.notify_updates && news.is_some() {
                     self.update_announced = news;
-                    crate::notify::post(&[crate::notify::Banner {
+                    self.announce(&[crate::notify::Banner {
                         title: state.label(),
                         body: tr("Press to see what is new and update.").into(),
                         opens: crate::notify::Opens::Updates,
+                        sender: None,
                     }]);
                 }
             }
@@ -5459,7 +5486,7 @@ impl Workspace {
             // Here already, and announced before the rest is looked into.
             WatchEvent::Arrived { mail, count } => {
                 if self.settings.notify_mail {
-                    crate::notify::post(&crate::notify::banners(&mail, count));
+                    self.announce(&crate::notify::banners(&mail, count));
                 }
                 self.refresh_folders_async(cx);
                 self.reload(cx);
@@ -5947,7 +5974,7 @@ impl Workspace {
                     // Whoever asked for the sync, too: a long one was silent
                     // about everything that arrived until it was over.
                     if this.settings.notify_mail {
-                        crate::notify::post(&update.banners);
+                        this.announce(&update.banners);
                     }
 
                     if !update.label.is_empty() {

@@ -1,0 +1,14 @@
+# A test fixture, not an example to copy.
+#
+# It asks its standard library for what the host never gives out, so that the
+# answers have something to be tested against.
+[extension]
+id = "shut-in"
+name = "Shut-in"
+api = "0.2"
+description = "Tries for files and the network, and says what came of it."
+capabilities = ["ui"]
+
+[[commands]]
+id = "look-outside"
+title = "Try files and the network"

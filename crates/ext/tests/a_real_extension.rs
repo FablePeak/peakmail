@@ -298,18 +298,18 @@ fn has_button(panel: &peakmail_ext::api::Panel, label: &str, run: &str) -> bool 
     false
 }
 
-/// Builds the fixture that will not stop, and returns where it landed.
-fn runaway() -> Option<PathBuf> {
+/// Builds one of the fixtures, and returns where it landed.
+fn fixture(id: &str) -> Option<PathBuf> {
     let root = repo_root();
-    let out = root.join("target/extensions/runaway");
+    let out = root.join("target/extensions").join(id);
 
     if !out.join(WASM_FILE).exists() {
         let script = root.join("scripts/build-extension.sh");
-        let fixture = root.join("crates/ext/tests/fixtures/runaway");
+        let fixture = root.join("crates/ext/tests/fixtures").join(id);
         let status = Command::new("bash").arg(&script).arg(&fixture).status();
 
         if !matches!(status, Ok(status) if status.success()) {
-            eprintln!("SKIPPING: could not build the runaway fixture.");
+            eprintln!("SKIPPING: could not build the {id} fixture.");
             return None;
         }
     }
@@ -323,7 +323,7 @@ fn an_extension_that_will_not_stop_is_stopped() {
     // under a deadline, and an extension in an infinite loop is interrupted
     // rather than waited for. Without it, one bad extension is a window that
     // never paints again.
-    let Some(root) = runaway() else { return };
+    let Some(root) = fixture("runaway") else { return };
 
     let registry = Registry::load(&root);
     let installed = registry.get("runaway").expect("the fixture is installed");
@@ -356,4 +356,41 @@ fn an_extension_that_will_not_stop_is_stopped() {
     // Bounded by the budget it was given, with enough slack that a loaded
     // machine does not fail the suite over scheduling.
     assert!(waited < std::time::Duration::from_secs(20), "it took {waited:?}");
+}
+
+#[test]
+fn an_extension_that_wants_out_is_told_no_and_carries_on() {
+    // Nothing to open and nobody to call, said in a way the extension can
+    // handle: a crate it uses that looks for a file must not take it down.
+    // Everything else its standard library asks for is there.
+    let Some(root) = fixture("shut-in") else { return };
+
+    let registry = Registry::load(&root);
+    let installed = registry.get("shut-in").expect("the fixture is installed");
+    let engine = Engine::new().unwrap();
+    let mut instance = engine.load(installed, Arc::new(Fake::new())).expect("it loads");
+    instance.init().expect("it starts");
+
+    let came_of_it = instance.run_command("look-outside", &CommandContext::default()).expect("it answers");
+    let lines: Vec<_> = came_of_it
+        .effects
+        .iter()
+        .map(|effect| match effect {
+            Effect::Status(line) => line.as_str(),
+            other => panic!("it only says what happened: {other:?}"),
+        })
+        .collect();
+
+    assert_eq!(
+        lines,
+        [
+            "the rest: true",
+            "read: NotFound",
+            "write: NotFound",
+            "list: NotFound",
+            "tcp: PermissionDenied",
+            "udp: PermissionDenied",
+            "name: refused",
+        ],
+    );
 }

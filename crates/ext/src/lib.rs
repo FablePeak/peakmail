@@ -21,6 +21,7 @@ pub mod manifest;
 pub mod registry;
 pub mod runtime;
 pub mod services;
+mod wasi;
 
 /// The generated bindings for `wit/peakmail.wit`.
 ///
