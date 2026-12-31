@@ -3431,7 +3431,7 @@ dependencies = [
 
 [[package]]
 name = "peakmail"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "async-task",
@@ -3467,7 +3467,7 @@ dependencies = [
 
 [[package]]
 name = "peakmail-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "mail-parser",
@@ -3477,7 +3477,7 @@ dependencies = [
 
 [[package]]
 name = "peakmail-ext"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "log",
@@ -3492,7 +3492,7 @@ dependencies = [
 
 [[package]]
 name = "peakmail-net"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "async-imap",
@@ -3512,7 +3512,7 @@ dependencies = [
 
 [[package]]
 name = "peakmail-store"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "log",

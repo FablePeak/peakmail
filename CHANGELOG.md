@@ -5,6 +5,23 @@ A section here for a version, if there is one, is its release notes;
 notes are the commit subjects since the last tag. Write for someone who has the
 app and not the source: what changed for them, not which files moved.
 
+## 0.5.1
+
+**Reply from a notification.** The notification of a new message has a Reply button, which
+opens the message with an answer begun. It also shows the sender's logo, when PeakMail has
+it and logos are switched on.
+
+**What you type stays as you typed it.** Windows was putting other words in place of what it
+took for mistakes. Now it only underlines them, and does so in the subject as well. As
+before, Vietnamese is left alone.
+
+**Text that is cut off can be read.** Rest the pointer on a name or a subject that ends in
+"…" and all of it is shown. On the line under a subject, more of the message is.
+
+**The wheel moves smoothly in a message,** as it did in the list.
+
+**A smaller program.** It is 35 MB instead of 36.5, and does all it did.
+
 ## 0.5.0
 
 **Conversations match Gmail's, in mail you already had too.** Some were split in two and
